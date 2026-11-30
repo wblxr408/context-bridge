@@ -11,6 +11,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'app'))
@@ -96,6 +97,31 @@ class OptionalDeadlineTests(unittest.TestCase):
         elapsed = time.monotonic() - then
         self.assertEqual(completed.returncode, 0, completed.stderr)
         return json.loads(completed.stdout), elapsed
+
+    def test_empty_write_poll_cannot_hold_a_hook_behind_the_native_registry(self):
+        from resource_client import RemoteRuntime
+        native = self.home / 'native'
+        native.mkdir()
+        with patch.dict(os.environ, {'BASIC_MEMORY_CONFIG_DIR': str(native)}):
+            owner = self.broker()
+            remote = RemoteRuntime(self.home)
+            self.addCleanup(remote.close)
+            self.assertIn('one credit', str(remote.recall('ORBIT', scope='D:/refund', mode='text')))
+
+            poll_started = threading.Event()
+            due = owner.writes.due
+            def begin_poll():
+                poll_started.set()
+                return due()
+
+            # Hold only the native registry. This reviewed source already belongs to Bridge.
+            with closing(sqlite3.connect(native / 'memory.db')) as registry:
+                registry.execute('BEGIN EXCLUSIVE')
+                with patch.object(owner.writes, 'due', begin_poll):
+                    self.assertTrue(poll_started.wait(5), 'The background write poll did not start.')
+                    output, elapsed = self.hook('ORBIT')
+                self.assertIn('one credit', str(output))
+                self.assertLessEqual(elapsed, 2)
 
     def test_expired_inference_is_cancelled_and_same_prompt_can_recover(self):
         owner = self.broker()

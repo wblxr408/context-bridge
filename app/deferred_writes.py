@@ -7,6 +7,7 @@ import uuid
 import yaml
 import zlib
 from contextlib import contextmanager
+from itertools import chain
 
 WRITE_NAMES={'bm_write':'bm_write','write_note':'bm_write','bm_edit':'bm_edit','edit_note':'bm_edit'}
 TERMINAL={'saved','failed','needs_review'}
@@ -100,13 +101,17 @@ class WriteQueue:
             return {'writes':[self.public(r) for r in db.execute('SELECT * FROM native_write_intents ORDER BY created DESC LIMIT ?',(limit,))]}
     def due(self):
         from project_identity import main_aliases,target_aliases,resolve_target
-        try:vault=json.loads((self.path.parent/'config.json').read_text(encoding='utf-8'))['vault']
-        except (OSError,ValueError,KeyError):vault=Path.home()/'basic-memory'
-        aliases=main_aliases(vault)
-        targets=target_aliases(vault)
         with self.connect() as db:
+            candidates=db.execute("SELECT * FROM native_write_intents WHERE state IN ('queued','confirming','running') ORDER BY created,rowid")
+            first=candidates.fetchone()
+            if first is None:
+                return None
+            try:vault=json.loads((self.path.parent/'config.json').read_text(encoding='utf-8'))['vault']
+            except (OSError,ValueError,KeyError):vault=Path.home()/'basic-memory'
+            aliases=main_aliases(vault)
+            targets=target_aliases(vault)
             blocked=set();blocked_banks=set();now=time.time()
-            for row in db.execute("SELECT * FROM native_write_intents WHERE state IN ('queued','confirming','running') ORDER BY created,rowid"):
+            for row in chain((first,),candidates):
                 payload=json.loads(row['prepared'] or row['payload']);args=payload['arguments']
                 bank=str(args.get('project') or 'main').casefold()
                 if bank in aliases:bank='main'

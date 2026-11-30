@@ -85,6 +85,31 @@ class ResourceBusiness(unittest.TestCase):
         self.assertFalse(self.owner.drain_write())
         self.assertEqual(self.read()['content'], original['content'])
 
+    def test_delayed_title_edit_precedes_permalink_edit_and_retry_appends_once(self):
+        self.write('Refund history.')
+        self.assertTrue(self.owner.drain_write())
+        def append(identifier, text, key):
+            return self.request('bm_edit', {'identifier': identifier, 'command': 'append',
+                                'content': text, 'project': 'main', 'output_format': 'json'}, key=key)
+
+        first = append('Refund', 'First approval.', 'first-approval')
+        second = append('acceptance/refund', 'Second approval.', 'second-approval')
+        first_id = result_value(self.owner.execute(first))['write_id']
+        self.owner.writes.update(first_id, available=time.time()+60)
+        second_id = result_value(self.owner.execute(second))['write_id']
+        self.assertFalse(self.owner.drain_write(), 'A permalink edit overtook an earlier title edit.')
+        self.owner.writes.update(first_id, available=0)
+        self.assertTrue(self.owner.drain_write())
+        self.assertTrue(self.owner.drain_write())
+        self.assertTrue(self.owner.writes.status(first_id)['saved'])
+        self.assertTrue(self.owner.writes.status(second_id)['saved'])
+        self.assertTrue(result_value(self.owner.execute(second))['saved'])
+        self.assertFalse(self.owner.drain_write())
+        content = self.read()['content']
+        self.assertEqual(content.count('First approval.'), 1)
+        self.assertEqual(content.count('Second approval.'), 1)
+        self.assertLess(content.index('First approval.'), content.index('Second approval.'))
+
     def test_unknown_create_receipt_recovers_saved_original_without_replaying(self):
         message, receipt = self.write('ORBIT confirmed after a lost receipt.')
         exchange = self.owner._exchange
