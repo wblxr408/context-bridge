@@ -1,18 +1,63 @@
 """Foreground memory tools and native hook adapter; no extra observer process."""
+import time
 import argparse
 import json
 from pathlib import Path
 import sys
-from memory_runtime import runtime_from_config
-from memory_integration import prepare_hook, acknowledge_hook
-from canonical import canonical_path
+import os
+import subprocess
+
+def _run_hook(home, deadline):
+    # The caller owns stdout and the acknowledgement. The preparation process
+    # may block on stdin, SQLite, local inference, or an unavailable listener.
+    empty={'output':{},'receipt':None}
+    command=[sys.executable,'-X','utf8',str(Path(__file__).resolve()),'hook','--home',str(home),
+             '--prepare-until',str(deadline-.08)]
+    flags=getattr(subprocess,'CREATE_NO_WINDOW',0)
+    env=os.environ.copy()
+    job=None
+    process=None
+    try:
+        input_data=None
+        try:sys.stdin.fileno();source=sys.stdin
+        except (AttributeError,OSError):
+            source=subprocess.PIPE
+            input_data=sys.stdin.read().encode('utf-8')
+        if os.name=='nt':
+            from resource_limits import JobBudget,resume_process
+            job=JobBudget()
+            env['ENGINEERING_HOOK_JOB']=job.name
+            flags|=4  # Assign the suspended launcher and all descendants before it runs.
+        process=subprocess.Popen(command,stdin=source,stdout=subprocess.PIPE,env=env,creationflags=flags)
+        if job:
+            job.assign(process)
+            resume_process(process)
+        try:
+            data,_=process.communicate(input_data,timeout=max(0,deadline-time.monotonic()))
+        except subprocess.TimeoutExpired:
+            return empty
+        if time.monotonic()>=deadline or process.returncode:
+            return empty
+        return json.loads(data)
+    finally:
+        if job:job.close(wait=False)
+        if process:
+            if process.poll() is None:process.kill()
+            process.wait()
+            if process.stdin:process.stdin.close()
+            process.stdout.close()
+
 
 def main():
+    # Reserve time for Python process entry, transport flush and shutdown.
+    deadline=time.monotonic()+1.75
     parser=argparse.ArgumentParser()
     parser.add_argument('action',choices=['recall','reflect','page','hook','backfill','retry-failed','import-document','import-git','checkpoint-plan','checkpoint-apply','checkpoint-purge','checkpoint-restore'])
     parser.add_argument('query',nargs='?')
     parser.add_argument('--name')
     parser.add_argument('--scope')
+    parser.add_argument('--as-of')
+    parser.add_argument('--history',action='store_true')
     parser.add_argument('--home',default=str(Path.home()/'.codex/services/engineering-memory'))
     parser.add_argument('--source')
     parser.add_argument('--kind',choices=['codex','claude'])
@@ -25,7 +70,20 @@ def main():
     parser.add_argument('--fraction',type=float,default=.8)
     parser.add_argument('--lane',choices=['ordinary','fast','count'],default='ordinary')
     parser.add_argument('--active-session',action='append',default=[])
+    parser.add_argument('--prepare-until',type=float,help=argparse.SUPPRESS)
     args=parser.parse_args()
+    if args.action=='hook' and args.prepare_until is None:
+        prepared=_run_hook(args.home,deadline)
+        print(json.dumps(prepared['output'],ensure_ascii=False),flush=True)
+        if prepared['receipt']:
+            from resource_client import RemoteRuntime
+            RemoteRuntime(args.home).acknowledge_optional_hook(prepared['receipt'])
+        return
+    if args.action=='hook' and os.environ.get('ENGINEERING_HOOK_JOB'):
+        from resource_limits import join_worker_budget
+        join_worker_budget(os.environ['ENGINEERING_HOOK_JOB'])
+    from memory_runtime import runtime_from_config
+    from canonical import canonical_path
     home=Path(args.home);config=json.loads((home/'config.json').read_text(encoding='utf-8'))
     if args.action.startswith('checkpoint-'):
         from checkpoint_lifecycle import from_config
@@ -92,15 +150,14 @@ def main():
     try:
         if args.action=='hook':
             payload=json.load(sys.stdin)
-            prepared=prepare_hook(memory,payload)
-            result=prepared['output']
+            from memory_integration import prepare_hook
+            result=prepare_hook(memory,payload,deadline=min(deadline,args.prepare_until))
         elif args.action=='recall':result=memory.recall(args.query,scope=args.scope)
         elif args.action=='reflect':
             from model_synthesis import generator_from_config
-            result=memory.reflect(args.query,args.scope,generator_from_config(config,home,memory))
+            result=memory.reflect(args.query,args.scope,generator_from_config(config,home,memory),as_of=args.as_of,history=args.history)
         else: result=memory.page(args.name or args.query,args.query,args.scope,refresh=True)
         print(json.dumps(result,ensure_ascii=False),flush=True)
-        if args.action=='hook':acknowledge_hook(memory,prepared['receipt'])
     finally:memory.close()
 
 if __name__=='__main__':main()

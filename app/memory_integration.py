@@ -43,7 +43,8 @@ def dispatch(memory, name, args, generator=None):
     if name=='memory_governance':
         return mcp_result(memory.governance(**args))
     if name=='memory_reflect':
-        return mcp_result(memory.reflect(args['query'],args.get('scope'),generator))
+        return mcp_result(memory.reflect(args['query'],args.get('scope'),generator,
+            **{key:args[key] for key in ('as_of','history') if key in args}))
     if name=='memory_knowledge_page':
         return mcp_result(memory.page(args['name'],args['query'],args.get('scope'),args.get('refresh',False),generator,
             history=args.get('history',False),version=args.get('version')))
@@ -62,7 +63,9 @@ def extra_tools():
            'include_history':{'type':'boolean'},'graph_hops':{'type':'integer','minimum':0,'maximum':3},
            'limit':{'type':'integer','minimum':1,'maximum':100}},'required':['query'],'additionalProperties':False},'annotations':{'readOnlyHint':True}},
       {'name':'memory_reflect','description':'Synthesize a cited answer from current observations and raw sources using the existing model. Unknown evidence is explicit.',
-       'inputSchema':{'type':'object','properties':{'query':query,'scope':scope},'required':['query'],'additionalProperties':False},'annotations':{'readOnlyHint':True}},
+       'inputSchema':{'type':'object','properties':{'query':query,'scope':scope,
+           'as_of':{'type':'string','description':'ISO timestamp with offset, or end of the named UTC calendar date.'},
+           'history':{'type':'boolean','description':'Return a chronological timeline of reviewed historical evidence.'}},'required':['query'],'additionalProperties':False},'annotations':{'readOnlyHint':True}},
       {'name':'memory_knowledge_page','description':'Read or refresh a materialized, cited knowledge page in the existing main vault. Refresh writes an owned derived page.',
        'inputSchema':{'type':'object','properties':{'name':query,'query':query,'scope':scope,'refresh':{'type':'boolean'},'history':{'type':'boolean'},'version':query},'required':['name','query'],'additionalProperties':False},'annotations':{'readOnlyHint':False,'destructiveHint':False}},
     ]
@@ -73,12 +76,19 @@ def hook_context(memory,payload,max_chars=6000):
     return prepare_hook(memory,payload,max_chars)['output']
 
 
-def prepare_hook(memory,payload,max_chars=6000):
+def prepare_hook(memory,payload,max_chars=6000,*,deadline=None,mode=None):
+    import time
+    if hasattr(memory,'prepare_optional_hook'):
+        cutoff=time.monotonic()+2
+        return memory.prepare_optional_hook(payload,max_chars,deadline=min(cutoff,deadline) if deadline is not None else cutoff,mode=mode)
     from hook_delivery import prepare
-    return prepare(memory,payload,max_chars)
+    return prepare(memory,payload,max_chars,deadline=deadline,mode=mode)
 
 
 def acknowledge_hook(memory,receipt):
+    if receipt is None:return
+    if hasattr(memory,'acknowledge_optional_hook'):
+        return memory.acknowledge_optional_hook(receipt)
     from hook_delivery import acknowledge
     acknowledge(memory,receipt)
 

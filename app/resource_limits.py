@@ -80,19 +80,19 @@ class JobBudget:
         if not self.api.QueryInformationJobObject(self.handle,9,c.byref(info),c.sizeof(info),None):
             raise c.WinError(c.get_last_error())
         return info.peak_job
-    def close(self):
+    def close(self,*,wait=True):
         if self.handle:
             self.api.TerminateJobObject(self.handle,1)
             deadline=time.monotonic()+5
-            while time.monotonic()<deadline:
+            while wait and time.monotonic()<deadline:
                 info=Accounting()
                 if not self.api.QueryInformationJobObject(self.handle,1,c.byref(info),c.sizeof(info),None) or info.active==0:break
                 time.sleep(.02)
             self.api.CloseHandle(self.handle);self.handle=None
 
-def join_worker_budget():
+def join_worker_budget(name=None):
     """A venv launcher may create this interpreter before its parent is assigned."""
-    name=os.environ.get('ENGINEERING_MEMORY_JOB')
+    name=name or os.environ.get('ENGINEERING_MEMORY_JOB')
     if not name:raise RuntimeError('Shared worker has no assigned Windows resource budget')
     api=c.WinDLL('kernel32',use_last_error=True)
     api.OpenJobObjectW.argtypes=[w.DWORD,w.BOOL,w.LPCWSTR];api.OpenJobObjectW.restype=w.HANDLE

@@ -11,10 +11,14 @@ import uuid
 MAX_REQUEST=1024*1024
 MAX_RESPONSE=8*1024*1024
 
-def receive(sock,limit):
+def receive(sock,limit,deadline=None):
     def exact(n):
         data=bytearray()
         while len(data)<n:
+            if deadline is not None:
+                left=deadline-time.monotonic()
+                if left<=0:raise TimeoutError("Memory transport deadline exceeded")
+                sock.settimeout(left)
             part=sock.recv(n-len(data))
             if not part:raise ConnectionError('Memory service disconnected; request outcome may be unknown')
             data.extend(part)
@@ -34,6 +38,8 @@ def rpc(home,message,timeout=145):
     while True:
         try:
             endpoint=json.loads((Path(home)/'resource-endpoint.json').read_text(encoding='utf-8'))
+            if message.get('method')=='engineering/prepare_hook' and endpoint.get('hook_deadline_version')!=1:
+                raise RuntimeError('Existing memory owner does not enforce optional Hook deadlines')
             sock=socket.create_connection(('127.0.0.1',endpoint['port']),timeout=min(3,max(.01,connect_deadline-time.monotonic())))
             break
         except (FileNotFoundError,ConnectionRefusedError) as exc:
@@ -47,7 +53,7 @@ def rpc(home,message,timeout=145):
     with sock:
         sock.settimeout(max(.01,deadline-time.monotonic()))
         send(sock,{'token':endpoint['token'],'message':message},MAX_REQUEST)
-        result=receive(sock,MAX_RESPONSE)
+        result=receive(sock,MAX_RESPONSE,deadline)
     if 'broker_error' in result:raise RuntimeError(result['broker_error'])
     return result
 
@@ -73,6 +79,28 @@ class RemoteRuntime:
                 raise GatewayError.from_record(details)
             raise RuntimeError(result['content'][0]['text'])
         return result['structuredContent']['result']
+    def prepare_optional_hook(self,payload,max_chars,*,deadline,mode=None):
+        remaining=deadline-time.monotonic()
+        if remaining>0:
+            try:
+                response=rpc(self.home,{'jsonrpc':'2.0','id':1,'method':'engineering/prepare_hook',
+                    'params':{'payload':payload,'max_chars':max_chars,'mode':mode,'deadline':deadline}},timeout=remaining)
+                if time.monotonic()<deadline and 'result' in response and not response['result'].get('isError'):
+                    return response['result']['structuredContent']['result']
+            except (OSError,RuntimeError):
+                pass
+        return {'output':{},'receipt':None}
+
+    def acknowledge_optional_hook(self,receipt):
+        # A busy database leaves the prepared output retryable after transport.
+        import sqlite3
+        from contextlib import closing
+        try:
+            with closing(sqlite3.connect(self.home/'state.sqlite',timeout=0)) as db,db:
+                db.execute("UPDATE memory_hook_deliveries SET phase='flushed' WHERE receipt=? AND phase='prepared'",(receipt,))
+        except sqlite3.OperationalError as error:
+            if getattr(error,'sqlite_errorcode',None) not in {sqlite3.SQLITE_BUSY,sqlite3.SQLITE_LOCKED}:raise
+
     def recall(self,*args,**kwargs):return self.invoke('recall',*args,**kwargs)
     def query_revision(self):return self.invoke('query_revision')
     def source_bindings(self,citations=None):return self.invoke('source_bindings',citations)
@@ -81,7 +109,11 @@ class RemoteRuntime:
     def observations(self,*args,**kwargs):return self.invoke('observations',*args,**kwargs)
     def governance(self,*args,**kwargs):return self.invoke('governance',*args,**kwargs)
     def retain(self,*args,**kwargs):return self.invoke('retain',*args,**kwargs)
-    def reflect(self,query,scope=None,generator=None):return self.invoke('reflect',query,scope,_synthesize=generator is not None)
+    def reflect(self,query,scope=None,generator=None,*,as_of=None,history=False):
+        options={}
+        if as_of is not None:options['as_of']=as_of
+        if history:options['history']=history
+        return self.invoke('reflect',query,scope,_synthesize=generator is not None,**options)
     def page(self,name,query,scope=None,refresh=False,generator=None,*,history=False,version=None):
         return self.invoke('page',name,query,scope,refresh,_synthesize=generator is not None,history=history,version=version)
     def close(self):

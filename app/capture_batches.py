@@ -27,6 +27,23 @@ ROUTING_KEYS = {'model_backend', 'model', 'codex_executable', 'codex_runtime_hom
 OTARI_KEYS = {'base_url', 'models', 'api_key_env', 'timeout_seconds', 'max_response_bytes',
               'max_request_bytes', 'max_output_tokens', 'allow_loopback_http', 'tool_transport'}
 
+# Admission measures UTF-8 JSON bytes. Only the gateway owns the provider token limit.
+EVENT_OUTPUT_BYTES = 12288
+EVENT_OUTPUT_TOKEN_TARGET = 768
+
+
+def member_limit(config):
+    if config.get('model_backend') == 'otari':
+        cap = int(config.get('otari', {}).get('max_output_tokens', 2048))
+        return min(8, max(1, cap // EVENT_OUTPUT_TOKEN_TARGET))
+    return 8
+
+
+def batch_estimate(request):
+    # estimate_call already reserves overhead for one event. Reserve room for
+    # each extra source before accepting it into an immutable dispatch.
+    return estimate_call(request) + max(0,len(request['batch'])-1)*EVENT_OUTPUT_BYTES
+
 
 def encoded(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True)
@@ -87,14 +104,15 @@ def freeze(service, entries, estimate):
     snapshots = [{k: v for k, v in e.items() if k != '_row'} for e in entries]
     directory = Path(__file__).parent
     contract = {'schema': json.loads((directory / 'judge-batch-schema.json').read_text(encoding='utf-8')),
-                'instructions': (directory / 'judge-batch-instructions.txt').read_text(encoding='utf-8')}
+                'instructions': (directory / 'judge-batch-instructions.txt').read_text(encoding='utf-8'),
+                'output_policy': {'version':2,'bytes_per_event':EVENT_OUTPUT_BYTES,'notes_per_event':3}}
     db = service.store.db
     with db:
         db.execute('BEGIN IMMEDIATE')
         db.execute('INSERT INTO memory_capture_batches(id,request,entries,routing,contract,estimate,policy,state,created,updated) '
                    "VALUES(?,?,?,?,?,?,?,'prepared',?,?)",
                    (identity, encoded(request), encoded(snapshots), encoded(routing(service.config)), encoded(contract),
-                    max(estimate, estimate_call(request)), POLICY, time.time(), time.time()))
+                    max(estimate, batch_estimate(request)), POLICY, time.time(), time.time()))
         for e in entries:
             db.execute('INSERT INTO memory_capture_batch_members VALUES(?,?)', (e['id'], identity))
     return db.execute('SELECT * FROM memory_capture_batches WHERE id=?', (identity,)).fetchone()
@@ -136,6 +154,42 @@ def recover_started(service):
         transition(service, batch, 'reconciliation_required', job_state='reconciliation_required', error=str(error))
 
 
+def _uncovered_declaration(entry, output):
+    from admission import durable_note, user_units
+    user = entry['_payload']['user']
+    cited = {n['value'] for n in output['notes']}
+    existing = [item.get('excerpt','') for item in entry['existing_notes']
+                if item.get('status') in {'accepted','verified'}]
+    for unit in user_units(user):
+        if unit in cited or any(unit in excerpt for excerpt in existing):
+            continue
+        for kind, basis in (('preference','explicit_future_preference'), ('decision','consequential_decision')):
+            candidate = {'kind':kind,'value':unit,'durability':basis,'durability_quote':unit,
+                         'evidence':[{'source':'user','quote':unit}]}
+            try:
+                durable_note(candidate,entry['_payload'])
+            except ValueError:
+                continue
+            return True
+    return False
+
+
+def _event_outcome(entry, output):
+    reason = output['reason']
+    notes = output['notes']
+    if reason in {'missing_event','deferred_output_budget','deferred_input_window','deferred_review'}:
+        return reason
+    if any(entry['event'][role] != entry['_payload'][role] for role in ('user','final')):
+        return 'deferred_input_window'
+    if _uncovered_declaration(entry,output):
+        return 'uncovered_declaration'
+    if notes:
+        return 'retained'
+    if reason == 'no_durable_evidence' or reason == 'already_covered' and entry['existing_notes']:
+        return reason
+    return 'unclassified_empty'
+
+
 def validate_result(batch, result):
     from otari_gateway import validate_json, GatewayError
     from listener import validate_notes
@@ -145,13 +199,23 @@ def validate_result(batch, result):
     entries = json.loads(batch['entries'])
     outputs = result['events']
     ids = [r['id'] for r in outputs]
-    if len(ids) != len(entries) or set(ids) != {e['id'] for e in entries}:
+    policy = contract.get('output_policy')
+    if len(ids) != len(set(ids)) or set(ids) - {e['id'] for e in entries} or (not policy and len(ids)!=len(entries)):
         raise ValueError('Batch result identities do not bind original events')
-    if sum(len(r['notes']) for r in outputs) > 3:
+    if not policy and sum(len(r['notes']) for r in outputs) > 3:
         raise ValueError('Batch exceeds bounded note output allowance')
     by_id = {r['id']: r for r in outputs}
     for entry in entries:
-        validate_notes(by_id[entry['id']], entry['_payload'], entry['existing_notes'])
+        output = by_id.setdefault(entry['id'], {'id':entry['id'],'notes':[],'reason':'missing_event'})
+        if policy:
+            size = len(json.dumps(output,ensure_ascii=False,separators=(',',':')).encode('utf-8'))
+            if size > policy['bytes_per_event'] or len(output['notes']) > policy['notes_per_event']:
+                by_id[entry['id']] = {'id':entry['id'],'notes':[],'reason':'deferred_output_budget'}
+                continue
+            for note in output['notes']:
+                if any(q['quote'] not in entry['event'][q['source']] for q in note['evidence']):
+                    raise ValueError('Returned quote is outside the frozen input window')
+        validate_notes(output, entry['_payload'], entry['existing_notes'])
     return entries, by_id
 
 
@@ -161,13 +225,22 @@ def publish(service, batch):
         result, usage = json.loads(batch['result']), json.loads(batch['usage'])
         settle_call(db, batch['call_id'], usage=usage)
         entries, outputs = validate_result(batch, result)
+        policy = json.loads(batch['contract']).get('output_policy')
         with db:
             db.execute('BEGIN IMMEDIATE')
             for entry in cancel_members(db, entries):
-                envelope = {'judgment': outputs[entry['id']], 'existing': entry['existing_notes'],
+                judgment = outputs[entry['id']]
+                envelope = {'judgment': judgment, 'existing': entry['existing_notes'],
                             'admission_policy': batch['policy'], 'call_id': batch['call_id'], 'batch_id': batch['id']}
-                db.execute("UPDATE jobs SET state='ready_to_save',payload=?,result=?,available=?,error=NULL WHERE id=?",
-                           (encoded(entry['_payload']), encoded(envelope), time.time(), entry['id']))
+                job_state,error = 'ready_to_save',None
+                if policy:
+                    outcome = _event_outcome(entry,judgment)
+                    complete = outcome in {'retained','already_covered','no_durable_evidence'}
+                    envelope['capture_outcome'] = {'disposition':outcome,'complete':complete,'notes':len(judgment['notes'])}
+                    if not complete:
+                        job_state,error = 'needs_review',outcome
+                db.execute("UPDATE jobs SET state=?,payload=?,result=?,available=?,error=? WHERE id=?",
+                           (job_state,encoded(entry['_payload']),encoded(envelope),time.time(),error,entry['id']))
             db.execute("UPDATE memory_capture_batches SET state='completed',error=NULL,updated=? WHERE id=?",
                        (time.time(), batch['id']))
         return True
@@ -289,7 +362,11 @@ def status(store, *, limit=20):
     if type(limit) is not int or not 1 <= limit <= 100:raise ValueError('Batch status limit requires 1..100')
     rows = store.db.execute('SELECT id,state,entries,routing,call_id,error FROM memory_capture_batches ORDER BY created DESC LIMIT ?', (limit,)).fetchall()
     return {'batches': [{'id': r['id'], 'state': r['state'], 'members': [e['id'] for e in json.loads(r['entries'])],
-                         'backend': json.loads(r['routing'])['model_backend'], 'call_id': r['call_id'], 'error': r['error']} for r in rows],
+                         'backend': json.loads(r['routing'])['model_backend'], 'call_id': r['call_id'], 'error': r['error'],
+                         'outcomes': {row[0]: json.loads(row[1]) for row in store.db.execute(
+                             "SELECT j.id,json_extract(j.result,'$.capture_outcome') FROM jobs j "
+                             "JOIN memory_capture_batch_members m ON j.id=m.job_id WHERE m.batch_id=? "
+                             "AND json_valid(j.result) AND json_type(j.result,'$.capture_outcome')='object'",(r['id'],))}} for r in rows],
             'receipts': [dict(r) for r in store.db.execute('SELECT id,batch_id,state,error FROM memory_capture_batch_reconciliations ORDER BY id DESC LIMIT ?', (limit,))],
             'legacy': [dict(r) for r in store.db.execute('SELECT r.job_id,r.disposition,j.state,j.error '
                 'FROM memory_capture_legacy_recovery r JOIN jobs j ON j.id=r.job_id ORDER BY r.at DESC LIMIT ?', (limit,))]}

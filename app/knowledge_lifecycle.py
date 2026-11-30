@@ -23,6 +23,19 @@ def instant(value):
     return result.replace(tzinfo=timezone.utc) if result.tzinfo is None else result.astimezone(timezone.utc)
 
 
+def recorded_at(meta):
+    raw=meta.get('date') or meta.get('updated') or meta.get('started')
+    if raw is None:return None
+    text=str(raw)
+    try:
+        stamp=datetime.fromisoformat(text.replace('Z','+00:00'))
+    except ValueError:
+        return None
+    if len(text)==10:
+        return stamp.replace(hour=23,minute=59,second=59,microsecond=999999,tzinfo=timezone.utc)
+    return stamp.astimezone(timezone.utc) if stamp.tzinfo is not None else None
+
+
 def applicable(meta):
     return json.dumps([meta.get('applicability'),meta.get('version')],ensure_ascii=False,sort_keys=True,default=str)
 
@@ -63,6 +76,8 @@ def temporal(meta, now=None):
         start=instant(meta.get('valid_from'));end=instant(meta.get('valid_until'))
         review=instant(meta.get('review_after'))
         if start and end and start>=end:raise ValueError('Empty validity interval')
+        recorded=recorded_at(meta)
+        if recorded and recorded>now:result.update(state='not_yet_recorded',usable_as_current=False)
         if start and start>now:result.update(state='not_yet_valid',usable_as_current=False)
         if end and end<=now:result.update(state='expired',usable_as_current=False)
         base=instant(meta.get('verified_at') or meta.get('last_verified'))

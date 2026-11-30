@@ -7,6 +7,7 @@ from collections import OrderedDict
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import json
+import re
 from pathlib import Path
 import sys
 from uuid import uuid4
@@ -49,6 +50,10 @@ class NoteCatalog:
           CREATE TABLE IF NOT EXISTS memory_catalog_index_pending(path TEXT PRIMARY KEY);
           CREATE TABLE IF NOT EXISTS memory_catalog_index_policy(name TEXT PRIMARY KEY);
           CREATE TABLE IF NOT EXISTS memory_catalog_notifications(path TEXT PRIMARY KEY);
+          CREATE TABLE IF NOT EXISTS memory_catalog_links(
+            path TEXT NOT NULL, target TEXT NOT NULL, history INTEGER NOT NULL,
+            PRIMARY KEY(path,target,history));
+          CREATE INDEX IF NOT EXISTS memory_catalog_link_targets ON memory_catalog_links(target);
           CREATE VIRTUAL TABLE IF NOT EXISTS memory_catalog_fts USING fts5(
             path UNINDEXED, original, current,
             tokenize="unicode61 remove_diacritics 0 tokenchars '._-'");
@@ -84,6 +89,9 @@ class NoteCatalog:
             db.execute('DELETE FROM memory_catalog_index_policy')
             db.execute("INSERT INTO memory_catalog_index_policy VALUES('nfkc-zh-bigram-v2')")
             db.execute('UPDATE memory_catalog_state SET revision=revision+1')
+        if not db.execute("SELECT 1 FROM memory_catalog_index_policy WHERE name='reviewed-relations-v1'").fetchone():
+            db.execute('INSERT OR IGNORE INTO memory_catalog_index_pending SELECT path FROM memory_catalog_notes')
+            db.execute("INSERT INTO memory_catalog_index_policy VALUES('reviewed-relations-v1')")
         db.commit()
 
     def _relative(self, path):
@@ -148,6 +156,7 @@ class NoteCatalog:
         self._evict(name)
         self.db.execute('DELETE FROM memory_catalog_fts WHERE rowid=(SELECT rowid FROM memory_catalog_notes WHERE path=?)', (name,))
         self.db.execute('DELETE FROM memory_catalog_index_pending WHERE path=?', (name,))
+        self.db.execute('DELETE FROM memory_catalog_links WHERE path=?', (name,))
         return self.db.execute('DELETE FROM memory_catalog_notes WHERE path=?', (name,)).rowcount > 0
 
     @contextmanager
@@ -271,12 +280,46 @@ class NoteCatalog:
                 notes = [json.loads(r['note']) for r in rows]
                 self.db.executemany('DELETE FROM memory_catalog_fts WHERE rowid=?', [(i,) for i in identities.values()])
                 for note in attach(self.db, notes):
+                    self.db.execute('DELETE FROM memory_catalog_links WHERE path=?', (note['path'],))
+                    for history, body in ((1, note['content']), (0, current_content(note))):
+                        links = set(re.findall(r'\[\[([^\]|]+)(?:\|[^\]]+)?\]\]', body))
+                        self.db.executemany('INSERT OR IGNORE INTO memory_catalog_links VALUES(?,?,?)',
+                                            [(note['path'], target, history) for target in links])
                     title = (note['title'] + '\n') * 3
                     original = ' '.join(self.tokenizer(title + note['content']))
                     current = ' '.join(self.tokenizer(title + current_content(note)))
                     self.db.execute('INSERT INTO memory_catalog_fts(rowid,path,original,current) VALUES(?,?,?,?)',
                                     (identities[note['path']], note['path'], original, current))
                 self.db.executemany('DELETE FROM memory_catalog_index_pending WHERE path=?', [(p,) for p in pending])
+
+    def adjacency(self, notes, *, history=False):
+        """Resolve persisted source edges only inside the eligible query corpus.
+
+        Raw targets remain source-bound, so deleting, moving or changing the
+        scope of a target cannot leave a cached resolved link to that source.
+        A human title shared by multiple current notes is not an exact identity.
+        """
+        self._index_pending()
+        by_path = {note['path']: note['permalink'] for note in notes}
+        identities = {note['permalink'] for note in notes}
+        names = {}
+        for note in notes:
+            names.setdefault(note['title'], set()).add(note['permalink'])
+        adjacency = {source: set() for source in identities}
+        paths = list(by_path)
+        for start in range(0, len(paths), 128):
+            selected = paths[start:start + 128]
+            placeholders = ','.join('?' for _ in selected)
+            for source_path, target in self.db.execute(
+                    f'SELECT path,target FROM memory_catalog_links WHERE history=? AND path IN ({placeholders})',
+                    [int(history), *selected]):
+                candidates = {target} if target in identities else names.get(target, set())
+                if len(candidates) != 1:
+                    continue
+                source, resolved = by_path[source_path], next(iter(candidates))
+                adjacency[source].add(resolved)
+                adjacency[resolved].add(source)
+        return adjacency
 
     def lexical(self, terms, paths, *, history=False):
         if not terms or not paths:
@@ -294,7 +337,7 @@ class NoteCatalog:
 
     def _next_change(self, now):
         from admission import attach
-        from knowledge_lifecycle import instant, temporal
+        from knowledge_lifecycle import instant, recorded_at, temporal
         candidates = []
         for note in attach(self.db, self.notes()):
             entries = [{**note['meta'], **note.get('_effective_meta', {})}]
@@ -303,7 +346,7 @@ class NoteCatalog:
                 entries.extend({**claim, 'date': payload.get('occurred_at'), 'type': claim.get('kind', 'fact'),
                                 'status': 'accepted'} for claim in payload.get('claims', []) if isinstance(claim, dict))
             for meta in entries:
-                values = [meta.get('valid_from'), meta.get('valid_until'), temporal(meta, now)['review_after']]
+                values = [recorded_at(meta), meta.get('valid_from'), meta.get('valid_until'), temporal(meta, now)['review_after']]
                 for value in values:
                     try:
                         when = instant(value)

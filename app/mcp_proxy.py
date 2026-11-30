@@ -20,6 +20,11 @@ class Adapter:
         self.send_native=None
 
     def request(self,message):
+        if message.get('method')=='engineering/prepare_hook':
+            from hook_delivery import prepare
+            params=message['params']
+            value=prepare(self.memory,params['payload'],params['max_chars'],mode=params.get('mode'),deadline=params['deadline'])
+            return {'jsonrpc':'2.0','id':message['id'],'result':mcp_result(value)}
         if message.get('method')=='engineering/runtime':
             params=message.get('params',{});name=params.get('name')
             if name not in {'recall','notes','observations','retain','reflect','page','judge','query_revision',

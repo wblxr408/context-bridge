@@ -3,6 +3,7 @@ import copy
 import hmac
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import queue
@@ -37,6 +38,7 @@ class ResourceBroker:
         self.foreground_lock=threading.Lock();self.foreground_waiters=0
         self.active_method=None;self.active_started=0;self.worker_phase='idle'
         self.process=None;self.job=None;self.responses=None;self.initialized=None
+        self.requests=None;self.writer=None
         self.last_used=time.monotonic();self.serial=0;self.starts=0;self.peak=0
         self.worker_env=worker_env or {};self.worker_command=worker_command
         self.server=None;self.token=secrets.token_urlsafe(32);self.endpoint=self.home/'resource-endpoint.json'
@@ -66,7 +68,20 @@ class ResourceBroker:
             self.job.assign(self.process)
             resume_process(self.process)
             self.responses=queue.Queue(maxsize=16)
-            process,responses=self.process,self.responses
+            self.requests=queue.Queue(maxsize=4)
+            process,responses,requests=self.process,self.responses,self.requests
+            def write_requests():
+                # A stalled worker can stop reading mid-frame. Its owner must
+                # remain free to enforce the same deadline and terminate the job.
+                try:
+                    while (data:=requests.get()) is not None:
+                        process.stdin.write(data)
+                        process.stdin.flush()
+                except OSError as error:
+                    try:responses.put_nowait(error)
+                    except queue.Full:pass
+            self.writer=threading.Thread(target=write_requests,name='memory-worker-input',daemon=True)
+            self.writer.start()
             stderr_tail=bytearray();stderr_done=threading.Event()
             def output():
                 try:
@@ -98,11 +113,10 @@ class ResourceBroker:
                         del stderr_tail[:-8192]
                 finally:stderr_done.set()
             threading.Thread(target=output,daemon=True).start();threading.Thread(target=stderr,daemon=True).start()
-            self.process.stdin.write(b'GO\n');self.process.stdin.flush();self.starts+=1
+            self.requests.put_nowait(b'GO\n');self.starts+=1
             self.initialized=self._exchange({'method':'initialize','params':{'protocolVersion':'2024-11-05',
                 'capabilities':{},'clientInfo':{'name':'engineering-memory-shared','version':'1'}}},deadline)
-            self.process.stdin.write(b'{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
-            self.process.stdin.flush()
+            self.requests.put_nowait(b'{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
             snapshot=self._capture_discovery(deadline)
             # Publish only a complete, successful snapshot. Waiting chats can now
             # connect while the lock owner proceeds with its actual business.
@@ -183,7 +197,7 @@ class ResourceBroker:
         message.pop('_engineering_request_key',None)
         data=(json.dumps(message,ensure_ascii=False)+'\n').encode('utf-8')
         if len(data)>MAX_REQUEST:raise ValueError('Request exceeds 1 MiB budget')
-        self.process.stdin.write(data);self.process.stdin.flush()
+        self.requests.put_nowait(data)
         while True:
             left=deadline-time.monotonic()
             if left<=0:raise TimeoutError('Memory request deadline exceeded; writes are not automatically retried')
@@ -200,12 +214,20 @@ class ResourceBroker:
             params=message.get('params',{});name=params.get('name')
             if name in WRITE_NAMES:return self._write_response(message,self.writes.enqueue(message))
             if name=='memory_write_status':return self._write_response(message,self.writes.status(**params.get('arguments',{})))
+        budget_end=time.monotonic()+min(135,self.queue_seconds+self.request_seconds)
+        if message['method']=='engineering/prepare_hook':
+            requested=message.get('params',{}).get('deadline')
+            if type(requested) not in {int,float} or not math.isfinite(requested):
+                raise ValueError('Invalid optional Hook deadline')
+            budget_end=min(budget_end,requested,time.monotonic()+2)
+            if budget_end<=time.monotonic():raise TimeoutError('Optional Hook expired before admission')
+            message={**message,'params':{**message['params'],'deadline':budget_end}}
         if not self.slots.acquire(blocking=False):raise RuntimeError('Memory service busy: queue budget reached')
         acquired=False
-        budget_end=time.monotonic()+min(135,self.queue_seconds+self.request_seconds)
+        dispatched=False
         try:
             with self.foreground_lock:self.foreground_waiters+=1
-            try:acquired=self.execution.acquire(timeout=self.queue_seconds)
+            try:acquired=self.execution.acquire(timeout=max(0,min(self.queue_seconds,budget_end-time.monotonic())))
             finally:
                 with self.foreground_lock:self.foreground_waiters-=1
             if not acquired:
@@ -216,6 +238,8 @@ class ResourceBroker:
             if self.stopping.is_set():raise RuntimeError('Memory listener is stopping')
             self.active_method=message['method'];self.active_started=time.monotonic()
             deadline=min(budget_end,time.monotonic()+self.request_seconds)
+            if time.monotonic()>=deadline:raise TimeoutError('Memory request expired before dispatch')
+            dispatched=True
             self._start_worker(deadline)
             response=self._exchange(message,deadline)
             response['id']=message.get('id')
@@ -223,7 +247,7 @@ class ResourceBroker:
             self.peak=max(self.peak,self.job.peak_bytes())
             return response
         except (TimeoutError,ConnectionError,BrokenPipeError,OSError,ValueError) as exc:
-            if acquired:self._stop_worker()
+            if dispatched:self._stop_worker()
             raise RuntimeError(str(exc)) from exc
         finally:
             if acquired:self.active_method=None;self.execution.release()
@@ -299,6 +323,10 @@ class ResourceBroker:
         if self.job:
             try:self.peak=max(self.peak,self.job.peak_bytes())
             finally:self.job.close();self.job=None
+        if self.writer:
+            self.requests.put_nowait(None)
+            self.writer.join()
+            self.requests=None;self.writer=None
         if self.process:
             try:self.process.wait(timeout=5)
             except subprocess.TimeoutExpired:self.process.kill();self.process.wait(timeout=5)
@@ -356,7 +384,7 @@ class ResourceBroker:
         self.server=Server(('127.0.0.1',0),Handler)
         self.home.mkdir(parents=True,exist_ok=True)
         temporary=self.endpoint.with_suffix('.new')
-        temporary.write_text(json.dumps({'port':self.server.server_address[1],'token':self.token,'pid':os.getpid()}),encoding='utf-8')
+        temporary.write_text(json.dumps({'port':self.server.server_address[1],'token':self.token,'pid':os.getpid(),'hook_deadline_version':1}),encoding='utf-8')
         if os.name=='nt':
             identity=os.environ.get('USERDOMAIN','')+'\\'+os.environ['USERNAME']
             completed=subprocess.run(['icacls.exe',str(temporary),'/inheritance:r','/grant:r',identity+':F','*S-1-5-18:F'],

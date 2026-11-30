@@ -222,7 +222,6 @@ class MemoryRuntime:
         self.db.execute('CREATE TABLE IF NOT EXISTS admission_scope_aliases(alias TEXT PRIMARY KEY,identity TEXT NOT NULL,evidence TEXT NOT NULL)')
         self.db.commit()
         self.models = model_backend or (LocalModels(cache or self.state.parent / 'models') if use_models else None)
-        self._passages={}
         from note_catalog import NoteCatalog
         self.catalog=NoteCatalog(self.db,self.vault,parse_note,tokens)
         self._catalog_events=catalog_events
@@ -413,17 +412,23 @@ class MemoryRuntime:
                 return matches[0]
             return audit
 
-    def _dense(self, query, notes, bound=None):
+    def _dense(self, query, notes, passages, revision, bound=None):
+        # Bind every cached vector to the source used to select the reviewed
+        # passage, even when another reader drains catalog changes during inference.
+        with self.lock:
+            if self.catalog.revision()!=revision:return []
+            versions={note['path']:self.catalog.source_version(note['path']) for note in notes}
         q = self.models.embed([query])[0]
         ranked = []
         for note in notes:
             if bound is not None and (bound['passages'] >= 64 or time.monotonic() >= bound['deadline']):
                 bound['limited'] = True
                 break
-            version = json.dumps([self.catalog.source_version(note['path']),note.get('_admission',{}).get('review_id'),
+            version = json.dumps([versions[note['path']],note.get('_admission',{}).get('review_id'),
                                   note['content'] if note['meta'].get('memory_event') else None],ensure_ascii=False)
             model = getattr(self.models, 'embedding_name', type(self.models).__name__)
-            row = self.db.execute('SELECT vector FROM memory_vectors WHERE path=? AND version=? AND model=?',
+            with self.lock:
+                row = self.db.execute('SELECT vector FROM memory_vectors WHERE path=? AND version=? AND model=?',
                                   (note['path'], version, model)).fetchone()
             if row:
                 vectors = json.loads(row[0])
@@ -447,7 +452,8 @@ class MemoryRuntime:
                     raise ValueError('Embedding model returned incomplete results')
                 # A bounded prefix must never masquerade as a complete document.
                 if len(selected_positions) == len(positions) and title == note['title']:
-                    with self.db:
+                    with self.lock,self.db:
+                        if self.catalog.revision()!=revision:return []
                         self.db.execute('DELETE FROM memory_vectors WHERE path=?', (note['path'],))
                         self.db.execute('INSERT INTO memory_vectors VALUES(?,?,?,?)',
                                         (note['path'], version, model, json.dumps(vectors)))
@@ -459,7 +465,7 @@ class MemoryRuntime:
             scores=[cosine(v) for v in vectors]
             best=max(range(len(scores)),key=scores.__getitem__) if scores else 0
             score=scores[best] if scores else 0
-            self._passages[note['permalink']]=best*280
+            passages[note['permalink']]=best*280
             if score >= 0.45:
                 ranked.append((score, note['permalink']))
         return sorted(ranked, reverse=True)
@@ -478,26 +484,28 @@ class MemoryRuntime:
         if mode not in {'text', 'hybrid', 'vector', 'adaptive'} or not 1 <= limit <= 100 or page < 1:
             raise ValueError('Invalid search mode or pagination')
         if type(graph_hops) is not int or not 0<=graph_hops<=3:raise ValueError('Graph hops must be 0..3')
-        with self.lock,self._catalog_read():
-            for _ in range(2):
-                revision=self.catalog.revision()
-                result=self._recall(query,scope=scope,after=after,before=before,include_history=include_history,
-                    mode=mode,limit=limit,page=page,metadata=metadata,graph_hops=graph_hops,
-                    rerank_limit=rerank_limit,include_revision=include_revision,allow_semantic=allow_semantic)
-                sources={r['permalink'] for r in result['results']}
-                sources.update(s for r in result['results'] for s in r['evidence_sources'])
+        for _ in range(2):
+            revision,result=self._recall(query,scope=scope,after=after,before=before,include_history=include_history,
+                mode=mode,limit=limit,page=page,metadata=metadata,graph_hops=graph_hops,
+                rerank_limit=rerank_limit,allow_semantic=allow_semantic)
+            sources={r['permalink'] for r in result['results']}
+            sources.update(s for r in result['results'] for s in r['evidence_sources'])
+            with self.lock:
+                self.catalog.drain_notifications()
                 bindings=self.catalog.bindings(sources)
                 if (set(b['source'] for b in bindings)==sources and self.validate_sources(bindings)
-                    and self.catalog.revision()==revision):return result
-            # Sources still changing: withhold uncertain context, rather than emit
-            # a previous reviewed version or loop indefinitely in an optional hook.
+                    and self.catalog.revision()==revision):
+                    if include_revision:result['catalog_revision']=self._query_revision_value(revision)
+                    return result
+        with self.lock:
             return {**result,'results':[],'total':0,'evidence_boundary':'Sources changed during retrieval; retry for current evidence.',
                     **({'catalog_revision':self._query_revision_value()} if include_revision else {})}
 
     def _recall(self, query, *, scope, after, before, include_history, mode, limit, page,
-                metadata, graph_hops, rerank_limit, include_revision, allow_semantic):
-        with self.lock:
-            self._passages={}
+                metadata, graph_hops, rerank_limit, allow_semantic):
+        passages={}
+        with self.lock,self._catalog_read():
+            revision=self.catalog.revision()
             notes = self._selected(scope, after, before, include_history, metadata)
             # Deduplicate BEFORE ranking/pagination and prefer current/newest source versions.
             by_id = {}
@@ -561,124 +569,120 @@ class MemoryRuntime:
                 scores = dict((pid, score) for score, pid in lexical)
                 lexical = sorted(((scores.get(n['permalink'], 0.001), n['permalink']) for n in notes
                                   if literal_match(n['title']+'\n'+n['content'])), reverse=True)
-            routing = None
-            novel_ids = set()
-            if mode == 'adaptive':
-                lexical_ids = {pid for _, pid in lexical}
-                strong = any(len(terms.intersection(tokens(by_id[pid]['title']+'\n'+by_id[pid]['content'])))
-                             >= 0.8 * len(terms) for _, pid in lexical[:5]) if terms else bool(lexical)
-                routing = {'route':'lexical_exact' if boolean or anchors else 'lexical_sufficient',
-                           'model_attempted':False, 'lexical_total':len(lexical), 'new_candidates':0,
-                           'passages':0, 'semantic_limited':False}
-                dense = []
-                if not notes:
-                    routing['route'] = 'lexical_empty_scope'
-                elif not (boolean or anchors or strong):
-                    if not allow_semantic:
-                        routing['route'] = 'lexical_batch_limit'
-                    elif not self.models:
-                        routing['route'] = 'lexical_model_unavailable'
-                    else:
-                        routing.update(route='lexical_no_semantic_gain', model_attempted=True)
-                        selected = [by_id[pid] for _, pid in lexical[:8]]
-                        selected_ids = {n['permalink'] for n in selected}
-                        selected += sorted((n for n in notes if n['permalink'] not in selected_ids),
-                                           key=lambda n:(n['date'],n['permalink']), reverse=True)[:16-len(selected)]
-                        bound = {'passages':0, 'limited':len(selected)<len(notes), 'deadline':time.monotonic()+6}
-                        try:
-                            recovered = self._dense(query, selected, bound)
-                            novel_ids = {pid for _, pid in recovered} - lexical_ids
-                            if novel_ids:
-                                dense = recovered
-                                routing.update(route='semantic_candidates_added', new_candidates=len(novel_ids))
-                            else:
-                                self._passages.clear()
-                        except Exception:
-                            self._passages.clear()
-                            routing['route'] = 'lexical_model_unavailable'
-                        routing.update(passages=bound['passages'], semantic_limited=bound['limited'])
-            else:
-                dense = self._dense(query, notes) if self.models and mode != 'text' and not boolean else []
-            if mode == 'vector' and not self.models:
-                raise ValueError('Vector retrieval requires the configured multilingual model')
-            ranks, reasons = {}, {}
-            for name, listing in [('keyword', lexical if mode != 'vector' else []), ('semantic', dense)]:
-                for rank, (_, pid) in enumerate(listing, 1):
-                    ranks[pid] = ranks.get(pid, 0) + 1/(60+rank)
-                    reasons.setdefault(pid, {})[name] = rank
-            # Graph expansion is constrained to the already scope/time/status-filtered corpus.
-            names = {n['title']: n['permalink'] for n in notes}
-            adjacency={n['permalink']:set() for n in notes}
-            for note in notes:
-                pid=note['permalink']
-                for link in note['links']:
-                    other=names.get(link) or (link if link in by_id else None)
-                    if other:
-                        adjacency[pid].add(other);adjacency[other].add(pid)
-            frontier=list(sorted(ranks,key=ranks.get,reverse=True)[:3]);visited=set(frontier)
-            for hop in range(0 if boolean or anchors else graph_hops):
-                next_frontier=[]
-                for pid in frontier:
-                    for linked in sorted(adjacency[pid]):
-                        if linked and linked not in visited and len(visited)<60:
-                            ranks[linked]=ranks.get(linked,0)+1/((60+len(next_frontier)+1)*(hop+1))
-                            reasons.setdefault(linked,{})['graph']=pid
-                            visited.add(linked);next_frontier.append(linked)
-                frontier=next_frontier
-            order = sorted(ranks, key=lambda p: (ranks[p], by_id[p]['date'], p), reverse=True)
-            adaptive_rerank = mode=='adaptive' and bool(dense) and time.monotonic()<bound['deadline']
-            if mode=='adaptive' and dense and not adaptive_rerank:
-                routing['semantic_limited'] = True
-            fallback = False
-            if self.models and mode != 'text' and order and (mode != 'adaptive' or adaptive_rerank):
-                candidate_count=min(8,rerank_limit) if mode=='adaptive' else rerank_limit
-                leading = order[:candidate_count]
-                texts = [(by_id[p]['title'][:160] if mode=='adaptive' else by_id[p]['title'])
-                         + '\n' + self._excerpt(by_id[p], terms) for p in leading]
-                try:
-                    reranked = self.models.rerank(query, texts)
-                    if len(reranked) != len(leading):
-                        raise ValueError('Reranker returned incomplete results')
-                    order = [p for _,p in sorted(zip(reranked, leading), key=lambda x: (x[0], ranks[x[1]]), reverse=True)] + order[candidate_count:]
-                except Exception:
-                    if mode != 'adaptive':
-                        raise
-                    fallback = True
-                    routing.update(route='lexical_model_unavailable', new_candidates=0)
-            window = slice((page-1)*limit,page*limit)
-            if routing and routing['route']=='semantic_candidates_added':
-                visible = len(set(order[window]) & novel_ids)
-                if not visible:
-                    fallback = True
-                    routing.update(route='lexical_no_semantic_gain', new_candidates=0)
+        routing = None
+        novel_ids = set()
+        if mode == 'adaptive':
+            lexical_ids = {pid for _, pid in lexical}
+            strong = any(len(terms.intersection(tokens(by_id[pid]['title']+'\n'+by_id[pid]['content'])))
+                         >= 0.8 * len(terms) for _, pid in lexical[:5]) if terms else bool(lexical)
+            routing = {'route':'lexical_exact' if boolean or anchors else 'lexical_sufficient',
+                       'model_attempted':False, 'lexical_total':len(lexical), 'new_candidates':0,
+                       'passages':0, 'semantic_limited':False}
+            dense = []
+            if not notes:
+                routing['route'] = 'lexical_empty_scope'
+            elif not (boolean or anchors or strong):
+                if not allow_semantic:
+                    routing['route'] = 'lexical_batch_limit'
+                elif not self.models:
+                    routing['route'] = 'lexical_model_unavailable'
                 else:
-                    routing['new_visible'] = visible
-            if fallback:
-                order = [pid for _, pid in lexical]
-                ranks = {pid:1/(60+rank) for rank,pid in enumerate(order,1)}
-                reasons = {pid:{'keyword':rank} for rank,pid in enumerate(order,1)}
-                self._passages.clear()
-            page_ids = order[window]
-            results = [{'title': by_id[p]['title'], 'permalink': p, 'path': by_id[p]['path'],
-                        'excerpt': self._excerpt(by_id[p], terms), 'date': by_id[p]['date'],
-                        'status': by_id[p]['status'], 'scope': by_id[p]['scope'],
-                        'governance':deepcopy(by_id[p]['governance']),'evidence_sources':list(by_id[p]['evidence_sources']),
-                        'score': ranks[p], 'retrieval': reasons[p],
-                        'time_provenance':deepcopy(by_id[p].get('time_provenance')),
-                        'source_session':by_id[p]['meta'].get('session_id'),
-                        'source_event':by_id[p]['meta'].get('source_event') or by_id[p]['meta'].get('memory_event')} for p in page_ids]
-            return {'results': results, 'total': len(order), 'page': page, 'mode': mode,
-                    'model': None if routing and not routing['model_attempted'] else getattr(self.models, 'embedding_name', None),
-                    **({'routing':routing} if routing else {}),
-                    **({'catalog_revision':self._query_revision_value()} if include_revision else {}),
-                    'evidence_boundary': 'Retrieved history; verify applicability against current instructions.'}
+                    routing.update(route='lexical_no_semantic_gain', model_attempted=True)
+                    selected = [by_id[pid] for _, pid in lexical[:8]]
+                    selected_ids = {n['permalink'] for n in selected}
+                    selected += sorted((n for n in notes if n['permalink'] not in selected_ids),
+                                       key=lambda n:(n['date'],n['permalink']), reverse=True)[:16-len(selected)]
+                    bound = {'passages':0, 'limited':len(selected)<len(notes), 'deadline':time.monotonic()+6}
+                    try:
+                        recovered = self._dense(query, selected, passages, revision, bound)
+                        novel_ids = {pid for _, pid in recovered} - lexical_ids
+                        if novel_ids:
+                            dense = recovered
+                            routing.update(route='semantic_candidates_added', new_candidates=len(novel_ids))
+                        else:
+                            passages.clear()
+                    except Exception:
+                        passages.clear()
+                        routing['route'] = 'lexical_model_unavailable'
+                    routing.update(passages=bound['passages'], semantic_limited=bound['limited'])
+        else:
+            dense = self._dense(query, notes, passages, revision) if self.models and mode != 'text' and not boolean else []
+        if mode == 'vector' and not self.models:
+            raise ValueError('Vector retrieval requires the configured multilingual model')
+        ranks, reasons = {}, {}
+        for name, listing in [('keyword', lexical if mode != 'vector' else []), ('semantic', dense)]:
+            for rank, (_, pid) in enumerate(listing, 1):
+                ranks[pid] = ranks.get(pid, 0) + 1/(60+rank)
+                reasons.setdefault(pid, {})[name] = rank
+        # Graph expansion is constrained to the already scope/time/status-filtered corpus.
+        with self.lock:
+            adjacency = self.catalog.adjacency(notes, history=include_history)
+        frontier=list(sorted(ranks,key=ranks.get,reverse=True)[:3]);visited=set(frontier)
+        for hop in range(0 if boolean or anchors else graph_hops):
+            next_frontier=[]
+            for pid in frontier:
+                for linked in sorted(adjacency[pid]):
+                    if linked and linked not in visited and len(visited)<60:
+                        ranks[linked]=ranks.get(linked,0)+1/((60+len(next_frontier)+1)*(hop+1))
+                        reasons.setdefault(linked,{})['graph']=pid
+                        visited.add(linked);next_frontier.append(linked)
+            frontier=next_frontier
+        order = sorted(ranks, key=lambda p: (ranks[p], by_id[p]['date'], p), reverse=True)
+        adaptive_rerank = mode=='adaptive' and bool(dense) and time.monotonic()<bound['deadline']
+        if mode=='adaptive' and dense and not adaptive_rerank:
+            routing['semantic_limited'] = True
+        fallback = False
+        if self.models and mode != 'text' and order and (mode != 'adaptive' or adaptive_rerank):
+            candidate_count=min(8,rerank_limit) if mode=='adaptive' else rerank_limit
+            leading = order[:candidate_count]
+            texts = [(by_id[p]['title'][:160] if mode=='adaptive' else by_id[p]['title'])
+                     + '\n' + self._excerpt(by_id[p], terms, passages)[1] for p in leading]
+            try:
+                reranked = self.models.rerank(query, texts)
+                if len(reranked) != len(leading):
+                    raise ValueError('Reranker returned incomplete results')
+                order = [p for _,p in sorted(zip(reranked, leading), key=lambda x: (x[0], ranks[x[1]]), reverse=True)] + order[candidate_count:]
+            except Exception:
+                if mode != 'adaptive':
+                    raise
+                fallback = True
+                routing.update(route='lexical_model_unavailable', new_candidates=0)
+        window = slice((page-1)*limit,page*limit)
+        if routing and routing['route']=='semantic_candidates_added':
+            visible = len(set(order[window]) & novel_ids)
+            if not visible:
+                fallback = True
+                routing.update(route='lexical_no_semantic_gain', new_candidates=0)
+            else:
+                routing['new_visible'] = visible
+        if fallback:
+            order = [pid for _, pid in lexical]
+            ranks = {pid:1/(60+rank) for rank,pid in enumerate(order,1)}
+            reasons = {pid:{'keyword':rank} for rank,pid in enumerate(order,1)}
+            passages.clear()
+        page_ids = order[window]
+        excerpts = {p:self._excerpt(by_id[p],terms,passages) for p in page_ids}
+        results = [{'title': by_id[p]['title'], 'permalink': p, 'path': by_id[p]['path'],
+                    'excerpt': excerpts[p][1], 'excerpt_start': excerpts[p][0], 'date': by_id[p]['date'],
+                    'status': by_id[p]['status'], 'scope': by_id[p]['scope'],
+                    'governance':deepcopy(by_id[p]['governance']),'evidence_sources':list(by_id[p]['evidence_sources']),
+                    'score': ranks[p], 'retrieval': reasons[p],
+                    'time_provenance':deepcopy(by_id[p].get('time_provenance')),
+                    'source_session':by_id[p]['meta'].get('session_id'),
+                    'source_event':by_id[p]['meta'].get('source_event') or by_id[p]['meta'].get('memory_event')} for p in page_ids]
+        return revision, {'results': results, 'total': len(order), 'page': page, 'mode': mode,
+                'model': None if routing and not routing['model_attempted'] else getattr(self.models, 'embedding_name', None),
+                **({'routing':routing} if routing else {}),
+                'evidence_boundary': 'Retrieved history; verify applicability against current instructions.'}
 
-    def _excerpt(self,note, terms):
-        if note['permalink'] in self._passages:
-            start=max(0,self._passages[note['permalink']]-150)
-            return note['content'][start:start+1200]
-        parts = [note['content'][i:i+1200] for i in range(0, max(1,len(note['content'])), 900)]
-        return max(parts, key=lambda p: len(set(tokens(p)) & terms), default='')
+    @staticmethod
+    def _excerpt(note, terms, passages):
+        if note['permalink'] in passages:
+            start=max(0,passages[note['permalink']]-150)
+        else:
+            offsets=range(0,max(1,len(note['content'])),900)
+            start=max(offsets,key=lambda i:len(set(tokens(note['content'][i:i+1200])) & terms))
+        return start,note['content'][start:start+1200]
 
     def _event_path(self, event_id):
         return self._managed_path('engineering/memory-facts',uuid5(NAMESPACE_URL,event_id).hex+'.md')
@@ -701,7 +705,8 @@ class MemoryRuntime:
             require_safe_identity(claim.get('source',''))
         processed=sanitize_capture({'claims':claims,'sources':sources},'memory')
         claims=processed.value['claims'];sources=processed.value['sources']
-        occurred = date_value(occurred_at or datetime.now(timezone.utc).isoformat())
+        source_time = str(occurred_at) if occurred_at is not None else datetime.now(timezone.utc).isoformat()
+        occurred = date_value(source_time)
         for claim in claims:
             for field in ('subject', 'predicate', 'value', 'quote', 'source'):
                 if not isinstance(claim.get(field), str) or not claim[field].strip():
@@ -710,7 +715,8 @@ class MemoryRuntime:
                 raise ValueError('Claim evidence is not present in the specified original source')
         if len({scope_key(c.get('scope')) for c in claims}) != 1:
             raise ValueError('A source event must use one trusted project scope')
-        payload = {'claims': claims, 'sources': sources, 'occurred_at': occurred, '_capture':processed.provenance()}
+        payload = {'claims': claims, 'sources': sources, 'occurred_at': occurred,
+                   'source_time': source_time, '_capture':processed.provenance()}
         serialized = json.dumps(payload, ensure_ascii=False, sort_keys=True)
         with self.lock,self._catalog_read():
             # Reject projection directories redirected outside the authoritative vault.
@@ -723,7 +729,15 @@ class MemoryRuntime:
             row = self.db.execute('SELECT payload FROM memory_events WHERE id=?', (event_id,)).fetchone()
             if row and occurred_at is None:
                 payload['occurred_at'] = json.loads(row[0])['occurred_at']
+                payload['source_time'] = json.loads(row[0]).get('source_time', payload['occurred_at'])
                 serialized = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+            if row and 'source_time' not in json.loads(row[0]):
+                # An old exact event retry keeps its original payload identity;
+                # upgrading cannot reconstruct precision already discarded.
+                legacy = {k:v for k,v in payload.items() if k != 'source_time'}
+                if json.loads(row[0]) == legacy:
+                    payload = legacy
+                    serialized = row[0]
             if row and row[0] != serialized:
                 raise ConflictError('Event identity already binds a different payload')
             target=self._event_path(event_id)
@@ -731,7 +745,7 @@ class MemoryRuntime:
                 raise ConflictError('Managed event destination contains a human-authored note')
             raw = markdown({'title': claims[0]['subject'] + '：' + claims[0]['predicate'],
                             'type': 'memory_fact', 'knowledge_kind':claims[0].get('kind','fact'), 'status': 'accepted' if all(c['source']=='user' and c.get('authority',True) for c in claims) else 'experimental',
-                            'date': payload['occurred_at'], 'scope': claims[0].get('scope', 'global'),
+                            'date': payload.get('source_time', payload['occurred_at']), 'scope': claims[0].get('scope', 'global'),
                             'permalink': 'main/engineering/memory-facts/' + self._event_path(event_id).stem,
                             'memory_event': event_id, 'memory_payload': payload,
                             'source_event':event_id,
@@ -773,19 +787,31 @@ class MemoryRuntime:
                 self.db.execute('INSERT INTO memory_events VALUES(?,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload WHERE payload!=excluded.payload', (event,payload))
         self._events_revision=revision
 
-    def observations(self, scope=None):
+    def observations(self, scope=None, *, as_of=None, include_history=False):
+        from admission import current_content
+        from temporal_answers import cutoff, event_time, time_interval
+        instant=as_of if isinstance(as_of,datetime) else cutoff(as_of)
         with self.lock,self._catalog_read():
             self._reconcile_events()
             scope=self.resolve_scope(scope)
             catalog=self.notes()
             from knowledge_lifecycle import build_view
-            source_view=build_view(catalog,deduplicate=False)
-            reviewed={n['meta'].get('memory_event'):n for n in catalog if n['meta'].get('memory_event') and source_view[n['path']]['usable_as_current']}
+            source_view=build_view(catalog,now=instant,deduplicate=False)
+            reviewed={n['meta']['memory_event']:n for n in catalog if n['meta'].get('memory_event')
+                      and n['_admission']['decision']=='accepted'
+                      and (source_view[n['path']]['usable_as_current'] or include_history and
+                           source_view[n['path']]['state'] in {'expired','review_due','superseded','disputed'})}
             groups = {}
             for row in self.db.execute('SELECT id,payload FROM memory_events'):
                 if row['id'] not in reviewed:continue
                 payload = json.loads(row['payload'])
+                source_time = event_time(payload.get('source_time', payload['occurred_at']))
+                lower, upper = time_interval(source_time)
+                if (source_time['time_precision'] == 'ambiguous_timezone' and as_of is not None
+                        or source_time['time_precision'] != 'ambiguous_timezone' and upper > instant):continue
+                approved=current_content(reviewed[row['id']])
                 for claim in payload['claims']:
+                    if claim['quote'] not in approved or claim['value'] not in approved:continue
                     claim_scope = reviewed[row['id']]['scope']
                     if not scope_matches(claim_scope, scope):
                         continue
@@ -798,25 +824,28 @@ class MemoryRuntime:
                                              'applicability':claim.get('applicability'),
                                              'valid_from':claim.get('valid_from'),'valid_until':claim.get('valid_until'),
                                              'review_after':claim.get('review_after'),'verified_at':claim.get('verified_at'),
-                                             'event_id': row['id'], 'occurred_at': payload['occurred_at'],
+                                             'event_id': row['id'], **source_time,
                                              'source': 'main/engineering/memory-facts/' + self._event_path(row['id']).stem})
             result = []
             for group in groups.values():
-                group['history'].sort(key=lambda h: (h['occurred_at'], h['event_id']))
+                group['history'].sort(key=lambda h: (*time_interval(h), h['event_id']))
                 # Explicit user decisions prevail over unverified assistant-only claims.
                 from knowledge_lifecycle import temporal
-                usable=[h for h in group['history'] if temporal({**h,'status':'accepted' if h['role']=='user' and h['authority'] else 'experimental','date':h['occurred_at'],'type':h['kind']})['usable_as_current']]
+                usable=[h for h in group['history'] if temporal({**h,'status':'accepted' if h['role']=='user' and h['authority'] else 'experimental','date':h.get('source_date') or h['occurred_at'],'type':h['kind']},instant)['usable_as_current']]
                 authoritative = [h for h in usable if h['role']=='user' and h['authority']] or usable
                 if not authoritative:
                     group.update(current='',current_evidence=[],status='review_due',proof_count=len({h['event_id'] for h in group['history']}))
                     result.append(group);continue
                 latest = authoritative[-1]
                 preference=all(h['kind']=='preference' and h['role']=='user' and h['authority'] for h in authoritative)
-                if not preference and len({concept_key(h['value']) for h in authoritative})>1:
-                    group.update(current='',current_evidence=[],status='disputed',proof_count=len({h['event_id'] for h in group['history']}))
+                latest_lower = max(time_interval(h)[0] for h in authoritative)
+                competing=[h for h in authoritative if time_interval(h)[1]>=latest_lower] if preference else authoritative
+                if len({concept_key(h['value']) for h in competing})>1:
+                    group.update(current='',current_evidence=[],conflicting_evidence=competing,status='disputed',proof_count=len({h['event_id'] for h in group['history']}))
                     result.append(group);continue
                 group['current'] = latest['value']
-                group['current_evidence'] = [h for h in authoritative if h['value']==latest['value']]
+                after_change=max((i+1 for i,h in enumerate(authoritative) if h['value']!=latest['value']),default=0)
+                group['current_evidence'] = authoritative[after_change:]
                 group['proof_count'] = len({h['event_id'] for h in group['history']})
                 group['status'] = 'accepted' if latest['role']=='user' and latest['authority'] else 'experimental'
                 result.append(group)
@@ -846,7 +875,7 @@ class MemoryRuntime:
                     path.unlink()
             self._publish_observations()
 
-    def reflect(self, query, scope=None, generator=None):
+    def reflect(self, query, scope=None, generator=None, *, as_of=None, history=False):
         with self.lock:
             self.db.execute('''CREATE TABLE IF NOT EXISTS memory_derivation_attempts(
                 id TEXT PRIMARY KEY,query TEXT,scope TEXT,status TEXT,candidate TEXT,report TEXT,created TEXT)''')
@@ -856,7 +885,9 @@ class MemoryRuntime:
                 candidate['response']=sanitize_capture(response,'memory').value
                 return candidate['response']
             try:
-                result=self._reflect_grounded(query,scope,capture if generator else None)
+                from temporal_answers import answer
+                result=answer(self,query,scope,as_of,history)
+                if result is None:result=self._reflect_grounded(query,scope,capture if generator else None)
             except Exception as exc:
                 report=getattr(exc,'report',{'accepted':False,'problems':[{'kind':type(exc).__name__}]})
                 with self.db:self.db.execute('INSERT INTO memory_derivation_attempts VALUES(?,?,?,?,?,?,?)',
@@ -927,8 +958,8 @@ class MemoryRuntime:
         """Existing catalog's revision for bound query reuse; never starts a model."""
         with self.lock:return {'revision':self._query_revision_value(),'scope':'main_catalog'}
 
-    def _query_revision_value(self):
-        return json.dumps({'catalog':self._generation(),'retrieval_policy':'knowledge-lifecycle-adaptive-v2',
+    def _query_revision_value(self,revision=None):
+        return json.dumps({'catalog':self._generation() if revision is None else revision,'retrieval_policy':'knowledge-lifecycle-temporal-v3',
             'embedding':getattr(self.models,'embedding_name',None),'reranker':getattr(self.models,'reranker_name',None)},ensure_ascii=False)
 
     def page(self, name, query, scope=None, refresh=False, generator=None, *, history=False, version=None):

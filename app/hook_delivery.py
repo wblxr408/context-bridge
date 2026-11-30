@@ -18,7 +18,13 @@ def _table(db):
     db.execute('''CREATE TABLE IF NOT EXISTS memory_hook_deliveries(
         identity TEXT PRIMARY KEY,receipt TEXT UNIQUE,revision TEXT,phase TEXT,
         output TEXT,expires REAL,lane TEXT,bindings TEXT)''')
-    if 'bindings' not in {row[1] for row in db.execute('PRAGMA table_info(memory_hook_deliveries)')}:
+    columns={row[1] for row in db.execute('PRAGMA table_info(memory_hook_deliveries)')}
+    if 'basis' not in columns:
+        db.execute('ALTER TABLE memory_hook_deliveries ADD COLUMN basis INTEGER')
+    db.execute('''CREATE TABLE IF NOT EXISTS memory_hook_spans(
+        receipt TEXT, source_key TEXT, start INTEGER, body TEXT, PRIMARY KEY(receipt,source_key,start))''')
+    db.execute('CREATE INDEX IF NOT EXISTS memory_hook_span_source ON memory_hook_spans(source_key,start)')
+    if 'bindings' not in columns:
         db.execute('ALTER TABLE memory_hook_deliveries ADD COLUMN bindings TEXT')
     db.execute('CREATE INDEX IF NOT EXISTS memory_hook_lane ON memory_hook_deliveries(lane,phase)')
 
@@ -31,27 +37,55 @@ def _revision(memory):
     return value
 
 
-def _render(rows, max_chars, max_bytes):
+def _flush_count(db, lane):
+    # Completed nonempty receipts are immutable, including after a query refresh.
+    return db.execute("SELECT count(*) FROM memory_hook_deliveries WHERE lane=? AND phase='flushed' AND output!='{}'",
+                      (lane,)).fetchone()[0]
+
+
+def _unseen(db,lane,key,start,excerpt):
+    end=start+len(excerpt)
+    cursor=start
+    rows=db.execute("""SELECT s.start,s.body FROM memory_hook_spans s JOIN memory_hook_deliveries d USING(receipt)
+        WHERE d.lane=? AND d.phase='flushed' AND s.source_key=? AND s.start<? AND s.start+length(s.body)>?
+        ORDER BY s.start""",(lane,key,end,start))
+    for past,body in rows:
+        left,right=max(start,past),min(end,past+len(body))
+        if right<=cursor or excerpt[left-start:right-start]!=body[left-past:right-past]:
+            continue
+        if left>cursor:
+            yield cursor,excerpt[cursor-start:left-start]
+        cursor=max(cursor,right)
+        if cursor>=end:return
+    if cursor<end:yield cursor,excerpt[cursor-start:]
+
+
+def _render(db, lane, rows, bindings, max_chars, max_bytes):
     text = NOTICE
-    included = 0
+    spans = []
     for row in rows[:4]:
+        sources={row['permalink'],*row.get('evidence_sources',[])}
+        proofs=sorted((b['path'],b['source'],b['version']) for b in bindings if b['source'] in sources)
+        key_parts=[row.get('path'),row['permalink'],row['title'],row['status'],proofs]
+        if 'excerpt_start' not in row:
+            # Older embedded retrieval adapters can prove only a full excerpt match.
+            key_parts.append(row['excerpt'])
+        key=json.dumps(key_parts,ensure_ascii=False)
         header = f'\n\n[{row["status"]}] {row["title"]} ({row["permalink"]})\n'
-        room = max_bytes - len((text + header).encode('utf-8'))
-        chars = max_chars - len(text + header)
-        if room <= 0 or chars <= 0:
-            continue
-        original = row['excerpt']
-        excerpt = original[:chars].encode('utf-8')[:room].decode('utf-8', 'ignore')
-        if not excerpt:
-            continue
-        if excerpt != original:
-            if room <= 3 or chars <= 1:
-                continue  # Neither a complete citation nor its marker may overrun the envelope.
-            marker = '…'
-            excerpt = excerpt[:max(0, chars - 1)].encode('utf-8')[:max(0, room - 3)].decode('utf-8', 'ignore') + marker
-        text += header + excerpt
-        included += 1
-    return text if included else ''
+        for start,original in _unseen(db,lane,key,row.get('excerpt_start',0),row['excerpt']):
+            room = max_bytes - len((text + header).encode('utf-8'))
+            chars = max_chars - len(text + header)
+            if room <= 0 or chars <= 0 or len(spans)>=4:
+                break
+            excerpt = original[:chars].encode('utf-8')[:room].decode('utf-8', 'ignore')
+            marker=''
+            if excerpt != original:
+                marker='…'
+                excerpt=excerpt[:max(0,chars-1)].encode('utf-8')[:max(0,room-3)].decode('utf-8','ignore')
+            if not excerpt:continue
+            text+=header+excerpt+marker
+            spans.append((key,start,excerpt))
+    return (text if spans else ''),spans
 
 
 def _discard(memory, receipt):
@@ -59,7 +93,7 @@ def _discard(memory, receipt):
         memory.db.execute('DELETE FROM memory_hook_deliveries WHERE receipt=? AND phase!=?', (receipt, 'flushed'))
 
 
-def prepare(memory, payload, max_chars=6000, max_bytes=3072):
+def prepare(memory, payload, max_chars=6000, max_bytes=3072, *, deadline=None, mode=None):
     empty = {'output': {}, 'receipt': None}
     session, prompt, cwd = payload.get('session_id'), payload.get('prompt'), payload.get('cwd')
     if (not isinstance(session, str) or not session or not isinstance(prompt, str) or
@@ -67,13 +101,19 @@ def prepare(memory, payload, max_chars=6000, max_bytes=3072):
         return empty
     if any(type(n) is not int or n < 1 for n in (max_chars, max_bytes)):
         raise ValueError('Hook output limits must be positive integers')
-    identity = json.dumps([POLICY, session, scope_key(cwd), payload.get('task_id') or session,
+    mode = mode or 'adaptive'
+    if mode not in {'adaptive','text'}:
+        raise ValueError('Optional Hook mode must be adaptive or text')
+    if deadline is not None and time.monotonic()>=deadline:return empty
+    policy = POLICY if mode=='adaptive' else POLICY+':text'
+    identity = json.dumps([policy, session, scope_key(cwd), payload.get('task_id') or session,
                            payload.get('context_generation', 0), prompt, max_chars, max_bytes],
                           ensure_ascii=False, sort_keys=True)
     lane = json.dumps([POLICY, session, scope_key(cwd), payload.get('task_id') or session,
                        payload.get('context_generation', 0)], ensure_ascii=False, sort_keys=True)
     validated_receipt = None
-    with _transaction(memory):
+    with _transaction(memory),memory.db:
+        memory.db.execute('BEGIN IMMEDIATE')
         _table(memory.db)
         cached = memory.db.execute("SELECT receipt,bindings FROM memory_hook_deliveries WHERE identity=? AND phase='prepared'", (identity,)).fetchone()
     if cached and cached[1] is not None and memory.validate_sources(json.loads(cached[1])):
@@ -83,13 +123,15 @@ def prepare(memory, payload, max_chars=6000, max_bytes=3072):
     with _transaction(memory), memory.db:
         memory.db.execute('BEGIN IMMEDIATE')
         _table(memory.db)
-        prior = memory.db.execute('SELECT receipt,revision,phase,output,expires FROM memory_hook_deliveries '
+        prior = memory.db.execute('SELECT receipt,revision,phase,output,expires,basis FROM memory_hook_deliveries '
                                   'WHERE identity=?', (identity,)).fetchone()
         if prior and prior[1] == revision:
             if prior[2] == 'flushed' or prior[2] == 'retrieving' and prior[4] > time.time():
                 return empty
-            if prior[2] == 'prepared' and prior[0] == validated_receipt:
+            if prior[2] == 'prepared' and prior[0] == validated_receipt and prior[5]==_flush_count(memory.db,lane):
                 return {'output': json.loads(prior[3]), 'receipt': prior[0]}
+        if prior and prior[2]!='flushed':
+            memory.db.execute('DELETE FROM memory_hook_spans WHERE receipt=?',(prior[0],))
         if prior and prior[2] == 'flushed' and prior[3] not in (None, '{}'):
             # Keep the completed delivery proof when this query needs a fresh
             # candidate. Its receipt remains immutable; the new attempt gets a
@@ -99,21 +141,25 @@ def prepare(memory, payload, max_chars=6000, max_bytes=3072):
         memory.db.execute('INSERT INTO memory_hook_deliveries(identity,receipt,revision,phase,output,expires,lane) VALUES(?,?,?,\'retrieving\',NULL,?,?) '
                           'ON CONFLICT(identity) DO UPDATE SET receipt=excluded.receipt,revision=excluded.revision,'
                           'phase=excluded.phase,output=NULL,expires=excluded.expires,lane=excluded.lane,bindings=NULL',
-                          (identity, receipt, revision, time.time() + 30, lane))
+                          (identity, receipt, revision, time.time() + (30 if deadline is None else max(0,deadline-time.monotonic())), lane))
     try:
         found = memory.recall(prompt, scope=cwd, limit=4, rerank_limit=8,
-                              mode='adaptive' if len(prompt)<=1024 else 'text')
+                              mode=mode if len(prompt)<=1024 else 'text')
         sources = set(r['permalink'] for r in found['results'])
         sources.update(s for r in found['results'] for s in r.get('evidence_sources', []))
         bindings = memory.source_bindings(list(sources))
-        context = _render(found['results'], max_chars, max_bytes)
-        output = {'hookSpecificOutput': {'hookEventName': payload.get('hook_event_name', 'UserPromptSubmit'),
-                                         'additionalContext': context}} if context else {}
         # Do not publish a cached candidate across a source/review change.
         if set(b['source'] for b in bindings) != sources or not memory.validate_sources(bindings) or _revision(memory) != revision:
             _discard(memory, receipt)
             return empty
+        if deadline is not None and time.monotonic()>=deadline:
+            _discard(memory,receipt)
+            return empty
         with _transaction(memory), memory.db:
+            memory.db.execute('BEGIN IMMEDIATE')
+            context,spans=_render(memory.db,lane,found['results'],bindings,max_chars,max_bytes)
+            output={'hookSpecificOutput':{'hookEventName':payload.get('hook_event_name','UserPromptSubmit'),
+                                          'additionalContext':context}} if context else {}
             serialized = json.dumps(output, ensure_ascii=False)
             # A catalog change may be unrelated to this answer. Retrieval has
             # already rechecked current eligibility; suppress only the same
@@ -127,9 +173,11 @@ def prepare(memory, payload, max_chars=6000, max_bytes=3072):
                     break
             if delivered:
                 output = {}
-            changed = memory.db.execute("UPDATE memory_hook_deliveries SET phase='prepared',output=?,bindings=? "
+            changed = memory.db.execute("UPDATE memory_hook_deliveries SET phase='prepared',output=?,bindings=?,basis=? "
                                         "WHERE receipt=? AND phase='retrieving'",
-                                        (json.dumps(output, ensure_ascii=False), json.dumps(bindings,ensure_ascii=False), receipt)).rowcount
+                                        (json.dumps(output, ensure_ascii=False), json.dumps(bindings,ensure_ascii=False), _flush_count(memory.db,lane), receipt)).rowcount
+            if changed and output:
+                memory.db.executemany('INSERT INTO memory_hook_spans VALUES(?,?,?,?)',[(receipt,*span) for span in spans])
         return {'output': output, 'receipt': receipt} if changed else empty
     except BaseException:
         _discard(memory, receipt)

@@ -75,11 +75,11 @@ def choose(store,judge_blocked,index_blocked):
 def judge_group(service,first,first_payload=None):
     """One shared reservation for up to eight source-isolated events; durable results first."""
     from listener import existing_notes
-    from model_synthesis import available_at,estimate_call
+    from model_synthesis import available_at
     from capture_sanitizer import sanitize_capture
     import ingest_delivery
     db=service.store.db
-    from capture_batches import for_job,freeze,execute
+    from capture_batches import batch_estimate,for_job,freeze,execute,member_limit
     frozen=for_job(db,first['id'])
     if frozen is not None:return execute(service,frozen)
     capacity=available_at(db,service.config)
@@ -88,8 +88,9 @@ def judge_group(service,first,first_payload=None):
     # A live member and historical members share one bounded request without starvation.
     rows=db.execute("SELECT * FROM jobs WHERE state IN ('queued','retry') AND json_extract(payload,'$.kind')!='knowledge_review' AND available<=? AND id!=? AND id NOT IN (SELECT job_id FROM memory_capture_batch_members) ORDER BY created LIMIT 32",(time.time(),first['id'])).fetchall()
     entries=[];size=0
+    max_members = member_limit(service.config)
     for row in [first,*rows]:
-        if len(entries)>=8:break
+        if len(entries)>=max_members:break
         p=first_payload if row['id']==first['id'] and first_payload is not None else project_candidate(sanitize_capture(json.loads(row['payload']),'memory').value,row['id'])
         disposition,_,_=triage(p)
         if disposition!='queued':continue
@@ -104,20 +105,20 @@ def judge_group(service,first,first_payload=None):
     model_payload={'batch':[{k:v for k,v in e.items() if not k.startswith('_')} for e in entries]}
     # Include serialized retrieval context, schema/system overhead and output allowance.
     # UTF-8 byte count is deliberately conservative for mixed Chinese/ASCII evidence.
-    estimate=estimate_call(model_payload)
+    estimate=batch_estimate(model_payload)
     capacity=available_at(db,service.config,estimate)
     # A large batch must not reserve tomorrow's capacity while one event fits now.
     while capacity>time.time()+1 and len(entries)>1:
         entries.pop()
         model_payload={'batch':[{k:v for k,v in e.items() if not k.startswith('_')} for e in entries]}
-        estimate=estimate_call(model_payload);capacity=available_at(db,service.config,estimate)
+        estimate=batch_estimate(model_payload);capacity=available_at(db,service.config,estimate)
     if estimate>service.config['max_tokens_per_day']:
         # Even a lone event must be bounded; full source stays in the original job.
         for e in entries:
             e['existing_notes']=[]
             for role in ('user','final'):e['event'][role]=e['event'][role][-1200:]
         model_payload={'batch':[{k:v for k,v in e.items() if not k.startswith('_')} for e in entries]}
-        estimate=estimate_call(model_payload);capacity=available_at(db,service.config,estimate)
+        estimate=batch_estimate(model_payload);capacity=available_at(db,service.config,estimate)
         if estimate>service.config['max_tokens_per_day']:
             with db:db.execute("UPDATE jobs SET state='context_budget_blocked',error='minimum request cannot fit configured daily budget' WHERE id=?",(first['id'],))
             return False

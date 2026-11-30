@@ -86,6 +86,41 @@ class HookDeliveryTests(unittest.TestCase):
         self.assertNotIn('one business effect', self.context(updated))
         self.assertEqual(self.lookups, 2)
 
+    def test_flushed_source_is_removed_from_a_partially_overlapping_answer(self):
+        other=self.vault/'credits.md'
+        other.write_text(markdown({'title':'Credits','scope':self.payload['cwd'],'permalink':'main/credits'},
+                                  'Settlement credits require ledger review.'),encoding='utf-8')
+        admit_note(self.memory,other)
+        first=self.prepare()
+        self.flush(first)
+        overlap=self.prepare(prompt='"ORBIT" OR "Settlement"')
+        self.assertIn('ledger review',self.context(overlap))
+        self.assertNotIn('one business effect',self.context(overlap))
+        self.assertEqual(self.context(self.prepare(prompt='"ORBIT" OR "Settlement"')),self.context(overlap))
+        self.flush(overlap)
+        fresh=self.prepare(prompt='"ORBIT" OR "Settlement"',context_generation=2)
+        self.assertIn('one business effect',self.context(fresh))
+        self.assertIn('ledger review',self.context(fresh))
+
+    def test_overlapping_excerpts_preserve_the_undelivered_literal_suffix(self):
+        body='alpha ' + 'abc ' * 235 + 'overlap proof ' + 'xyz ' * 85 + 'omega remaining evidence.'
+        self.write(body)
+        first=self.prepare(prompt='alpha')
+        self.assertIn('overlap proof',self.context(first))
+        self.assertNotIn('remaining evidence',self.context(first))
+        self.flush(first)
+        second=self.prepare(prompt='omega')
+        self.assertIn('remaining evidence',self.context(second))
+        self.assertIn('main/refund',self.context(second))
+        self.assertNotIn('overlap proof',self.context(second))
+
+    def test_prepared_answer_is_trimmed_after_another_receipt_flushes(self):
+        both=self.prepare(prompt='"ORBIT" OR "unseen"')
+        first=self.prepare()
+        self.assertIn('one business effect',self.context(both))
+        self.flush(first)
+        self.assertEqual(self.prepare(prompt='"ORBIT" OR "unseen"')['output'],{})
+
     def test_changed_prompt_does_not_repeat_identical_already_delivered_evidence(self):
         self.flush(self.prepare())
         second = self.prepare(prompt='ORBIT refund review')

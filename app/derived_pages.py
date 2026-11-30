@@ -10,6 +10,20 @@ TABLES=(
 )
 
 
+def scoped_inputs(memory, scope):
+    """Conservatively bind all eligible inputs that can affect this scope.
+
+    Semantic recall can make a newly added note relevant without lexical overlap,
+    so a same-scope change requires review. Another project's revision does not.
+    Review identity is separate from the unchanged Markdown source version.
+    """
+    with memory._catalog_read():
+        notes = memory._selected(scope, None, None, False, None)
+        return sorted([[note['path'], memory.catalog.source_version(note['path']),
+                        note['permalink'], note['scope'], note.get('_admission', {}).get('review_id'),
+                        sorted(note.get('evidence_sources', []))] for note in notes], key=lambda row: row[0])
+
+
 def page(memory,name,query,scope,identity,*,refresh=False,generator=None,history=False,version=None):
     from memory_runtime import atomic_text,markdown,parse_note
     db=memory.db
@@ -37,8 +51,11 @@ def page(memory,name,query,scope,identity,*,refresh=False,generator=None,history
     if current:
         previous=json.loads(db.execute('SELECT payload FROM memory_page_versions WHERE name=? AND id=?',(identity,current['version'])).fetchone()[0])
     sources_current=not previous or bool(previous.get('source_bindings')) and memory.validate_sources(previous['source_bindings'])
+    inputs = scoped_inputs(memory, scope)
     generation=memory._generation()
-    stale=not previous or not sources_current or bool(current['invalid_reason']) or previous['generation']!=generation or previous['query']!=query
+    input_change = previous and (previous['scoped_inputs'] != inputs if 'scoped_inputs' in previous
+                                 else previous['generation'] != generation)
+    stale=not previous or not sources_current or bool(current['invalid_reason']) or bool(input_change) or previous['query']!=query
     stable=uuid5(NAMESPACE_URL,identity).hex
     projection=memory._managed_path('engineering/knowledge-pages',stable+'.md')
 
@@ -62,10 +79,11 @@ def page(memory,name,query,scope,identity,*,refresh=False,generator=None,history
             bindings=[b for b in source_versions if b['source'] in candidate['citations']]
             if set(b['source'] for b in bindings)!=set(candidate['citations']) or not memory.validate_sources(bindings):
                 raise ValueError('source_changed_during_generation')
-            if memory._generation()!=generation:raise ValueError('source_changed_during_generation')
+            if scoped_inputs(memory, scope) != inputs:raise ValueError('source_changed_during_generation')
             revision=uuid4().hex
             value={'version':revision,'query':query,'content':candidate['answer'],'citations':candidate['citations'],
-                   'generation':generation,'source_bindings':bindings,'validation':candidate.get('validation',{'coverage':'exact_evidence_only'})}
+                   'generation':generation,'source_bindings':bindings,'scoped_inputs':inputs,
+                   'validation':candidate.get('validation',{'coverage':'exact_evidence_only'})}
             own_projection()
             archive=memory._managed_path('engineering/knowledge-pages',stable+'/versions/'+revision+'.md')
             atomic_text(archive,render(value))
@@ -74,7 +92,7 @@ def page(memory,name,query,scope,identity,*,refresh=False,generator=None,history
                 db.execute('BEGIN IMMEDIATE')
                 now_current=db.execute('SELECT version FROM memory_page_current WHERE name=?',(identity,)).fetchone()
                 if (now_current[0] if now_current else None)!=(current['version'] if current else None):raise ValueError('page_changed_during_generation')
-                if not memory.validate_sources(bindings) or memory._generation()!=generation:raise ValueError('source_changed_before_publish')
+                if not memory.validate_sources(bindings) or scoped_inputs(memory, scope) != inputs:raise ValueError('source_changed_before_publish')
                 db.execute('INSERT INTO memory_page_versions VALUES(?,?,?,?)',(identity,revision,json.dumps(value,ensure_ascii=False),datetime.now(timezone.utc).isoformat()))
                 db.execute('INSERT OR REPLACE INTO memory_pages VALUES(?,?,?,?,?,?)',(identity,query,scope or 'global',generation,value['content'],json.dumps(value['citations'])))
                 db.execute('INSERT OR REPLACE INTO memory_page_current VALUES(?,?,NULL)',(identity,revision))
