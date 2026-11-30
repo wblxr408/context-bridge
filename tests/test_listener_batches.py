@@ -42,6 +42,41 @@ class ListenerBatches(unittest.TestCase):
         self.service.memory.close();self.service.store.db.close()
         self.service = listener.Service(self.home, self.config)
 
+    def test_legacy_unknown_retry_is_not_dispatched_again_while_new_events_continue(self):
+        legacy, _ = self.enqueue('legacy')
+        with self.service.store.db:
+            self.service.store.db.execute("UPDATE jobs SET state='retry',attempts=1,error=? WHERE id=?",
+                ('Memory request deadline exceeded; writes are not automatically retried', legacy))
+            self.service.store.db.execute('INSERT INTO calls(started,tokens) VALUES(?,?)', (self.now, 12000))
+        self.restart()
+        fresh, _ = self.enqueue('fresh', cwd='D:/other');self.now += 31
+        calls = []
+        def judge(config, home, payload, existing, *args, **kwargs):
+            calls.append(copy.deepcopy(payload));return result_for(payload), {'input_tokens': 20, 'output_tokens': 7}
+        with patch.object(listener, 'judge', side_effect=judge):
+            self.service.process_one();self.service.process_one()
+        self.assertEqual([{e['id'] for e in p['batch']} for p in calls], [{fresh}], 'An old unknown dispatch must not be folded into a new paid batch.')
+        held = self.service.store.db.execute('SELECT state,attempts FROM jobs WHERE id=?', (legacy,)).fetchone()
+        self.assertEqual(held['state'], 'reconciliation_required');self.assertEqual(held['attempts'], 1)
+        self.assertEqual(budget_report(self.service.store.db, self.config)['charged_calls'], 2)
+        self.assertEqual(capture_batches.status(self.service.store)['legacy'][0]['job_id'], legacy)
+
+    def test_legacy_returned_response_resumes_local_publication_without_reclassification(self):
+        identity, quote = self.enqueue('returned-legacy')
+        from admission import POLICY
+        judgment = result_for({'batch': [{'id': identity, 'event': {'user': quote}}]})['events'][0]
+        envelope = {'judgment': judgment, 'existing': [], 'admission_policy': POLICY}
+        with self.service.store.db:
+            self.service.store.db.execute("UPDATE jobs SET state='retry',attempts=1,result=?,error='Local save interrupted' WHERE id=?",
+                                          (json.dumps(envelope, ensure_ascii=False), identity))
+            self.service.store.db.execute('INSERT INTO calls(started,tokens) VALUES(?,?)', (self.now, 12000))
+        self.restart();self.now += 31
+        self.service.process_one()
+        self.assertEqual(self.calls, [], 'A retained legacy response must not cause another model call.')
+        rows = self.service.memory.recall('退款', scope='D:/refund', mode='text')['results']
+        self.assertTrue(rows);self.assertIn(quote, rows[0]['excerpt'])
+        self.assertEqual(budget_report(self.service.store.db, self.config)['charged_calls'], 1)
+
     def test_two_scoped_events_share_a_call_but_keep_their_own_evidence(self):
         first, qa = self.enqueue('a')
         second, qb = self.enqueue('b', cwd='D:/other', phrase='独立对账业务键')

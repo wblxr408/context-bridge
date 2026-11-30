@@ -88,6 +88,26 @@ class ListenerConvergence(unittest.TestCase):
         with self.assertRaises(ValueError):
             listener.validate_notes({'notes': [note]}, {'user': quote, 'final': ''}, [])
 
+    def test_selected_listener_home_owns_index_confirmation_without_a_duplicate_config_setting(self):
+        self.config.pop('service_home')
+        # This is the normal custom --home contract: the owner is selected at construction.
+        self.service.memory.close();self.service.store.db.close()
+        self.service = listener.Service(self.home, self.config)
+        quote = '以后在本项目中回答问题时默认使用中文，并完整保留必要的代码标识符。'
+        source = self.turn('selected-owner', quote, '已记录完整声明。')
+        self.service.store.ingest(source, 'codex');self.now += 31;self.service.process_one()
+        def indexed_read(home, message, **kwargs):
+            if Path(home) != self.home:raise ValueError('Index confirmation was routed to an unrelated owner')
+            from memory_integration import mcp_result
+            wanted = message['params']['arguments']['identifier']
+            note = next(n for n in self.service.memory.notes() if n['permalink'] == wanted)
+            return {'result': mcp_result({'permalink': wanted, 'frontmatter': note['meta'], 'content': note['content']})}
+        with patch('resource_client.rpc', side_effect=indexed_read):
+            self.now += 31;self.service.process_one()
+        job = self.service.store.db.execute('SELECT state,error FROM jobs').fetchone()
+        self.assertEqual(job['state'], 'saved', dict(job))
+        self.assertEqual(self.calls, [])
+
     def test_distinct_full_event_ids_publish_distinct_discoverable_originals(self):
         from closure_queue import triage
         quote = '以后在本项目中回答问题时默认使用中文，并完整保留必要的代码标识符。'

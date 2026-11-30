@@ -19,6 +19,8 @@ CREATE TABLE IF NOT EXISTS memory_capture_batch_reconciliations(
  id INTEGER PRIMARY KEY,batch_id TEXT NOT NULL,operation_id TEXT NOT NULL,evidence TEXT NOT NULL,
  result TEXT NOT NULL,usage TEXT NOT NULL,at REAL NOT NULL,state TEXT NOT NULL DEFAULT 'pending',
  error TEXT,updated REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS memory_capture_legacy_recovery(
+ job_id TEXT PRIMARY KEY,prior TEXT NOT NULL,disposition TEXT NOT NULL,at REAL NOT NULL);
 '''
 
 ROUTING_KEYS = {'model_backend', 'model', 'codex_executable', 'codex_runtime_home', 'judge_timeout_seconds', 'otari'}
@@ -50,6 +52,32 @@ def routing(config):
 def for_job(db, identity):
     return db.execute('SELECT b.* FROM memory_capture_batches b JOIN memory_capture_batch_members m '
                       'ON m.batch_id=b.id WHERE m.job_id=?', (identity,)).fetchone()
+
+
+def adopt_legacy(service):
+    """The serialized owner adopts old work without inventing a dispatch receipt."""
+    db = service.store.db
+    key = 'capture-batches-legacy-adopted-v1'
+    if db.execute('SELECT 1 FROM meta WHERE key=?', (key,)).fetchone():return
+    with db:
+        db.execute('BEGIN IMMEDIATE')
+        if db.execute('SELECT 1 FROM meta WHERE key=?', (key,)).fetchone():return
+        rows = db.execute("SELECT * FROM jobs WHERE state IN ('retry','processing','failed') "
+                          "AND (result IS NOT NULL OR attempts>0 OR state='processing') "
+                          'AND id NOT IN (SELECT job_id FROM memory_capture_batch_members)').fetchall()
+        for row in rows:
+            if row['result']:
+                state, disposition, error = 'ready_to_save', 'retained_response', None
+            elif _not_inferred(RuntimeError(row['error'] or '')):
+                continue
+            else:
+                state, disposition = 'reconciliation_required', 'unknown_legacy_dispatch'
+                error = 'Legacy attempt has no frozen dispatch/result receipt; original source and existing charges retained'
+            db.execute('INSERT OR IGNORE INTO memory_capture_legacy_recovery VALUES(?,?,?,?)',
+                       (row['id'], encoded(dict(row)), disposition, time.time()))
+            db.execute('UPDATE jobs SET state=?,available=?,error=? WHERE id=?',
+                       (state, time.time(), error, row['id']))
+        db.execute('INSERT INTO meta VALUES(?,?)', (key, str(time.time())))
 
 
 def freeze(service, entries, estimate):
@@ -262,4 +290,6 @@ def status(store, *, limit=20):
     rows = store.db.execute('SELECT id,state,entries,routing,call_id,error FROM memory_capture_batches ORDER BY created DESC LIMIT ?', (limit,)).fetchall()
     return {'batches': [{'id': r['id'], 'state': r['state'], 'members': [e['id'] for e in json.loads(r['entries'])],
                          'backend': json.loads(r['routing'])['model_backend'], 'call_id': r['call_id'], 'error': r['error']} for r in rows],
-            'receipts': [dict(r) for r in store.db.execute('SELECT id,batch_id,state,error FROM memory_capture_batch_reconciliations ORDER BY id DESC LIMIT ?', (limit,))]}
+            'receipts': [dict(r) for r in store.db.execute('SELECT id,batch_id,state,error FROM memory_capture_batch_reconciliations ORDER BY id DESC LIMIT ?', (limit,))],
+            'legacy': [dict(r) for r in store.db.execute('SELECT r.job_id,r.disposition,j.state,j.error '
+                'FROM memory_capture_legacy_recovery r JOIN jobs j ON j.id=r.job_id ORDER BY r.at DESC LIMIT ?', (limit,))]}

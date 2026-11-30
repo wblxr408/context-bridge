@@ -11,7 +11,7 @@ import asyncio
 import uuid
 from pathlib import Path
 
-def governed(name,*,compatible=True):
+def governed(name,*,compatible=True,service_home=None):
     def decorate(function):
         signature=inspect.signature(function,eval_str=True)
         @wraps(function)
@@ -26,7 +26,7 @@ def governed(name,*,compatible=True):
             if type(history) is not bool:raise ValueError('include_history must be boolean')
             if name in {'bm_write','bm_edit'}:
                 from deferred_writes import WriteQueue
-                home=Path(os.environ.get('ENGINEERING_MEMORY_HOME') or Path.home()/'.codex/services/engineering-memory')
+                home=Path(os.environ.get('ENGINEERING_MEMORY_HOME') or service_home or Path.home()/'.codex/services/engineering-memory')
                 native={k:v for k,v in arguments.items() if k!='context' and v is not None}
                 message={'method':'tools/call','params':{'name':name,'arguments':native},
                          '_engineering_request_key':'sdk:'+uuid.uuid4().hex}
@@ -39,7 +39,7 @@ def governed(name,*,compatible=True):
             from memory_runtime import MemoryRuntime
             from native_lifecycle import NativeLifecycle
             from memory_integration import mcp_result
-            home=Path(os.environ.get('ENGINEERING_MEMORY_HOME') or Path.home()/'.codex/services/engineering-memory')
+            home=Path(os.environ.get('ENGINEERING_MEMORY_HOME') or service_home or Path.home()/'.codex/services/engineering-memory')
             config=json.loads((home/'config.json').read_text(encoding='utf-8'))
             memory=MemoryRuntime(config['vault'],home/'state.sqlite',use_models=False)
             try:

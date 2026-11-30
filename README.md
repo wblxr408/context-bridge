@@ -60,7 +60,7 @@ flowchart LR
 
 ## 环境与安装
 
-当前部署脚本针对 **Windows + Python 3.12**。2026-11-30 优化候选的原生 MCP 与本地模型业务验收使用 Basic Memory **1.0.0**、FastEmbed **0.8.1**；依赖记录见 [requirements.txt](requirements.txt)。上方 2026-10-13 的部署记录使用 Basic Memory 0.23.2。优化分支仍在合并安装版 listener、SDK 和部署流程，完整升级尚待这些工作完成，阶段证据与下一步见 [优化 TODO](docs/token-quality-todo.md)。
+当前部署脚本针对 **Windows + Python 3.12**。2026-11-30 优化候选的原生 MCP 与本地模型业务验收使用 Basic Memory **1.0.0**、FastEmbed **0.8.1**；依赖记录见 [requirements.txt](requirements.txt)。上方 2026-10-13 的部署记录使用 Basic Memory 0.23.2。优化候选已收敛 listener、SDK 及保留业务数据的运行时升级入口；实际启用状态和剩余能力见 [优化 TODO](docs/token-quality-todo.md)。
 
 这是对既有个人记忆安装的升级。运行安装脚本前，目标机器需要已有：
 
@@ -83,23 +83,27 @@ uv pip install --python $MemoryPython -r requirements.txt
 
 MCP、Hook 和后台任务必须使用这个安装了 Basic Memory 与 FastEmbed 的同一环境。只指向另一个没有这些依赖的 Python，会在真实请求中报依赖错误。
 
-完整增强升级与 checkpoint 专项升级：
+升级既有运行时，保留已选模型、资源限额、用户配置、原文和队列：
 
 ```powershell
-& $MemoryPython install.py
+& $MemoryPython install.py --runtime-only
 # 已具备增强检索与监听器、仅升级 checkpoint 时使用：
 & $MemoryPython install_checkpoint.py
 ```
 
-脚本取得原监听锁后更新代码和配置，再恢复原任务；备份保留在执行目录。完成后重连客户端中的 `basic-memory`，使新进程加载新代码。作者本机已部署，无需因克隆仓库重复安装。
+默认入口与 `--runtime-only` 相同。安装器取得原 listener 字节锁后，整体替换 app 目录并更新兼容的 SDK/stdio 适配器；保留计划任务动作和 B03 包装入口，不重置模型或执行全量索引重建。备份及确切回执位于服务目录 `backups/runtime-<id>/`。需要不同于原安装代码的兼容回退版本时，用 `--rollback-source <reviewed-source-root>` 指定已验证来源。模型、计费、批次和主库的兼容性须由相应业务场景证明，版本标签本身不构成验收。
 
-恢复先前完整安装：
+服务重启后用实际读写确认新入口。已加载旧 SDK 的长期进程需要重新连接以加载新适配器；其他聊天的绑定与配置不由安装器重写。尚无原始派发/结果凭据的旧重试会保留原文和费用并进入 `reconciliation_required`，不会自动加入新批次；`batch-status --home <service-home>` 的 `legacy` 字段提供对应审计入口。
+
+按升级返回的确切回执回退代码，保留升级后新增的原文、审阅和队列：
 
 ```powershell
-& $MemoryPython install.py --restore '<backup-directory>'
+& $MemoryPython install.py --runtime-restore '<service-home>/backups/runtime-<id>/receipt.json'
 ```
 
-该恢复入口适用于 `install.py` 生成的完整备份。checkpoint 专项部署失败时，安装器按其专项备份恢复；不要将不同备份格式混用。
+旧代际回执不能覆盖更新的运行时。回退中断时保留停止状态，可按同一回执继续；SDK 文件有未知后续修改时保留现场供审阅。隔离或自定义服务可显式使用 `--home <service-home> --already-stopped`，仍须取得实际 listener 锁；此模式不改写全局 SDK、插件或计划任务。
+
+历史全量模型/配置迁移保留为显式 `--legacy-full`，历史含数据库备份的恢复仍为 `--restore <legacy-backup-directory>`；这两条路径只适用于原默认服务，不接受自定义运行时目标，不能与新回执混用。checkpoint 专项部署继续使用自身备份格式。
 
 ## 日常使用
 
@@ -204,7 +208,8 @@ tests/                消费行为、边界、恢复及 MCP 功能回归
 openspec/             已有需求、设计、规格与完成记录
 docs/                 实施说明、现场评价及安装验收证据
 deployment.py         既有配置变换、备份及恢复
-install.py            完整增强升级
+install.py            默认运行时升级；显式历史全量迁移
+runtime_deployment.py 运行时/SDK 回退，保留当前业务数据
 install_checkpoint.py checkpoint 专项升级
 accept_*.py           真实客户端业务验收入口
 ```

@@ -410,7 +410,9 @@ def verify_files(config, files):
 
 class Service:
     def __init__(self, home, config):
-        self.home=Path(home); self.config=config; self.store=Store(home)
+        self.home=Path(home)
+        config['service_home']=str(self.home)
+        self.config=config; self.store=Store(home)
         self.lock=threading.Lock(); self.events=set(); self.moves=[]; self.wake=threading.Event()
         self.stop=threading.Event(); self.observer=None
         self.memory = runtime_from_config(config, home)
@@ -489,7 +491,8 @@ class Service:
 
     def process_one(self):
         db=self.store.db; now=time.time()
-        from capture_batches import recover_started,drain_receipts
+        from capture_batches import recover_started,drain_receipts,adopt_legacy
+        adopt_legacy(self)
         recover_started(self)
         drain_receipts(self)
         from closure_progress import track
@@ -618,6 +621,8 @@ class Service:
             from adapter_reconcile import reconcile as reconcile_adapters
             adapters=reconcile_adapters(self.home)
             atomic_json(self.home/'adapter-reconciliation.json',adapters)
+            from capture_batches import adopt_legacy
+            adopt_legacy(self)
             from closure_recovery import recover
             logging.info('Operational recovery: %s',recover(self.store))
             self.observer.start();observer_started=True
