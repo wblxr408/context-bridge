@@ -1,0 +1,62 @@
+{
+  "measured_at": "2026-11-30T08:30:06Z",
+  "execution": "Local Windows; isolated synthetic vault and existing Python sqlite3; no model/API calls",
+  "baseline": {
+    "commit": "bdb8d8f",
+    "app_source": "D:/ContextRail/.context-rail/b02-baseline-bdb8d8f/app",
+    "receipt": "D:/ContextRail/.context-rail/b02-catalog-original-bdb8d8f.json",
+    "catalog_events": false,
+    "corpus_notes": 1004,
+    "samples_per_case": 12,
+    "quality_cases": 4,
+    "quality_failures": 0,
+    "warm_recall": {
+      "p50_ms": 1203.7987,
+      "p95_ms": 1321.8678
+    },
+    "warm_revision": {
+      "p50_ms": 2163.1601,
+      "p95_ms": 2351.1753
+    },
+    "revision_response_bytes": 172650
+  },
+  "candidate": {
+    "source": "This commit; event-fed MemoryRuntime harness",
+    "receipt": "D:/ContextRail/.context-rail/b02-catalog-final.json",
+    "catalog_events": true,
+    "corpus_notes": 1004,
+    "samples_per_case": 12,
+    "quality_cases": 4,
+    "quality_failures": 0,
+    "warm_recall": {
+      "p50_ms": 2.532,
+      "p95_ms": 3.8984
+    },
+    "warm_revision": {
+      "p50_ms": 0.0197,
+      "p95_ms": 0.0864
+    },
+    "revision_response_bytes": 188
+  },
+  "contracts": [
+    "English refund evidence with exact source",
+    "Chinese refund/idempotency evidence",
+    "sdk.v2-client identifier remains one token",
+    "Unrelated project gets no source"
+  ],
+  "tests": {
+    "catalog_behavior": 20,
+    "indexed_retrieval": 6,
+    "affected_hook_governance_otari": 25,
+    "passed": 51
+  },
+  "provider_tokens": null,
+  "cpu_and_rss": null,
+  "installed_service_enabled": false,
+  "limitations": [
+    "Only text retrieval; dense/adaptive model routing remains pending",
+    "Event-fed mode has not been wired to the installed listener",
+    "Initial scan, pending index rebuilds and changed-revision governance recomputation are not O(1)",
+    "No whole-task model-quality, injection-token or end-to-end latency conclusion"
+  ]
+}

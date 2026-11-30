@@ -5,6 +5,8 @@ retrieval/lifecycle caches inside the listener's existing state database, not an
 """
 from __future__ import annotations
 from collections import Counter, OrderedDict
+from contextlib import contextmanager
+from copy import deepcopy
 from datetime import datetime, timezone
 import json
 import math
@@ -13,7 +15,6 @@ from pathlib import Path
 import re
 import sqlite3
 import threading
-import sys
 import unicodedata
 from uuid import uuid4, uuid5, NAMESPACE_URL
 
@@ -182,7 +183,7 @@ class LocalModels:
 
 
 class MemoryRuntime:
-    def __init__(self, vault, state, use_models=True, cache=None, model_backend=None):
+    def __init__(self, vault, state, use_models=True, cache=None, model_backend=None, *, catalog_events=False):
         self.vault = canonical_path(vault)
         self.state = Path(state).absolute()
         if str(state) != ':memory:':
@@ -205,57 +206,63 @@ class MemoryRuntime:
         self.db.commit()
         self.models = model_backend or (LocalModels(cache or self.state.parent / 'models') if use_models else None)
         self._passages={}
-        self._note_cache=OrderedDict()
-        self.note_cache_limit=16*1024*1024
-        self.note_cache_bytes=0
+        from note_catalog import NoteCatalog
+        self.catalog=NoteCatalog(self.db,self.vault,parse_note,tokens)
+        self._catalog_events=catalog_events
+        self._catalog_ready=False
+        self._catalog_read_depth=0
+        self._events_revision=None
+        self._selected_revision=None
+        self._selected_cache=OrderedDict()
+        self._selected_bytes=0
+        self.selected_cache_limit=8*1024*1024
 
     def close(self):
-        self._note_cache.clear();self.note_cache_bytes=0
+        self.catalog.cache.clear();self.catalog.cache_bytes=0
+        self._selected_cache.clear();self._selected_bytes=0
         self.db.close()
 
+    @contextmanager
+    def _catalog_read(self):
+        if self._catalog_read_depth==0 and (not self._catalog_ready or not self._catalog_events):
+            self.catalog.synchronize(verify=not self._catalog_ready)
+            self._catalog_ready=True
+        self._catalog_read_depth+=1
+        try:yield
+        finally:self._catalog_read_depth-=1
+
+    def catalog_changed(self, *paths):
+        """Apply source events from the existing owner, including a move's two paths."""
+        with self.lock:return self.catalog.synchronize(paths,verify=True)
+
+    def catalog_reconcile(self):
+        """Owner reconciliation after startup, event loss, or an offline interval."""
+        with self.lock:
+            changed=self.catalog.synchronize(verify=True)
+            self._catalog_ready=True
+            return changed
+
+    def source_bindings(self, citations=None):
+        with self.lock,self._catalog_read():
+            return self.catalog.bindings(citations)
+
+    def validate_sources(self, bindings):
+        """Recheck only cited originals before replaying a derived response."""
+        with self.lock:
+            if not isinstance(bindings,list) or any(not isinstance(b,dict) or
+                not all(isinstance(b.get(k),str) and b[k] for k in ('path','source','version')) for b in bindings):return False
+            for binding in bindings:
+                path=self.vault/binding['path']
+                if self.catalog._identity(path)!=binding['path']:return False
+            self.catalog.synchronize([self.vault/b['path'] for b in bindings],verify=True)
+            return all(self.catalog.source_version(b['path'])==b['version'] for b in bindings)
+
     def notes(self):
-        found = []
-        seen=set()
-        for path in self.vault.rglob('*.md'):
-            relative = path.relative_to(self.vault)
-            if '_templates' in relative.parts or any(p.startswith('.') for p in relative.parts):
-                continue
-            if 'knowledge-pages' in relative.parts or 'observations' in relative.parts:
-                continue  # Materialized projections must not feed their own evidence loop.
-            try:
-                # Canonical file containment guards junction/symlink escape without directory handles.
-                if not canonical_path(path).is_relative_to(self.vault):
-                    continue
-                seen.add(path)
-                stamp=path.stat();version=(stamp.st_mtime_ns,stamp.st_size,stamp.st_ctime_ns)
-                cached=self._note_cache.get(path)
-                if cached and cached[0]==version:
-                    self._note_cache.move_to_end(path);found.append(cached[1]);continue
-                if cached:
-                    self.note_cache_bytes-=cached[2];del self._note_cache[path]
-                note=parse_note(path,self.vault)
-                # Do not cache a torn version if a source changed during its read.
-                after=path.stat()
-                if version==(after.st_mtime_ns,after.st_size,after.st_ctime_ns):
-                    def weight(value):
-                        size=sys.getsizeof(value)
-                        if isinstance(value,dict):size+=sum(weight(k)+weight(v) for k,v in value.items())
-                        elif isinstance(value,(list,tuple)):size+=sum(weight(v) for v in value)
-                        return size
-                    size=weight(note)+weight(version)+weight(str(path))+256
-                    while self._note_cache and self.note_cache_bytes+size>self.note_cache_limit:
-                        _,old=self._note_cache.popitem(last=False);self.note_cache_bytes-=old[2]
-                    if size<=self.note_cache_limit:
-                        self._note_cache[path]=(version,note,size);self.note_cache_bytes+=size
-                found.append(note)
-            except (OSError, yaml.YAMLError):
-                continue
-        for path in set(self._note_cache)-seen:
-            self.note_cache_bytes-=self._note_cache.pop(path)[2]
         from admission import attach
-        attached=attach(self.db,found)
-        for note in attached:note['scope']=self.resolve_scope(note['scope'])
-        return attached
+        with self.lock,self._catalog_read():
+            attached=attach(self.db,self.catalog.notes())
+            for note in attached:note['scope']=self.resolve_scope(note['scope'])
+            return attached
 
     def resolve_scope(self,scope):
         if not scope:return scope
@@ -266,6 +273,23 @@ class MemoryRuntime:
         return scope
 
     def _selected(self, scope, after, before, include_history, metadata):
+        from note_catalog import weight
+        revision=self.catalog.revision()
+        if self._selected_revision!=revision:
+            self._selected_cache.clear();self._selected_bytes=0;self._selected_revision=revision
+        identity=json.dumps([scope,after,before,include_history,metadata],ensure_ascii=False,sort_keys=True,default=str)
+        if identity in self._selected_cache:
+            self._selected_cache.move_to_end(identity)
+            return self._selected_cache[identity][0]
+        result=self._select_current(scope,after,before,include_history,metadata)
+        size=weight(result)+weight(identity)
+        if size<=self.selected_cache_limit:
+            while self._selected_cache and (len(self._selected_cache)>=4 or self._selected_bytes+size>self.selected_cache_limit):
+                self._selected_bytes-=self._selected_cache.popitem(last=False)[1][1]
+            self._selected_cache[identity]=(result,size);self._selected_bytes+=size
+        return result
+
+    def _select_current(self, scope, after, before, include_history, metadata):
         result = []
         after, before = date_value(after), date_value(before)
         notes = self.notes()
@@ -320,7 +344,7 @@ class MemoryRuntime:
     def governance(self, identifier=None, refresh=False, *, deduplicate=True):
         """Current source-derived audit, also used by native search and explicit reads."""
         from knowledge_lifecycle import build_view, report
-        with self.lock:
+        with self.lock,self._catalog_read():
             if refresh:self._publish_observations()
             notes=self.notes()
             # Native search can see projections; enhanced recall never feeds them back.
@@ -367,9 +391,8 @@ class MemoryRuntime:
         q = self.models.embed([query])[0]
         ranked = []
         for note in notes:
-            source = self.vault / note['path']
-            stamp = source.stat()
-            version = json.dumps([stamp.st_mtime_ns,stamp.st_size,note['content'] if note['meta'].get('memory_event') else None],ensure_ascii=False)
+            version = json.dumps([self.catalog.source_version(note['path']),note.get('_admission',{}).get('review_id'),
+                                  note['content'] if note['meta'].get('memory_event') else None],ensure_ascii=False)
             model = getattr(self.models, 'embedding_name', type(self.models).__name__)
             row = self.db.execute('SELECT vector FROM memory_vectors WHERE path=? AND version=? AND model=?',
                                   (note['path'], version, model)).fetchone()
@@ -405,6 +428,24 @@ class MemoryRuntime:
         if mode not in {'text', 'hybrid', 'vector'} or not 1 <= limit <= 100 or page < 1:
             raise ValueError('Invalid search mode or pagination')
         if type(graph_hops) is not int or not 0<=graph_hops<=3:raise ValueError('Graph hops must be 0..3')
+        with self.lock,self._catalog_read():
+            for _ in range(2):
+                revision=self.catalog.revision()
+                result=self._recall(query,scope=scope,after=after,before=before,include_history=include_history,
+                    mode=mode,limit=limit,page=page,metadata=metadata,graph_hops=graph_hops,
+                    rerank_limit=rerank_limit,include_revision=include_revision)
+                sources={r['permalink'] for r in result['results']}
+                sources.update(s for r in result['results'] for s in r['evidence_sources'])
+                bindings=self.catalog.bindings(sources)
+                if (set(b['source'] for b in bindings)==sources and self.validate_sources(bindings)
+                    and self.catalog.revision()==revision):return result
+            # Sources still changing: withhold uncertain context, rather than emit
+            # a previous reviewed version or loop indefinitely in an optional hook.
+            return {**result,'results':[],'total':0,'evidence_boundary':'Sources changed during retrieval; retry for current evidence.',
+                    **({'catalog_revision':self._query_revision_value()} if include_revision else {})}
+
+    def _recall(self, query, *, scope, after, before, include_history, mode, limit, page,
+                metadata, graph_hops, rerank_limit, include_revision):
         with self.lock:
             self._passages={}
             notes = self._selected(scope, after, before, include_history, metadata)
@@ -413,13 +454,13 @@ class MemoryRuntime:
             for note in sorted(notes, key=lambda n: (n['date'], n['path'])):
                 by_id[note['permalink']] = note
             notes = list(by_id.values())
-            counters = {n['permalink']: Counter(tokens(n['title'] * 3 + '\n' + n['content'])) for n in notes}
+            boolean = bool(re.search(r'\b(AND|OR|NOT)\b|"[^\"]+"', query))
+            counters = {n['permalink']: Counter(tokens(n['title'] * 3 + '\n' + n['content'])) for n in notes} if boolean else {}
             df = Counter(t for c in counters.values() for t in c)
             lengths = {pid: sum(c.values()) for pid, c in counters.items()}
             avg = sum(lengths.values()) / max(1, len(lengths)) or 1
             terms = set(tokens(query))
             lexical = []
-            boolean = bool(re.search(r'\b(AND|OR|NOT)\b|"[^\"]+"', query))
             expressions = re.findall(r'"([^"]+)"|\b(AND|OR|NOT)\b|([^\s"]+)', query)
             def literal_match(body):
                 if not boolean:
@@ -435,7 +476,7 @@ class MemoryRuntime:
                         hit = (quoted or bare).casefold() in body.casefold()
                         current.append(not hit if negate else hit); negate = False
                 return any(groups + [all(current)])
-            for note in notes:
+            for note in notes if boolean else []:
                 pid, body = note['permalink'], note['title'] + '\n' + note['content']
                 if not literal_match(body):
                     continue
@@ -449,6 +490,15 @@ class MemoryRuntime:
                 if score or (boolean and literal_match(body)):
                     lexical.append((score or 0.001, pid))
             lexical.sort(reverse=True)
+            if not boolean:
+                by_path={n['path']:n for n in notes}
+                lexical=[]
+                for path,score in self.catalog.lexical(terms,list(by_path),history=include_history):
+                    note=by_path[path]
+                    # Claims can have a narrower current projection than their raw
+                    # event note; exact-token validation also guards FTS token limits.
+                    if terms.intersection(tokens(note['title']+'\n'+note['content'])):
+                        lexical.append((score,note['permalink']))
             dense = self._dense(query, notes) if self.models and mode != 'text' and not boolean else []
             if mode == 'vector' and not self.models:
                 raise ValueError('Vector retrieval requires the configured multilingual model')
@@ -489,9 +539,9 @@ class MemoryRuntime:
             results = [{'title': by_id[p]['title'], 'permalink': p, 'path': by_id[p]['path'],
                         'excerpt': self._excerpt(by_id[p], terms), 'date': by_id[p]['date'],
                         'status': by_id[p]['status'], 'scope': by_id[p]['scope'],
-                        'governance':by_id[p]['governance'],'evidence_sources':by_id[p]['evidence_sources'],
+                        'governance':deepcopy(by_id[p]['governance']),'evidence_sources':list(by_id[p]['evidence_sources']),
                         'score': ranks[p], 'retrieval': reasons[p],
-                        'time_provenance':by_id[p].get('time_provenance'),
+                        'time_provenance':deepcopy(by_id[p].get('time_provenance')),
                         'source_session':by_id[p]['meta'].get('session_id'),
                         'source_event':by_id[p]['meta'].get('source_event') or by_id[p]['meta'].get('memory_event')} for p in page_ids]
             return {'results': results, 'total': len(order), 'page': page, 'mode': mode,
@@ -538,7 +588,7 @@ class MemoryRuntime:
             raise ValueError('A source event must use one trusted project scope')
         payload = {'claims': claims, 'sources': sources, 'occurred_at': occurred, '_capture':processed.provenance()}
         serialized = json.dumps(payload, ensure_ascii=False, sort_keys=True)
-        with self.lock:
+        with self.lock,self._catalog_read():
             # Reject projection directories redirected outside the authoritative vault.
             for folder in ('engineering','engineering/memory-facts','engineering/observations'):
                 target=self.vault/folder
@@ -565,7 +615,9 @@ class MemoryRuntime:
                             'history_origin':'retained_fact'},
                            '\n\n'.join(c['value'] + '\n\n> ' + c['quote'] for c in claims))
             # Publish authoritative source before caching; retry rebuilds a missing cache.
-            atomic_text(self._event_path(event_id), raw)
+            if not target.is_file() or target.read_text(encoding='utf-8')!=raw:
+                atomic_text(target, raw)
+            self.catalog_changed(self._event_path(event_id))
             with self.db:
                 self.db.execute('INSERT OR IGNORE INTO memory_events VALUES(?,?)', (event_id, serialized))
             self._publish_observations()
@@ -573,12 +625,12 @@ class MemoryRuntime:
                     'source': str(self._event_path(event_id))}
 
     def _reconcile_events(self):
+        revision=self.catalog.revision()
+        if self._events_revision==revision:return
         present = {}
-        folder=self._managed_path('engineering/memory-facts','.boundary').parent
-        for path in folder.glob('*.md'):
+        for note in self.catalog.notes(events_only=True):
+            if Path(note['path']).parent.as_posix()!='engineering/memory-facts':continue
             try:
-                if not canonical_path(path).is_relative_to(self.vault):continue
-                note = parse_note(path, self.vault)
                 event = note['meta'].get('memory_event')
                 payload = note['meta'].get('memory_payload')
                 if event and isinstance(payload, dict):
@@ -594,10 +646,11 @@ class MemoryRuntime:
                 if row[0] not in present:
                     self.db.execute('DELETE FROM memory_events WHERE id=?', (row[0],))
             for event, payload in present.items():
-                self.db.execute('INSERT INTO memory_events VALUES(?,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload', (event,payload))
+                self.db.execute('INSERT INTO memory_events VALUES(?,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload WHERE payload!=excluded.payload', (event,payload))
+        self._events_revision=revision
 
     def observations(self, scope=None):
-        with self.lock:
+        with self.lock,self._catalog_read():
             self._reconcile_events()
             scope=self.resolve_scope(scope)
             catalog=self.notes()
@@ -660,6 +713,7 @@ class MemoryRuntime:
     def forget_event(self, event_id):
         with self.lock:
             self._event_path(event_id).unlink(missing_ok=True)
+            self.catalog_changed(self._event_path(event_id))
             with self.db:
                 self.db.execute('DELETE FROM memory_events WHERE id=?', (event_id,))
             # Remove all owned projections and regenerate from remaining authoritative events.
@@ -743,21 +797,7 @@ class MemoryRuntime:
         return {'status':'evidence_only', 'answer':answer, 'citations':citations, 'evidence':evidence}
 
     def _generation(self):
-        self._reconcile_events()
-        # Revision tokens are cache invalidation metadata, never functional acceptance hashes.
-        sources=[]
-        for note in self.notes():
-            stamp=(self.vault/note['path']).stat()
-            sources.append((note['path'],stamp.st_mtime_ns,stamp.st_size,stamp.st_ctime_ns))
-        # Daily policy boundary invalidates derived pages even if source files did not change.
-        sources.append(('__lifecycle_day__',datetime.now(timezone.utc).date().isoformat(),0,0))
-        from knowledge_lifecycle import build_view
-        view=build_view(self.notes())
-        sources.append(('__lifecycle_states__',json.dumps(sorted((p,v['state']) for p,v in view.items())),0,0))
-        sources.append(('__admission_reviews__',json.dumps(sorted((n['path'],n.get('_admission',{}).get('review_id')) for n in self.notes())),0,0))
-        sources.append(('__observation_states__',json.dumps(sorted((r['scope'],r['subject'],r['predicate'],r['status'],
-            [h['event_id'] for h in r['current_evidence']]) for r in self.observations())),0,0))
-        return json.dumps(sorted(sources), ensure_ascii=False)
+        with self.lock,self._catalog_read():return self.catalog.revision()
 
     def query_revision(self):
         """Existing catalog's revision for bound query reuse; never starts a model."""

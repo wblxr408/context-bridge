@@ -70,6 +70,8 @@ class RemoteRuntime:
         return result['structuredContent']['result']
     def recall(self,*args,**kwargs):return self.invoke('recall',*args,**kwargs)
     def query_revision(self):return self.invoke('query_revision')
+    def source_bindings(self,citations=None):return self.invoke('source_bindings',citations)
+    def validate_sources(self,bindings):return self.invoke('validate_sources',bindings)
     def notes(self):return self.invoke('notes')
     def observations(self,*args,**kwargs):return self.invoke('observations',*args,**kwargs)
     def governance(self,*args,**kwargs):return self.invoke('governance',*args,**kwargs)

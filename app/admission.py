@@ -36,7 +36,11 @@ def review(db,note,decision,scope,reason,evidence):
 
 def attach(db,notes):
     # Read the latest *decision*, not any old accepted revision resurrected by a revert.
-    rows={r['path']:dict(r) for r in db.execute('SELECT * FROM admission_reviews WHERE id IN (SELECT max(id) FROM admission_reviews GROUP BY path)')}
+    paths=list(dict.fromkeys(n['path'] for n in notes));rows={}
+    for start in range(0,len(paths),128):
+        chunk=paths[start:start+128];placeholders=','.join('?' for _ in chunk)
+        rows.update((r['path'],dict(r)) for r in db.execute(
+            f'SELECT * FROM admission_reviews WHERE id IN (SELECT max(id) FROM admission_reviews WHERE path IN ({placeholders}) GROUP BY path)',chunk))
     result=[]
     for note in notes:
         n=dict(note);r=rows.get(n['path']);same=r is not None and r['document']==document(n)

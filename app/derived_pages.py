@@ -36,8 +36,9 @@ def page(memory,name,query,scope,identity,*,refresh=False,generator=None,history
     previous=None
     if current:
         previous=json.loads(db.execute('SELECT payload FROM memory_page_versions WHERE name=? AND id=?',(identity,current['version'])).fetchone()[0])
+    sources_current=not previous or bool(previous.get('source_bindings')) and memory.validate_sources(previous['source_bindings'])
     generation=memory._generation()
-    stale=not previous or bool(current['invalid_reason']) or previous['generation']!=generation or previous['query']!=query
+    stale=not previous or not sources_current or bool(current['invalid_reason']) or previous['generation']!=generation or previous['query']!=query
     stable=uuid5(NAMESPACE_URL,identity).hex
     projection=memory._managed_path('engineering/knowledge-pages',stable+'.md')
 
@@ -55,12 +56,14 @@ def page(memory,name,query,scope,identity,*,refresh=False,generator=None,history
     if refresh or not previous:
         candidate={};attempt=uuid4().hex;failure=None
         try:
+            source_versions=memory.source_bindings()
             candidate=memory.reflect(query,scope,generator)
             if candidate.get('status')=='insufficient_evidence':raise ValueError('insufficient_evidence')
+            bindings=[b for b in source_versions if b['source'] in candidate['citations']]
+            if set(b['source'] for b in bindings)!=set(candidate['citations']) or not memory.validate_sources(bindings):
+                raise ValueError('source_changed_during_generation')
             if memory._generation()!=generation:raise ValueError('source_changed_during_generation')
             revision=uuid4().hex
-            catalog={r[0]:r[1:] for r in json.loads(generation)}
-            bindings=[{'source':n['permalink'],'path':n['path'],'version':catalog.get(n['path'])} for n in memory.notes() if n['permalink'] in candidate['citations']]
             value={'version':revision,'query':query,'content':candidate['answer'],'citations':candidate['citations'],
                    'generation':generation,'source_bindings':bindings,'validation':candidate.get('validation',{'coverage':'exact_evidence_only'})}
             own_projection()
@@ -71,7 +74,7 @@ def page(memory,name,query,scope,identity,*,refresh=False,generator=None,history
                 db.execute('BEGIN IMMEDIATE')
                 now_current=db.execute('SELECT version FROM memory_page_current WHERE name=?',(identity,)).fetchone()
                 if (now_current[0] if now_current else None)!=(current['version'] if current else None):raise ValueError('page_changed_during_generation')
-                if memory._generation()!=generation:raise ValueError('source_changed_before_publish')
+                if not memory.validate_sources(bindings) or memory._generation()!=generation:raise ValueError('source_changed_before_publish')
                 db.execute('INSERT INTO memory_page_versions VALUES(?,?,?,?)',(identity,revision,json.dumps(value,ensure_ascii=False),datetime.now(timezone.utc).isoformat()))
                 db.execute('INSERT OR REPLACE INTO memory_pages VALUES(?,?,?,?,?,?)',(identity,query,scope or 'global',generation,value['content'],json.dumps(value['citations'])))
                 db.execute('INSERT OR REPLACE INTO memory_page_current VALUES(?,?,NULL)',(identity,revision))

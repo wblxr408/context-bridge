@@ -17,7 +17,9 @@ def _transaction(memory):
 def _table(db):
     db.execute('''CREATE TABLE IF NOT EXISTS memory_hook_deliveries(
         identity TEXT PRIMARY KEY,receipt TEXT UNIQUE,revision TEXT,phase TEXT,
-        output TEXT,expires REAL,lane TEXT)''')
+        output TEXT,expires REAL,lane TEXT,bindings TEXT)''')
+    if 'bindings' not in {row[1] for row in db.execute('PRAGMA table_info(memory_hook_deliveries)')}:
+        db.execute('ALTER TABLE memory_hook_deliveries ADD COLUMN bindings TEXT')
     db.execute('CREATE INDEX IF NOT EXISTS memory_hook_lane ON memory_hook_deliveries(lane,phase)')
 
 
@@ -70,6 +72,12 @@ def prepare(memory, payload, max_chars=6000, max_bytes=3072):
                           ensure_ascii=False, sort_keys=True)
     lane = json.dumps([POLICY, session, scope_key(cwd), payload.get('task_id') or session,
                        payload.get('context_generation', 0)], ensure_ascii=False, sort_keys=True)
+    validated_receipt = None
+    with _transaction(memory):
+        _table(memory.db)
+        cached = memory.db.execute("SELECT receipt,bindings FROM memory_hook_deliveries WHERE identity=? AND phase='prepared'", (identity,)).fetchone()
+    if cached and cached[1] is not None and memory.validate_sources(json.loads(cached[1])):
+        validated_receipt = cached[0]
     revision = _revision(memory)
     receipt = uuid4().hex
     with _transaction(memory), memory.db:
@@ -80,19 +88,22 @@ def prepare(memory, payload, max_chars=6000, max_bytes=3072):
         if prior and prior[1] == revision:
             if prior[2] == 'flushed' or prior[2] == 'retrieving' and prior[4] > time.time():
                 return empty
-            if prior[2] == 'prepared':
+            if prior[2] == 'prepared' and prior[0] == validated_receipt:
                 return {'output': json.loads(prior[3]), 'receipt': prior[0]}
-        memory.db.execute('INSERT INTO memory_hook_deliveries VALUES(?,?,?,\'retrieving\',NULL,?,?) '
+        memory.db.execute('INSERT INTO memory_hook_deliveries(identity,receipt,revision,phase,output,expires,lane) VALUES(?,?,?,\'retrieving\',NULL,?,?) '
                           'ON CONFLICT(identity) DO UPDATE SET receipt=excluded.receipt,revision=excluded.revision,'
-                          'phase=excluded.phase,output=NULL,expires=excluded.expires,lane=excluded.lane',
+                          'phase=excluded.phase,output=NULL,expires=excluded.expires,lane=excluded.lane,bindings=NULL',
                           (identity, receipt, revision, time.time() + 30, lane))
     try:
         found = memory.recall(prompt, scope=cwd, limit=4, rerank_limit=8)
+        sources = set(r['permalink'] for r in found['results'])
+        sources.update(s for r in found['results'] for s in r.get('evidence_sources', []))
+        bindings = memory.source_bindings(list(sources))
         context = _render(found['results'], max_chars, max_bytes)
         output = {'hookSpecificOutput': {'hookEventName': payload.get('hook_event_name', 'UserPromptSubmit'),
                                          'additionalContext': context}} if context else {}
         # Do not publish a cached candidate across a source/review change.
-        if _revision(memory) != revision:
+        if set(b['source'] for b in bindings) != sources or not memory.validate_sources(bindings) or _revision(memory) != revision:
             _discard(memory, receipt)
             return empty
         with _transaction(memory), memory.db:
@@ -102,9 +113,9 @@ def prepare(memory, payload, max_chars=6000, max_bytes=3072):
                                           (lane, revision, serialized)).fetchone()
             if delivered:
                 output = {}
-            changed = memory.db.execute("UPDATE memory_hook_deliveries SET phase='prepared',output=? "
+            changed = memory.db.execute("UPDATE memory_hook_deliveries SET phase='prepared',output=?,bindings=? "
                                         "WHERE receipt=? AND phase='retrieving'",
-                                        (json.dumps(output, ensure_ascii=False), receipt)).rowcount
+                                        (json.dumps(output, ensure_ascii=False), json.dumps(bindings,ensure_ascii=False), receipt)).rowcount
         return {'output': output, 'receipt': receipt} if changed else empty
     except BaseException:
         _discard(memory, receipt)
