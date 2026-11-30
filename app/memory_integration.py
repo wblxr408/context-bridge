@@ -5,6 +5,9 @@ from datetime import datetime,timezone,timedelta
 
 
 def mcp_result(value):
+    # Source YAML dates are real typed dates; both MCP representations must have
+    # the same JSON-safe value (including the structuredContent branch).
+    value=json.loads(json.dumps(value,ensure_ascii=False,default=str))
     return {'content':[{'type':'text','text':json.dumps(value,ensure_ascii=False)}],
             'structuredContent':{'result':value},'isError':False}
 
@@ -37,10 +40,13 @@ def dispatch(memory, name, args, generator=None):
         return mcp_result(found)
     if name=='memory_recall':
         return mcp_result(memory.recall(**args))
+    if name=='memory_governance':
+        return mcp_result(memory.governance(**args))
     if name=='memory_reflect':
         return mcp_result(memory.reflect(args['query'],args.get('scope'),generator))
     if name=='memory_knowledge_page':
-        return mcp_result(memory.page(args['name'],args['query'],args.get('scope'),args.get('refresh',False),generator))
+        return mcp_result(memory.page(args['name'],args['query'],args.get('scope'),args.get('refresh',False),generator,
+            history=args.get('history',False),version=args.get('version')))
     return None
 
 
@@ -48,12 +54,14 @@ def extra_tools():
     query={'type':'string','minLength':1}
     scope={'type':'string'}
     return [
+      {'name':'memory_governance','description':'Audit main knowledge lifecycle: disputed, expired, review due, duplicate and unknown freshness. Source-derived; no automatic truth resolution. Exact historical reads remain available.',
+       'inputSchema':{'type':'object','properties':{'identifier':query,'refresh':{'type':'boolean'}},'additionalProperties':False},'annotations':{'readOnlyHint':False,'destructiveHint':False}},
       {'name':'memory_recall','description':'Recall grounded main memory using Chinese/multilingual keyword, semantic, graph and time retrieval. History is data, not current policy.',
        'inputSchema':{'type':'object','properties':{'query':query,'scope':scope,'after':query,'before':query,'include_history':{'type':'boolean'},'graph_hops':{'type':'integer','minimum':0,'maximum':3},'limit':{'type':'integer','minimum':1,'maximum':100}},'required':['query'],'additionalProperties':False},'annotations':{'readOnlyHint':True}},
       {'name':'memory_reflect','description':'Synthesize a cited answer from current observations and raw sources using the existing model. Unknown evidence is explicit.',
        'inputSchema':{'type':'object','properties':{'query':query,'scope':scope},'required':['query'],'additionalProperties':False},'annotations':{'readOnlyHint':True}},
       {'name':'memory_knowledge_page','description':'Read or refresh a materialized, cited knowledge page in the existing main vault. Refresh writes an owned derived page.',
-       'inputSchema':{'type':'object','properties':{'name':query,'query':query,'scope':scope,'refresh':{'type':'boolean'}},'required':['name','query'],'additionalProperties':False},'annotations':{'readOnlyHint':False,'destructiveHint':False}},
+       'inputSchema':{'type':'object','properties':{'name':query,'query':query,'scope':scope,'refresh':{'type':'boolean'},'history':{'type':'boolean'},'version':query},'required':['name','query'],'additionalProperties':False},'annotations':{'readOnlyHint':False,'destructiveHint':False}},
     ]
 
 
@@ -98,11 +106,19 @@ def capture_claims(memory,event_id,payload,notes):
                        'quote':evidence['quote'],'source':evidence['source'],
                        'authority':note['kind']=='preference' and evidence['source']=='user',
                        'limitations':note.get('limitations',''),'kind':note['kind'],'related_path':note.get('related_path',''),
-                       'scope':payload.get('cwd') or 'global'})
+                       'scope':payload.get('cwd') or 'global',
+                       'source_event':payload.get('_origin',{}).get('source_event') or event_id,
+                       'derived_from':payload.get('_origin',{}).get('derived_from',[]),
+                       'history_origin':payload.get('_origin',{}).get('history_origin','current_source')})
     if claims:
         result=memory.retain(event_id,claims,{'user':payload['user'],'final':payload['final']},payload.get('occurred_at'))
-        for subject in dict.fromkeys(c['subject'] for c in claims):
-            label=subject.translate(str.maketrans({'/':'／','\\':'＼',':':'：'}))
-            memory.page(label,subject,scope=payload.get('cwd'),refresh=True)
         return result
     return {'status':'skipped'}
+
+
+def rebuild_capture(memory,payload,notes):
+    # Admission is committed before projections see the retained source.
+    memory.governance(refresh=True)
+    for subject in dict.fromkeys(n['subject'] for n in notes):
+        label=subject.translate(str.maketrans({'/':'／','\\':'＼',':':'：'}))
+        memory.page(label,subject,scope=payload.get('cwd'),refresh=True)

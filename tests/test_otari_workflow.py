@@ -9,6 +9,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'app'))
 from memory_runtime import MemoryRuntime, markdown
 from otari_gateway import GatewayReply, GatewayError
 from otari_workflow import ResearchWorkflow
+from admission_fixture import admit_note
 
 
 class ResearchContract(unittest.TestCase):
@@ -21,6 +22,7 @@ class ResearchContract(unittest.TestCase):
         self.quote = 'Refunds must produce one business effect.'
         (self.vault / 'refund.md').write_text(markdown(
             {'title': 'Refund policy', 'scope': 'global', 'permalink': 'main/refunds'}, self.quote), encoding='utf-8')
+        admit_note(self.memory, self.vault / 'refund.md')
         self.calls = []
         self.fail_once = None
         self.bad_quote = False

@@ -4,7 +4,7 @@ Markdown in the configured vault is authoritative. SQLite tables below are rebui
 retrieval/lifecycle caches inside the listener's existing state database, not another vault.
 """
 from __future__ import annotations
-from collections import Counter
+from collections import Counter, OrderedDict
 from datetime import datetime, timezone
 import json
 import math
@@ -13,11 +13,13 @@ from pathlib import Path
 import re
 import sqlite3
 import threading
+import sys
 import unicodedata
 from uuid import uuid4, uuid5, NAMESPACE_URL
 
 import yaml
 from canonical import canonical_path
+from capture_sanitizer import sanitize_capture, require_safe_identity
 
 
 class ConflictError(ValueError):
@@ -44,8 +46,8 @@ def tokens(text):
 
 
 def scope_key(scope):
-    value = str(scope or 'global').replace('\\', '/').rstrip('/').casefold()
-    return value or 'global'
+    from admission import canonical_scope
+    return canonical_scope(scope)
 
 def concept_key(text):
     # Identity normalization must not equate different business operations such as debit and refund.
@@ -56,7 +58,7 @@ def scope_matches(note_scope, requested):
     if not requested:
         return True
     note, request = scope_key(note_scope), scope_key(requested)
-    return note == 'global' or note == request or request.startswith(note + '/')
+    return note != 'unknown' and (note == 'global' or note == request or request.startswith(note + '/'))
 
 
 def date_value(value):
@@ -109,10 +111,22 @@ def parse_note(path, vault):
     if not stamp:
         explicit = re.search(r'\d{4}-\d{2}-\d{2}', str(meta.get('title', '')))
         stamp = date_value(explicit.group()) if explicit else ''
+    declared=next(((field,meta[field]) for field in ('date','updated','started') if meta.get(field)),None)
+    time_info={'occurred_at':None,'state':'missing','source_date':None,'basis':'not_declared'}
+    if declared:
+        field,value=declared;raw_time=str(value)
+        time_info.update(source_date=raw_time,basis=field)
+        try:
+            parsed=datetime.fromisoformat(raw_time.replace('Z','+00:00'))
+            if len(raw_time)==10:time_info['state']='date_only'
+            elif parsed.tzinfo is None:time_info['state']='ambiguous_timezone'
+            else:time_info.update(occurred_at=parsed.astimezone(timezone.utc).isoformat(),state='provided')
+        except (ValueError,OverflowError):time_info['state']='invalid'
+    elif stamp:time_info.update(state='title_inferred_date',source_date=stamp,basis='title_not_event_time')
     return {'title': str(meta.get('title') or path.stem), 'permalink': permalink,
             'path': name, 'content': body, 'meta': meta, 'date': stamp,
-            'scope': meta.get('cwd') or meta.get('repository') or meta.get('scope') or 'global',
-            'status': str(meta.get('status') or 'unknown'),
+            'scope': meta.get('project_scope') or meta.get('cwd') or meta.get('repository') or meta.get('scope') or 'unknown',
+            'status': str(meta.get('status') or 'unknown'),'time_provenance':time_info,
             'links': re.findall(r'\[\[([^\]|]+)(?:\|[^\]]+)?\]\]', body)}
 
 
@@ -122,6 +136,9 @@ class LocalModels:
         self.cache, self.embedding_name, self.reranker_name = str(cache), embedding, reranker
         self._embedding = self._reranker = None
         self._embedding_type = self._reranker_type = None
+        self.reranker_path = None
+        self.embedding_path = None
+        self.inference_lock=threading.RLock()
 
     def load_dependencies(self):
         # Native numeric DLLs must be loaded on the owning main thread before
@@ -133,16 +150,33 @@ class LocalModels:
             self._embedding_type, self._reranker_type = TextEmbedding, TextCrossEncoder
 
     def embed(self, texts):
+        with self.inference_lock:
+            return self._embed(texts)
+
+    def _embed(self, texts):
         if self._embedding is None:
             self.load_dependencies()
-            self._embedding = self._embedding_type(self.embedding_name, cache_dir=self.cache,
+            if self.embedding_path:
+                from compact_reranker import CompactEmbedding
+                self._embedding=CompactEmbedding(self.embedding_name,self.embedding_path,self.cache)
+            else:
+                self._embedding = self._embedding_type(self.embedding_name, cache_dir=self.cache,
                                             threads=2, providers=['CPUExecutionProvider'],enable_cpu_mem_arena=False)
-        return [list(map(float, vector)) for vector in self._embedding.embed(texts, batch_size=16)]
+        # Bound activation memory while preserving every passage and its embedding.
+        return [list(map(float, vector)) for vector in self._embedding.embed(texts, batch_size=2)]
 
     def rerank(self, query, texts):
+        with self.inference_lock:
+            return self._rank(query,texts)
+
+    def _rank(self,query,texts):
         if self._reranker is None:
             self.load_dependencies()
-            self._reranker = self._reranker_type(self.reranker_name, cache_dir=self.cache,
+            if self.reranker_path:
+                from compact_reranker import CompactReranker
+                self._reranker=CompactReranker(self.reranker_path)
+            else:
+                self._reranker = self._reranker_type(self.reranker_name, cache_dir=self.cache,
                                              threads=2, providers=['CPUExecutionProvider'],enable_cpu_mem_arena=False)
         return list(map(float, self._reranker.rerank(query, texts,batch_size=2)))
 
@@ -165,14 +199,23 @@ class MemoryRuntime:
           generation TEXT, content TEXT, citations TEXT);
         ''')
         self.db.commit()
+        from admission import SCHEMA
+        self.db.executescript(SCHEMA)
+        self.db.execute('CREATE TABLE IF NOT EXISTS admission_scope_aliases(alias TEXT PRIMARY KEY,identity TEXT NOT NULL,evidence TEXT NOT NULL)')
+        self.db.commit()
         self.models = model_backend or (LocalModels(cache or self.state.parent / 'models') if use_models else None)
         self._passages={}
+        self._note_cache=OrderedDict()
+        self.note_cache_limit=16*1024*1024
+        self.note_cache_bytes=0
 
     def close(self):
+        self._note_cache.clear();self.note_cache_bytes=0
         self.db.close()
 
     def notes(self):
         found = []
+        seen=set()
         for path in self.vault.rglob('*.md'):
             relative = path.relative_to(self.vault)
             if '_templates' in relative.parts or any(p.startswith('.') for p in relative.parts):
@@ -183,23 +226,70 @@ class MemoryRuntime:
                 # Canonical file containment guards junction/symlink escape without directory handles.
                 if not canonical_path(path).is_relative_to(self.vault):
                     continue
-                found.append(parse_note(path, self.vault))
+                seen.add(path)
+                stamp=path.stat();version=(stamp.st_mtime_ns,stamp.st_size,stamp.st_ctime_ns)
+                cached=self._note_cache.get(path)
+                if cached and cached[0]==version:
+                    self._note_cache.move_to_end(path);found.append(cached[1]);continue
+                if cached:
+                    self.note_cache_bytes-=cached[2];del self._note_cache[path]
+                note=parse_note(path,self.vault)
+                # Do not cache a torn version if a source changed during its read.
+                after=path.stat()
+                if version==(after.st_mtime_ns,after.st_size,after.st_ctime_ns):
+                    def weight(value):
+                        size=sys.getsizeof(value)
+                        if isinstance(value,dict):size+=sum(weight(k)+weight(v) for k,v in value.items())
+                        elif isinstance(value,(list,tuple)):size+=sum(weight(v) for v in value)
+                        return size
+                    size=weight(note)+weight(version)+weight(str(path))+256
+                    while self._note_cache and self.note_cache_bytes+size>self.note_cache_limit:
+                        _,old=self._note_cache.popitem(last=False);self.note_cache_bytes-=old[2]
+                    if size<=self.note_cache_limit:
+                        self._note_cache[path]=(version,note,size);self.note_cache_bytes+=size
+                found.append(note)
             except (OSError, yaml.YAMLError):
                 continue
-        return found
+        for path in set(self._note_cache)-seen:
+            self.note_cache_bytes-=self._note_cache.pop(path)[2]
+        from admission import attach
+        attached=attach(self.db,found)
+        for note in attached:note['scope']=self.resolve_scope(note['scope'])
+        return attached
+
+    def resolve_scope(self,scope):
+        if not scope:return scope
+        value=scope_key(scope)
+        for row in self.db.execute('SELECT alias,identity FROM admission_scope_aliases ORDER BY length(alias) DESC'):
+            alias=scope_key(row[0])
+            if value==alias or value.startswith(alias+'/'):return row[1]
+        return scope
 
     def _selected(self, scope, after, before, include_history, metadata):
         result = []
         after, before = date_value(after), date_value(before)
         notes = self.notes()
-        fact_events={n['meta'].get('memory_event') for n in notes if n['meta'].get('memory_event')}
-        current = {h['event_id']: [] for row in self.observations(scope) for h in row['current_evidence']} if not include_history else {}
+        from knowledge_lifecycle import build_view
+        governance = build_view(notes,deduplicate=False)
+        scope=self.resolve_scope(scope)
+        fact_events={n['meta'].get('memory_event') for n in notes if n['meta'].get('memory_event') and n.get('_admission',{}).get('decision')=='accepted'}
+        current = {}
+        proofs = {}
         if not include_history:
             for row in self.observations(scope):
-                for h in row['current_evidence']:
-                    current[h['event_id']].append(h)
-        superseded = {target for note in notes for target in re.findall(r'-\s*(?:supersedes|replaces)\s+\[\[([^\]|]+)', note['content'])}
+                evidence=row['current_evidence']
+                if evidence:
+                    # One current observation, all independent source proofs retained.
+                    selected=evidence[-1]
+                    current.setdefault(selected['event_id'],[]).append(selected)
+                    proofs.setdefault(selected['event_id'],set()).update(h['source'] for h in evidence)
         for note in notes:
+            note=dict(note,governance=governance[note['path']],
+                evidence_sources=governance[note['path']]['evidence_sources'])
+            if not include_history and not note['governance']['usable_as_current']:continue
+            if not include_history:
+                from admission import current_content
+                note=dict(note,content=current_content(note),status=note.get('_effective_meta',{}).get('status',note['status']))
             if not include_history:
                 from checkpoint_lifecycle import is_history
                 if is_history(note['meta']):continue
@@ -209,21 +299,69 @@ class MemoryRuntime:
                 continue
             if not include_history and note['status'] in {'superseded', 'revoked', 'rejected', 'obsolete'}:
                 continue
-            if not include_history and (note['title'] in superseded or note['permalink'] in superseded):
-                continue
             if not include_history and note['meta'].get('memory_event'):
                 active = current.get(note['meta']['memory_event'], [])
                 if not active:
                     continue
                 note = dict(note,content='\n\n'.join(h['value']+'\n\n> '+h['quote'] for h in active))
+                note['evidence_sources']=sorted(proofs[note['meta']['memory_event']])
             if after and (not note['date'] or note['date'] < after):
                 continue
             if before and (not note['date'] or note['date'] > before):
                 continue
-            if metadata and any(note['meta'].get(k) != v for k, v in metadata.items()):
+            if metadata and any({**note['meta'],**note.get('_effective_meta',{})}.get(k) != v for k, v in metadata.items()):
                 continue
             result.append(note)
-        return result
+        if include_history:return result
+        # Query scope/time/metadata eligibility comes before representative selection.
+        eligible=build_view(result)
+        return [dict(n,governance=eligible[n['path']],evidence_sources=eligible[n['path']]['evidence_sources']) for n in result if eligible[n['path']]['usable_as_current']]
+
+    def governance(self, identifier=None, refresh=False, *, deduplicate=True):
+        """Current source-derived audit, also used by native search and explicit reads."""
+        from knowledge_lifecycle import build_view, report
+        with self.lock:
+            if refresh:self._publish_observations()
+            notes=self.notes()
+            # Native search can see projections; enhanced recall never feeds them back.
+            for folder in ('engineering/observations','engineering/knowledge-pages'):
+                for path in (self.vault/folder).rglob('*.md'):
+                    if canonical_path(path).is_relative_to(self.vault):
+                        try:notes.append(parse_note(path,self.vault))
+                        except (OSError,ValueError,yaml.YAMLError):continue
+            from admission import attach
+            notes=attach(self.db,notes)
+            view=build_view(notes,deduplicate=deduplicate)
+            observations=self.observations()
+            for note in notes:
+                state=view[note['path']]
+                if note['meta'].get('memory_event'):
+                    state.update(state='source_evidence',usable_as_current=False,
+                        reason='Use the current observation projection; exact source remains readable.')
+                elif note['meta'].get('automatic_capture') and any(n['meta'].get('memory_event')==note['meta'].get('source_event') and n.get('_admission',{}).get('decision')=='accepted' for n in notes):
+                    state.update(state='source_evidence',usable_as_current=False)
+                elif note['meta'].get('type')=='knowledge_page':
+                    state.update(state='derived_requires_validation',usable_as_current=False,
+                        reason='Read memory_knowledge_page to validate current source revisions.')
+                elif note['meta'].get('type')=='observation' and note['meta'].get('managed_by')=='engineering-memory':
+                    from knowledge_lifecycle import applicable
+                    matching=[r for r in observations if scope_key(r['scope'])==scope_key(note['scope']) and
+                        concept_key(r['subject'])==concept_key(note['meta'].get('subject')) and
+                        concept_key(r['predicate'])==concept_key(note['meta'].get('predicate')) and
+                        applicable((r['current_evidence'] or r['history'])[-1])==applicable(note['meta'])]
+                    if len(matching)!=1 or matching[0]['current']!=note['meta'].get('value') or matching[0]['status']!=note['status']:
+                        state.update(state='stale_projection',usable_as_current=False,reason='Observation source changed; await reconciliation.')
+                    elif __import__('observation_projection').valid(note,matching[0]):
+                        state.update(state='current',usable_as_current=True,
+                            evidence_sources=[h['source'] for h in matching[0]['current_evidence']])
+                    else:state.update(state='stale_projection',usable_as_current=False,reason='Projection body, identity or metadata does not match the canonical source-derived document.')
+            audit=report(notes,view)
+            if identifier is not None:
+                identity=str(identifier).removeprefix('memory://').strip('/')
+                matches=[r for r in audit['records'] if identity in (r['path'],r['path'].removesuffix('.md'),r['source'],r['title'],'main/'+r['path'])]
+                if len(matches)!=1:return {'state':'unknown_source','usable_as_current':False,'matches':len(matches)}
+                return matches[0]
+            return audit
 
     def _dense(self, query, notes):
         q = self.models.embed([query])[0]
@@ -258,7 +396,8 @@ class MemoryRuntime:
         return sorted(ranked, reverse=True)
 
     def recall(self, query, *, scope=None, after=None, before=None, include_history=False,
-               mode='hybrid', limit=5, page=1, metadata=None, graph_hops=2,rerank_limit=20):
+               mode='hybrid', limit=5, page=1, metadata=None, graph_hops=2,rerank_limit=20,include_revision=False):
+        if type(include_revision) is not bool:raise ValueError('include_revision must be boolean')
         if not isinstance(query, str) or not query.strip():
             raise ValueError('A nonempty query is required')
         if not isinstance(rerank_limit,int) or isinstance(rerank_limit,bool) or not 1<=rerank_limit<=100:
@@ -350,9 +489,14 @@ class MemoryRuntime:
             results = [{'title': by_id[p]['title'], 'permalink': p, 'path': by_id[p]['path'],
                         'excerpt': self._excerpt(by_id[p], terms), 'date': by_id[p]['date'],
                         'status': by_id[p]['status'], 'scope': by_id[p]['scope'],
-                        'score': ranks[p], 'retrieval': reasons[p]} for p in page_ids]
+                        'governance':by_id[p]['governance'],'evidence_sources':by_id[p]['evidence_sources'],
+                        'score': ranks[p], 'retrieval': reasons[p],
+                        'time_provenance':by_id[p].get('time_provenance'),
+                        'source_session':by_id[p]['meta'].get('session_id'),
+                        'source_event':by_id[p]['meta'].get('source_event') or by_id[p]['meta'].get('memory_event')} for p in page_ids]
             return {'results': results, 'total': len(order), 'page': page, 'mode': mode,
                     'model': getattr(self.models, 'embedding_name', None),
+                    **({'catalog_revision':self._query_revision_value()} if include_revision else {}),
                     'evidence_boundary': 'Retrieved history; verify applicability against current instructions.'}
 
     def _excerpt(self,note, terms):
@@ -376,6 +520,13 @@ class MemoryRuntime:
     def retain(self, event_id, claims, sources, occurred_at=None):
         if not isinstance(event_id, str) or not event_id.strip() or not isinstance(claims, list) or not claims:
             raise ValueError('Event identity and nonempty claims are required')
+        require_safe_identity(event_id)
+        for claim in claims:
+            if not isinstance(claim,dict):raise ValueError('Invalid claim shape')
+            require_safe_identity(claim.get('scope','global'))
+            require_safe_identity(claim.get('source',''))
+        processed=sanitize_capture({'claims':claims,'sources':sources},'memory')
+        claims=processed.value['claims'];sources=processed.value['sources']
         occurred = date_value(occurred_at or datetime.now(timezone.utc).isoformat())
         for claim in claims:
             for field in ('subject', 'predicate', 'value', 'quote', 'source'):
@@ -385,7 +536,7 @@ class MemoryRuntime:
                 raise ValueError('Claim evidence is not present in the specified original source')
         if len({scope_key(c.get('scope')) for c in claims}) != 1:
             raise ValueError('A source event must use one trusted project scope')
-        payload = {'claims': claims, 'sources': sources, 'occurred_at': occurred}
+        payload = {'claims': claims, 'sources': sources, 'occurred_at': occurred, '_capture':processed.provenance()}
         serialized = json.dumps(payload, ensure_ascii=False, sort_keys=True)
         with self.lock:
             # Reject projection directories redirected outside the authoritative vault.
@@ -405,10 +556,13 @@ class MemoryRuntime:
             if target.is_file() and parse_note(target,self.vault)['meta'].get('memory_event')!=event_id:
                 raise ConflictError('Managed event destination contains a human-authored note')
             raw = markdown({'title': claims[0]['subject'] + '：' + claims[0]['predicate'],
-                            'type': 'memory_fact', 'status': 'accepted' if all(c['source']=='user' and c.get('authority',True) for c in claims) else 'experimental',
+                            'type': 'memory_fact', 'knowledge_kind':claims[0].get('kind','fact'), 'status': 'accepted' if all(c['source']=='user' and c.get('authority',True) for c in claims) else 'experimental',
                             'date': payload['occurred_at'], 'scope': claims[0].get('scope', 'global'),
                             'permalink': 'main/engineering/memory-facts/' + self._event_path(event_id).stem,
-                            'memory_event': event_id, 'memory_payload': payload},
+                            'memory_event': event_id, 'memory_payload': payload,
+                            'source_event':event_id,
+                            'derived_from':list(dict.fromkeys(ref for c in claims for ref in c.get('derived_from',[]) if isinstance(ref,str)))[:32],
+                            'history_origin':'retained_fact'},
                            '\n\n'.join(c['value'] + '\n\n> ' + c['quote'] for c in claims))
             # Publish authoritative source before caching; retry rebuilds a missing cache.
             atomic_text(self._event_path(event_id), raw)
@@ -445,25 +599,45 @@ class MemoryRuntime:
     def observations(self, scope=None):
         with self.lock:
             self._reconcile_events()
+            scope=self.resolve_scope(scope)
+            catalog=self.notes()
+            from knowledge_lifecycle import build_view
+            source_view=build_view(catalog,deduplicate=False)
+            reviewed={n['meta'].get('memory_event'):n for n in catalog if n['meta'].get('memory_event') and source_view[n['path']]['usable_as_current']}
             groups = {}
             for row in self.db.execute('SELECT id,payload FROM memory_events'):
+                if row['id'] not in reviewed:continue
                 payload = json.loads(row['payload'])
                 for claim in payload['claims']:
-                    claim_scope = claim.get('scope', 'global')
+                    claim_scope = reviewed[row['id']]['scope']
                     if not scope_matches(claim_scope, scope):
                         continue
-                    key = (scope_key(claim_scope), concept_key(claim['subject']), concept_key(claim['predicate']))
+                    from knowledge_lifecycle import applicable
+                    key = (scope_key(claim_scope), concept_key(claim['subject']), concept_key(claim['predicate']),applicable(claim))
                     group = groups.setdefault(key, {'subject': claim['subject'], 'predicate': claim['predicate'], 'scope': claim_scope, 'history': []})
                     group['history'].append({'value': claim['value'], 'quote': claim['quote'], 'role': claim['source'],
                                              'authority': claim.get('authority',claim['source']=='user'),
+                                             'kind':claim.get('kind','fact'),'version':claim.get('version'),
+                                             'applicability':claim.get('applicability'),
+                                             'valid_from':claim.get('valid_from'),'valid_until':claim.get('valid_until'),
+                                             'review_after':claim.get('review_after'),'verified_at':claim.get('verified_at'),
                                              'event_id': row['id'], 'occurred_at': payload['occurred_at'],
                                              'source': 'main/engineering/memory-facts/' + self._event_path(row['id']).stem})
             result = []
             for group in groups.values():
                 group['history'].sort(key=lambda h: (h['occurred_at'], h['event_id']))
                 # Explicit user decisions prevail over unverified assistant-only claims.
-                authoritative = [h for h in group['history'] if h['role']=='user' and h['authority']] or group['history']
+                from knowledge_lifecycle import temporal
+                usable=[h for h in group['history'] if temporal({**h,'status':'accepted' if h['role']=='user' and h['authority'] else 'experimental','date':h['occurred_at'],'type':h['kind']})['usable_as_current']]
+                authoritative = [h for h in usable if h['role']=='user' and h['authority']] or usable
+                if not authoritative:
+                    group.update(current='',current_evidence=[],status='review_due',proof_count=len({h['event_id'] for h in group['history']}))
+                    result.append(group);continue
                 latest = authoritative[-1]
+                preference=all(h['kind']=='preference' and h['role']=='user' and h['authority'] for h in authoritative)
+                if not preference and len({concept_key(h['value']) for h in authoritative})>1:
+                    group.update(current='',current_evidence=[],status='disputed',proof_count=len({h['event_id'] for h in group['history']}))
+                    result.append(group);continue
                 group['current'] = latest['value']
                 group['current_evidence'] = [h for h in authoritative if h['value']==latest['value']]
                 group['proof_count'] = len({h['event_id'] for h in group['history']})
@@ -474,14 +648,12 @@ class MemoryRuntime:
     def _publish_observations(self):
         keep=set()
         for row in self.observations():
-            key = json.dumps([scope_key(row['scope']), concept_key(row['subject']), concept_key(row['predicate'])], ensure_ascii=False)
-            name = uuid5(NAMESPACE_URL, key).hex
+            from observation_projection import document
+            name,meta,body=document(row)
             keep.add(name+'.md')
-            body = f'# {row["subject"]}：{row["predicate"]}\n\n当前：{row["current"]}\n\n## 历史和出处\n\n'
-            body += '\n'.join(f'- {h["occurred_at"]}：{h["value"]} [{h["role"]}] ({h["source"]})\n  > {h["quote"]}' for h in row['history'])
             target=self._managed_path('engineering/observations',name+'.md')
             if target.is_file() and parse_note(target,self.vault)['meta'].get('managed_by')!='engineering-memory':raise ConflictError('Observation destination contains a human-authored note')
-            atomic_text(target, markdown({'title':row['subject']+'：'+row['predicate'], 'type':'observation', 'scope':row['scope'], 'status':row['status'], 'proof_count':row['proof_count'], 'managed_by':'engineering-memory'}, body))
+            atomic_text(target, markdown(meta,body))
         for path in self._managed_path('engineering/observations','.boundary').parent.glob('*.md'):
             if path.name not in keep and canonical_path(path).is_relative_to(self.vault) and parse_note(path,self.vault)['meta'].get('managed_by')=='engineering-memory':path.unlink()
 
@@ -497,16 +669,47 @@ class MemoryRuntime:
             self._publish_observations()
 
     def reflect(self, query, scope=None, generator=None):
+        with self.lock:
+            self.db.execute('''CREATE TABLE IF NOT EXISTS memory_derivation_attempts(
+                id TEXT PRIMARY KEY,query TEXT,scope TEXT,status TEXT,candidate TEXT,report TEXT,created TEXT)''')
+            candidate={};attempt=uuid4().hex;persisted_query=sanitize_capture(query,'memory').value
+            def capture(evidence):
+                response=generator(evidence)
+                candidate['response']=sanitize_capture(response,'memory').value
+                return candidate['response']
+            try:
+                result=self._reflect_grounded(query,scope,capture if generator else None)
+            except Exception as exc:
+                report=getattr(exc,'report',{'accepted':False,'problems':[{'kind':type(exc).__name__}]})
+                with self.db:self.db.execute('INSERT INTO memory_derivation_attempts VALUES(?,?,?,?,?,?,?)',
+                    (attempt,persisted_query,scope or 'global','rejected',json.dumps(candidate,ensure_ascii=False),json.dumps(report,ensure_ascii=False),datetime.now(timezone.utc).isoformat()))
+                exc.derivation_attempt=attempt
+                raise
+            with self.db:self.db.execute('INSERT INTO memory_derivation_attempts VALUES(?,?,?,?,?,?,?)',
+                (attempt,persisted_query,scope or 'global','accepted',json.dumps(candidate,ensure_ascii=False),json.dumps(result.get('validation',{}),ensure_ascii=False),datetime.now(timezone.utc).isoformat()))
+            return {**result,'derivation_attempt':attempt}
+
+    def _reflect_grounded(self, query, scope=None, generator=None):
+        from fidelity import residue,validate
         retrieved = self.recall(query, scope=scope, limit=8)
         relevant = []
         query_terms = set(tokens(query))
         for row in self.observations(scope):
-            if set(tokens(row['subject']+' '+row['predicate']+' '+row['current'])) & query_terms:
+            if row['current_evidence'] and set(tokens(row['subject']+' '+row['predicate']+' '+row['current'])) & query_terms:
                 relevant.append(row)
         citations = list(dict.fromkeys([h['source'] for row in relevant for h in row['current_evidence']] + [r['permalink'] for r in retrieved['results']]))
         if not citations:
             return {'status':'insufficient_evidence', 'answer':'没有足够的相关来源支持回答。', 'citations':[]}
         evidence = {'observations':relevant, 'sources':retrieved['results'], 'allowed_citations':citations, 'query':query}
+        selected=[]
+        for note in self.notes():
+            if note['permalink'] in citations:
+                selected.append({'source':note['permalink'],'text':sanitize_capture(note['content'],'memory').value})
+        for row in relevant:
+            for h in row['current_evidence']:
+                selected.append({'source':h['source'],'text':h['quote']})
+        evidence['residue']=residue(selected)
+        evidence['residue']['source_basis']='processed_note_body_utf8_not_raw_markdown_file'
         if generator:
             response = generator(evidence)
             if response.get('status')=='insufficient_evidence':
@@ -522,12 +725,18 @@ class MemoryRuntime:
                 citation,quote = item.get('citation'),item.get('quote')
                 source_text = '\n'.join(r['excerpt'] for r in retrieved['results'] if r['permalink']==citation)
                 source_text += '\n'+'\n'.join(h['quote'] for row in relevant for h in row['current_evidence'] if h['source']==citation)
+                source_text += '\n'+'\n'.join(s['text'] for s in selected if s['source']==citation)
                 if citation not in response['citations'] or not isinstance(quote,str) or not quote.strip() or quote not in source_text:
                     raise ValueError('Reflection support is not an exact quote of cited available evidence')
                 supported.add(citation)
             if supported != set(response['citations']):
                 raise ValueError('Each reflection citation requires exact supporting evidence')
-            return {'status':'synthesized', **response}
+            cited=[s for s in selected if s['source'] in response['citations']]
+            required=[r['current'] for r in relevant if any(h['role']=='user' and h.get('authority') for h in r['current_evidence'])]
+            quality=validate(response['answer'],cited,required=required,require_coverage=False,claims=response.get('claims'))
+            if not quality['accepted']:
+                error=ValueError('Reflection rejected by literal fidelity gate');error.report=quality;raise error
+            return {**response,'status':'synthesized','validation':quality}
         answer = '\n'.join(row['subject']+'：'+row['current'] for row in relevant)
         if not answer:
             answer = '\n\n'.join(r['excerpt'] for r in retrieved['results'][:3])
@@ -536,40 +745,50 @@ class MemoryRuntime:
     def _generation(self):
         self._reconcile_events()
         # Revision tokens are cache invalidation metadata, never functional acceptance hashes.
-        sources = [(n['path'], (self.vault/n['path']).stat().st_mtime_ns) for n in self.notes()]
+        sources=[]
+        for note in self.notes():
+            stamp=(self.vault/note['path']).stat()
+            sources.append((note['path'],stamp.st_mtime_ns,stamp.st_size,stamp.st_ctime_ns))
+        # Daily policy boundary invalidates derived pages even if source files did not change.
+        sources.append(('__lifecycle_day__',datetime.now(timezone.utc).date().isoformat(),0,0))
+        from knowledge_lifecycle import build_view
+        view=build_view(self.notes())
+        sources.append(('__lifecycle_states__',json.dumps(sorted((p,v['state']) for p,v in view.items())),0,0))
+        sources.append(('__admission_reviews__',json.dumps(sorted((n['path'],n.get('_admission',{}).get('review_id')) for n in self.notes())),0,0))
+        sources.append(('__observation_states__',json.dumps(sorted((r['scope'],r['subject'],r['predicate'],r['status'],
+            [h['event_id'] for h in r['current_evidence']]) for r in self.observations())),0,0))
         return json.dumps(sorted(sources), ensure_ascii=False)
 
-    def page(self, name, query, scope=None, refresh=False, generator=None):
+    def query_revision(self):
+        """Existing catalog's revision for bound query reuse; never starts a model."""
+        with self.lock:return {'revision':self._query_revision_value(),'scope':'main_catalog'}
+
+    def _query_revision_value(self):
+        return json.dumps({'catalog':self._generation(),'retrieval_policy':'knowledge-lifecycle-v1',
+            'embedding':getattr(self.models,'embedding_name',None),'reranker':getattr(self.models,'reranker_name',None)},ensure_ascii=False)
+
+    def page(self, name, query, scope=None, refresh=False, generator=None, *, history=False, version=None):
         if not isinstance(name,str) or not name.strip() or any(c in name for c in '/\\:') or name in {'.','..'}:
             raise ValueError('Knowledge page name must be a simple nonempty label')
-        identity = json.dumps([name,scope_key(scope)], ensure_ascii=False)
-        with self.lock:
-            generation = self._generation()
-            previous = self.db.execute('SELECT * FROM memory_pages WHERE name=?', (identity,)).fetchone()
-            stale = not previous or previous['generation'] != generation or previous['query'] != query
-            if refresh or not previous:
-                answer = self.reflect(query,scope,generator)
-                content = answer['answer']
-                citations = answer['citations']
-                path = self._managed_path('engineering/knowledge-pages',uuid5(NAMESPACE_URL,identity).hex+'.md')
-                if path.is_file() and parse_note(path,self.vault)['meta'].get('managed_by')!='engineering-memory':raise ConflictError('Knowledge page destination contains a human-authored note')
-                atomic_text(path, markdown({'title':name,'type':'knowledge_page','managed_by':'engineering-memory',
-                            'source_query':query,'scope':scope or 'global','citations':citations},
-                            '# '+name+'\n\n'+content+'\n\n## 来源\n\n'+'\n'.join('- '+c for c in citations)))
-                with self.db:
-                    self.db.execute('INSERT OR REPLACE INTO memory_pages VALUES(?,?,?,?,?,?)',
-                                    (identity,query,scope or 'global',generation,content,json.dumps(citations)))
-                stale=False
-            else:
-                content,citations=previous['content'],json.loads(previous['citations'])
-            return {'name':name,'query':query,'scope':scope or 'global','content':content,'citations':citations,'stale':stale}
+        if not isinstance(query,str) or not query.strip() or type(history) is not bool or type(refresh) is not bool:
+            raise ValueError('Invalid knowledge page request')
+        if version is not None and (not isinstance(version,str) or not version or len(version)>128):raise ValueError('Invalid page version')
+        if sum((refresh,history,version is not None))>1:raise ValueError('Choose refresh, history, or exact version')
+        identity=json.dumps([name,scope_key(scope)],ensure_ascii=False)
+        from derived_pages import page
+        with self.lock:return page(self,name,query,scope,identity,refresh=refresh,generator=generator,history=history,version=version)
 
 
 def runtime_from_config(config, home):
+    if config.get('resource_manager',{}).get('enabled') and os.environ.get('ENGINEERING_MEMORY_WORKER')!='1':
+        from resource_client import RemoteRuntime
+        return RemoteRuntime(home)
     result= MemoryRuntime(config['vault'], Path(home)/'state.sqlite',
                          use_models=config.get('memory_models', True),
                          cache=config.get('model_cache') or Path(home)/'models')
     if isinstance(result.models,LocalModels):
         result.models.embedding_name=config.get('memory_embedding_model',result.models.embedding_name)
         result.models.reranker_name=config.get('memory_reranker_model',result.models.reranker_name)
+        result.models.reranker_path=config.get('memory_reranker_path')
+        result.models.embedding_path=config.get('memory_embedding_path')
     return result

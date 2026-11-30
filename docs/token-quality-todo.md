@@ -3,7 +3,7 @@
 计划：[token-quality-plan.md](token-quality-plan.md)。
 
 - [x] 基于 c399892 建立独立任务工作树，保留 Otari 和已安装服务。
-- [ ] B01：服务、仓库、技能、Rail integration 的来源映射和语义合并；共享计费逻辑已合并，其他安装版能力仍待收敛。
+- [ ] B01：共享计费、知识准入/治理及其检索运行时已收敛；listener、MCP 资源入口、原生源与 Rail 新检索能力仍待合并。
 - [ ] B02：增量目录/FTS/治理关系与 O(1) 修订。
 - [x] B03：移除包装层全进程轮询及对其他 MCP 的工作集清理；继续由原 ResourceBroker 管理所属 worker 的 CPU/内存限额和空闲回收。
 - [ ] B04：recall 前去重，复用 lexical-first/adaptive 候选。
@@ -37,3 +37,13 @@ TDD：受控 listener 完成实际队列任务的同时，旧包装入口触发�
 TDD：初始 9 个行为场景 RED，合并后通过；补充旧安装版未知结算的回执恢复场景 RED→GREEN，合计 10 个新场景通过。检查了 9 个受影响的共享预算/Otari 消费者场景，其中未知用量的旧测试固定要求 12,000 预留，与安装版的完整请求保守预留不一致；更新为保留预留下限、未知用量和未知费用后通过。测试使用本机 SQLite 与受控 HTTP 供应商适配器，不是付费线上推理证据。
 
 完整请求估算沿用安装版 UTF-8 bytes 加输入/输出余量；该数值仅用于保守准入，不是供应商 tokenizer 实测。尚未接入新成本汇总口径，也未将此模块覆盖到安装服务。B01 的其他模块、B02/B04 与完整任务收益仍待完成。没有新增依赖；未找到独立 build/type/lint CI，未执行全量套件或被禁止的探针。
+
+## B01 保留安装版知识治理
+
+来源映射 `D:/ContextRail/.context-rail/bridge-source-map.json` 比较了候选仓库、安装 app 和 Rail integration 的源码。发现 Rail integration 虽有 adaptive retrieval、关系与时间查询，却没有安装版的 source-bound admission；不能把整个较长文件视为能力超集。当前先采用 2026-11-30 安装版的 `memory_runtime.py` / `memory_integration.py` 及其 8 个支持模块，再按行为单独移植优化。MIT sanitizer 的完整许可与专属来源说明一并保留。
+
+6 个新增消费者场景全部经历 RED→GREEN：前置元数据不能自行准入、审阅仅绑定原文版本与 scope、未知 scope 不成为 global、过期资料只作历史、明确冲突不能选出当前赢家、MCP 文本/结构化结果保留相同日期。合并使用原 SQLite admission_reviews、原 Markdown 和原资源客户端，没有新服务或模型所有者。
+
+13 个受影响的 Otari 引用、恢复、预算和 MCP/Hook 消费者通过。旧测试资料原先仅写 Markdown，未附当前知识审阅，因此出现无证据分支和空结果；测试资料现经真实 admission.review 明确审阅后验证原业务结果。没有放宽生产准入以迎合旧测试。安装服务原文与进程本阶段未改。
+
+待办依赖：先把安装版 listener 的写入后准入/派生时序、资源路由与原生来源接入同一候选，再移植 Rail adaptive 检索。B04 提前去重、B02 增量目录/O(1) 修订和 B05 总期限仍是独立未完成项；当前 query_revision 仍会枚举来源和治理状态。

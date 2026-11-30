@@ -1,0 +1,155 @@
+"""One admission boundary for the existing main vault. Reviews are evidence, not metadata claims.
+
+Raw Markdown remains authoritative evidence. A review only authorizes the exact document
+version it inspected; no caller-supplied frontmatter can authorize itself.
+"""
+from datetime import datetime, timezone
+import json
+import re
+import sqlite3
+
+POLICY='knowledge-admission-v3'
+SCHEMA='''CREATE TABLE IF NOT EXISTS admission_reviews(
+ id INTEGER PRIMARY KEY,path TEXT,document TEXT,decision TEXT,scope TEXT,reason TEXT,evidence TEXT,reviewed_at TEXT);
+ CREATE INDEX IF NOT EXISTS admission_path ON admission_reviews(path,id);'''
+
+def document(note):
+    return json.dumps({'meta':note['meta'],'content':note['content']},ensure_ascii=False,sort_keys=True,default=str)
+
+def review(db,note,decision,scope,reason,evidence):
+    if decision not in {'accepted','candidate','task_record','example','history','rejected','needs_review','reference'}:
+        raise ValueError('Invalid admission decision')
+    if not reason or not evidence:raise ValueError('Review reason and source evidence are required')
+    if isinstance(evidence,dict):
+        spans=evidence.get('current_spans',[])
+        if any(not isinstance(s,str) or s not in note['content'] for s in spans):raise ValueError('Reviewed projection is not source-bound')
+        if any(not isinstance(c.get('value'),str) or c['value'] not in note['content'] for c in evidence.get('claims',[])):
+            raise ValueError('Reviewed claim must be an exact original span')
+    if decision=='accepted' and (not scope or scope=='unknown'):raise ValueError('Accepted knowledge needs a scope')
+    db.executescript(SCHEMA)
+    values=(note['path'],document(note),decision,scope or 'unknown',reason,json.dumps(evidence,ensure_ascii=False,default=str))
+    prior=db.execute('SELECT document,decision,scope,reason,evidence FROM admission_reviews WHERE path=? ORDER BY id DESC LIMIT 1',(note['path'],)).fetchone()
+    if prior and tuple(prior)==values[1:]:return False
+    with db:db.execute('INSERT INTO admission_reviews(path,document,decision,scope,reason,evidence,reviewed_at) VALUES(?,?,?,?,?,?,?)',
+                       (*values,datetime.now(timezone.utc).isoformat()))
+    return True
+
+def attach(db,notes):
+    # Read the latest *decision*, not any old accepted revision resurrected by a revert.
+    rows={r['path']:dict(r) for r in db.execute('SELECT * FROM admission_reviews WHERE id IN (SELECT max(id) FROM admission_reviews GROUP BY path)')}
+    result=[]
+    for note in notes:
+        n=dict(note);r=rows.get(n['path']);same=r is not None and r['document']==document(n)
+        proof=json.loads(r['evidence']) if same else []
+        n['_admission']={'decision':r['decision'] if same else 'candidate',
+            'reason':r['reason'] if same else 'Document changed after review' if r else 'No source-bound admission review',
+            'review_id':r['id'] if r else None,'evidence':proof}
+        n['_effective_meta']=proof.get('effective_metadata',{}) if isinstance(proof,dict) else {}
+        if same:n['scope']=r['scope']
+        result.append(n)
+    return result
+
+def current_content(note):
+    proof=note.get('_admission',{}).get('evidence',{})
+    spans=proof.get('current_spans') if isinstance(proof,dict) else None
+    if spans is None:return note['content']
+    if not spans or any(not isinstance(s,str) or s not in note['content'] for s in spans):return ''
+    return '\n\n'.join(spans)
+
+def canonical_scope(value):
+    s=str(value or 'unknown').replace('\\','/').strip().rstrip('/').casefold()
+    if s in {'','unknown','unspecified','none'}:return 'unknown'
+    if s=='global':return s
+    # A project identity can be selected explicitly. Filesystem cwd stays an exact
+    # hierarchical workspace identity; aliases are supplied by a reviewed mapping.
+    return s
+
+def durable_note(note,payload):
+    """Conservative extractive gate. Does not pretend regex proves free-text entailment."""
+    evidence=note['evidence'];value=note.get('value')
+    if not value or not any(value == q['quote'] for q in evidence):
+        raise ValueError('Current observation value must be an exact evidence span; summaries remain candidates')
+    basis=note.get('durability');quote=note.get('durability_quote','')
+    if basis not in {'explicit_future_preference','verified_reusable_result','consequential_decision','clarified_failure'}:
+        raise ValueError('Missing durable event basis')
+    if not quote or not any(quote in q['quote'] for q in evidence):raise ValueError('Durability evidence missing')
+    if re.search(r'这次|本次|仅此次|临时|暂时|演示结束|结束后.*(?:还原|恢复)|下次.*再定|this time|for this task|temporary|temporarily',quote,re.I):
+        raise ValueError('One-off event is task history; cannot establish continuing policy')
+    if basis=='consequential_decision' and not any(q['source']=='user' and value in q['quote'] for q in evidence):
+        raise ValueError('Accepted choice needs direct decision-maker evidence')
+    if basis=='consequential_decision' and (note['kind']!='decision' or not re.search(r'决定|确定|统一采用|后续|今后|长期|默认|we decided|from now on|by default',quote,re.I)):
+        raise ValueError('A requested action alone does not establish a durable decision')
+    if basis=='consequential_decision' and (quote!=value or quote not in user_units(payload.get('user',''))):
+        raise ValueError('Decision authority needs a complete independent user declaration')
+    if note['kind']=='preference':
+        if basis!='explicit_future_preference' or quote not in payload.get('user',''):
+            raise ValueError('Long-term preference requires direct user evidence')
+        user=payload.get('user','').strip()
+        if quote!=value or quote not in user_units(user):
+            raise ValueError('Embedded/quoted instructions are reference data; preference needs a standalone user declaration')
+        if not re.search(r'以后|今后|从现在起|请记住|长期偏好|默认|from now on|always|I prefer|by default',quote,re.I):
+            raise ValueError('Preference authority cannot be inferred from a quoted document or reported speech')
+        # This rejects known one-off/negated spans; exact extraction prevents a
+        # generated universal statement replacing the quoted limited statement.
+        if re.search(r'这次|本次|仅此次|下次.*再定|不是.*长期|不要.*记住|this time|for this task|not.*preference',quote,re.I):
+            raise ValueError('One-off or negated preference is task history')
+        if not re.search(r'以后|今后|始终|长期|默认|所有项目|always|from now on|long.term|by default',quote,re.I):
+            raise ValueError('No explicit continuing preference evidence')
+    return note
+
+def user_units(user):
+    """Whole independent paragraphs; retain negation/conditions and skip quoted data."""
+    units=[];fenced=False;buffer=[];reference=False
+    for line in user.splitlines()+['']:
+        if re.search(r'^\s*(?:##?\s*My request:|我的(?:要求|请求)[：:]|</(?:document|attachment)>)',line,re.I):reference=False;buffer=[];continue
+        if re.search(r'(?:以下|下面).*(?:文档|原文|示例|引用)|(?:文档|资料|原文|示例)如下|<(?:document|attachment)(?:\s|>)|^# Files mentioned',line,re.I):reference=True;buffer=[]
+        if reference:continue
+        if line.lstrip().startswith(('```','~~~')):
+            fenced=not fenced;buffer=[];continue
+        if fenced:continue
+        if not line.strip():
+            unit='\n'.join(buffer).strip();buffer=[]
+            if unit and len(unit)<=1800 and not any(marker in unit for marker in ('<attachment','<document','> ','# Files mentioned','“','”','文档写','文档要求','示例：','manual says')):
+                if units and re.match(r'但|但是|仅(?:当|限|在|适用)|只有|条件是|除非|except|however|only if',unit,re.I):
+                    prior=units.pop();combined=prior+'\n\n'+unit
+                    if len(combined)<=1800:units.append(combined)
+                else:units.append(unit)
+        else:buffer.append(line)
+    return units
+
+def preference_scope(quote,cwd):
+    limited=re.search(r'仅|只(?:在|限|适用)|本项目|(?:不要|不应|无需|不是|并非|不能|不得).{0,12}(?:所有项目|全局)|除.{0,40}外|不包括|不适用|not.*all projects|only|except',quote,re.I)
+    global_declaration=re.search(r'所有项目(?:中)?(?:都|一律|默认|均)|全局(?:默认|统一)|(?:for|across|in) all projects',quote,re.I)
+    return 'global' if global_declaration and not limited else cwd or 'unknown'
+
+def finalize_capture(config,home,event_id,payload,notes,files,retained=None):
+    """Only called after the existing listener validates an owned completed-turn job.
+
+    These internal records are not exposed by the runtime tool method allowlist.
+    Hypotheses remain experimental reference even when worth preserving.
+    """
+    from pathlib import Path
+    from memory_runtime import parse_note
+    vault=Path(config['vault']).resolve()
+    db=sqlite3.connect(Path(home)/'state.sqlite',timeout=15);db.row_factory=sqlite3.Row
+    try:
+        for item,note in zip(files,notes):
+            durable_note(note,payload)
+            original=parse_note(Path(item['path']),vault)
+            scope=payload.get('cwd') or 'unknown'
+            if note['kind']=='preference':scope=preference_scope(note['durability_quote'],scope)
+            accepted=original['status'] in {'accepted','verified'}
+            review(db,original,'accepted' if accepted else 'candidate',scope,
+                'Existing listener: exact evidence span and durable event; technical efficacy not inferred from assistant prose',
+                {'event_id':event_id,'source':payload.get('source'),'offset':payload.get('offset'),
+                 'basis':note['durability'],'quotes':note['evidence'],'claims':[{'subject':note['subject'],'predicate':note['predicate'],'value':note['value']}],
+                 'current_spans':[note['value']]})
+        if retained and retained.get('source'):
+            original=parse_note(Path(retained['source']),vault)
+            eligible=all(n['kind']=='preference' for n in notes)
+            fact_scope=payload.get('cwd') or 'unknown'
+            if eligible and all(preference_scope(n['durability_quote'],fact_scope)=='global' for n in notes):fact_scope='global'
+            review(db,original,'accepted' if eligible else 'candidate',fact_scope,
+                'Listener-owned extractive observation; source event preserved',{'event_id':event_id,'source':payload.get('source'),'notes':notes,
+                    'current_spans':list(dict.fromkeys(n['value'] for n in notes))})
+    finally:db.close()

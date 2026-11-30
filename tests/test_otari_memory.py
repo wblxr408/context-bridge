@@ -9,6 +9,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'app'))
 from memory_runtime import MemoryRuntime, markdown
 from model_synthesis import generator_from_config, gateway_call_history, budget_report
+from admission_fixture import admit_note
 import test_otari_gateway as gateway_fixture
 
 
@@ -31,7 +32,9 @@ class HostedMemoryContract(unittest.TestCase):
                   'max_tokens_per_day': 100000, 'reserve_tokens_per_call': 12000}
         memory = MemoryRuntime(vault, Path(self.temp.name) / 'state.sqlite', use_models=False)
         try:
+            admit_note(memory, vault / 'refund.md')
             result = memory.reflect('退款幂等', generator=generator_from_config(config, self.temp.name, memory))
+            self.assertEqual(result['status'], 'synthesized', result)
             history = gateway_call_history(memory.db)
             reservation = memory.db.execute('SELECT tokens FROM calls').fetchone()[0]
             report = budget_report(memory.db, config)
