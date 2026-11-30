@@ -92,6 +92,25 @@ class HookDeliveryTests(unittest.TestCase):
         self.assertEqual(second['output'], {})
         self.assertEqual(self.lookups, 2, 'A new query can search, but identical evidence must not be injected twice.')
 
+    def test_unrelated_catalog_change_does_not_redeliver_an_unchanged_source(self):
+        self.flush(self.prepare())
+        foreign = self.vault / 'another-project.md'
+        for change in range(2):
+            foreign.write_text(markdown({'title': 'Other project', 'scope': 'D:/other',
+                                         'permalink': 'main/other'}, 'ORBIT refund has another rule: '+str(change)), encoding='utf-8')
+            admit_note(self.memory, foreign)
+            suppressed = self.prepare()
+            self.assertEqual(suppressed['output'], {},
+                             'Another project changing must not cause duplicate injection of the same original evidence.')
+            self.flush(suppressed)
+        # Identical displayed words from a new reviewed source version still need
+        # fresh delivery: suppression must bind the actual original, not just text.
+        self.source.write_text(markdown({'title': 'Refund', 'scope': 'D:/refund-app',
+                                         'permalink': 'main/refund', 'source_revision': 2},
+                                        'ORBIT refund must have one business effect.'), encoding='utf-8')
+        admit_note(self.memory, self.source)
+        self.assertIn('one business effect', self.context(self.prepare()))
+
     def test_failed_recall_does_not_poison_the_next_attempt(self):
         original = self.memory.recall
         def fail(*args, **kwargs):

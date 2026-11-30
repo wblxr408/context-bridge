@@ -56,7 +56,9 @@ flowchart LR
     L --> Q[已批准 checkpoint 到期维护]
 ```
 
-默认嵌入采用多语 MiniLM，重排采用 BGE；自动 Hook 重排 8 个候选供 4 个注入槽位，普通 MCP 默认重排 20 个。历史摘要不进入当前反思、知识页和自动上下文；明确使用 `include_history=true` 才纳入历史召回。
+默认嵌入采用多语 MiniLM，重排采用 BGE。自动 Hook 优先使用字面证据，精确路径/错误码和充分命中不会启动检索模型；证据不足时才补充语义候选，最多重排 8 个供 4 个注入槽位。普通 MCP 默认 hybrid、最多重排 20 个；`memory_recall` 可显式选择 `mode="adaptive"`，或通过 `allow_semantic=false` 禁止该模式的语义升级。模型失败时 adaptive 保留已有字面结果。
+
+adaptive 最多处理 1,024 字符查询、16 条候选、64 个语义片段（每条最多 6 个）；受限前缀不会覆盖完整向量缓存。没有搜索到整个库时会报告 `routing.semantic_limited`。当前模型阶段的 6 秒检查是软预算，不能保证中断单次正在运行的推理；Hook 的端到端 2 秒总期限仍在优化 TODO 中。长提示的可选 Hook 采用 text 路由，保留完整问题。历史摘要不进入当前反思、知识页和自动上下文；明确使用 `include_history=true` 才纳入历史召回。
 
 ## 环境与安装
 

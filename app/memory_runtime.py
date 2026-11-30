@@ -15,6 +15,7 @@ from pathlib import Path
 import re
 import sqlite3
 import threading
+import time
 import unicodedata
 from uuid import uuid4, uuid5, NAMESPACE_URL
 
@@ -44,6 +45,22 @@ def tokens(text):
     for run in re.findall(r'[\u3400-\u9fff]+', text):
         result.extend(run[i:i+2] for i in range(len(run)-1))
     return [t for t in result if t not in {'我们', '之前', '怎样', '如何', '什么', '现在', '哪些', '一下', '是否', '需要', '可以', 'must', 'the', 'and', 'or'}]
+
+
+_IDENTIFIER = re.compile(r'^(?:[A-Z][A-Z0-9_-]*\d[A-Z0-9_-]*|ERR_[A-Z_]+|E[A-Z]{3,15}|0x[0-9a-fA-F]+|[0-9a-f]{8,40})$')
+_FILENAME = re.compile(r'^[\w.-]+\.[a-zA-Z][a-zA-Z0-9]{0,9}$')
+_COMMON_CODE = re.compile(r'^(?:http[1-5]\d{2}|err_[a-z_]+|e(?:acces|perm|noent|connreset|timedout))$', re.I)
+
+
+def literal_anchors(query):
+    """Preserve literal paths/codes in the shared lexical-first retrieval route."""
+    anchors = []
+    for word in query.split():
+        word = word.strip("`\"'()[]{};,.:")
+        if (("/" in word or "\\" in word) and len(word) > 2
+                or _IDENTIFIER.fullmatch(word) or _FILENAME.fullmatch(word) or _COMMON_CODE.fullmatch(word)):
+            anchors.append(word.replace("\\", "/").casefold())
+    return tuple(dict.fromkeys(anchors))
 
 
 def scope_key(scope):
@@ -396,10 +413,13 @@ class MemoryRuntime:
                 return matches[0]
             return audit
 
-    def _dense(self, query, notes):
+    def _dense(self, query, notes, bound=None):
         q = self.models.embed([query])[0]
         ranked = []
         for note in notes:
+            if bound is not None and (bound['passages'] >= 64 or time.monotonic() >= bound['deadline']):
+                bound['limited'] = True
+                break
             version = json.dumps([self.catalog.source_version(note['path']),note.get('_admission',{}).get('review_id'),
                                   note['content'] if note['meta'].get('memory_event') else None],ensure_ascii=False)
             model = getattr(self.models, 'embedding_name', type(self.models).__name__)
@@ -407,15 +427,32 @@ class MemoryRuntime:
                                   (note['path'], version, model)).fetchone()
             if row:
                 vectors = json.loads(row[0])
+                if bound is not None:
+                    cap = min(6, 64 - bound['passages'])
+                    bound['limited'] |= len(vectors) > cap
+                    vectors = vectors[:cap]
             else:
                 # Paragraph windows keep deep evidence within the model's finite token window.
-                chunks = [note['title'] + '\n' + note['content'][i:i+350]
-                          for i in range(0, max(1, len(note['content'])), 280)]
+                positions = range(0, max(1, len(note['content'])), 280)
+                if bound is not None:
+                    cap = min(6, 64 - bound['passages'])
+                    bound['limited'] |= len(positions) > cap
+                    selected_positions = positions[:cap]
+                else:
+                    selected_positions = positions
+                title = note['title'][:160] if bound is not None else note['title']
+                chunks = [title + '\n' + note['content'][i:i+350] for i in selected_positions]
                 vectors = self.models.embed(chunks)
-                with self.db:
-                    self.db.execute('DELETE FROM memory_vectors WHERE path=?', (note['path'],))
-                    self.db.execute('INSERT INTO memory_vectors VALUES(?,?,?,?)',
-                                    (note['path'], version, model, json.dumps(vectors)))
+                if len(vectors) != len(chunks):
+                    raise ValueError('Embedding model returned incomplete results')
+                # A bounded prefix must never masquerade as a complete document.
+                if len(selected_positions) == len(positions) and title == note['title']:
+                    with self.db:
+                        self.db.execute('DELETE FROM memory_vectors WHERE path=?', (note['path'],))
+                        self.db.execute('INSERT INTO memory_vectors VALUES(?,?,?,?)',
+                                        (note['path'], version, model, json.dumps(vectors)))
+            if bound is not None:
+                bound['passages'] += len(vectors)
             def cosine(v):
                 denom = math.sqrt(sum(x*x for x in q) * sum(x*x for x in v))
                 return sum(a*b for a,b in zip(q,v)) / denom if denom else 0.0
@@ -428,13 +465,17 @@ class MemoryRuntime:
         return sorted(ranked, reverse=True)
 
     def recall(self, query, *, scope=None, after=None, before=None, include_history=False,
-               mode='hybrid', limit=5, page=1, metadata=None, graph_hops=2,rerank_limit=20,include_revision=False):
+               mode='hybrid', limit=5, page=1, metadata=None, graph_hops=2,rerank_limit=20,include_revision=False,
+               allow_semantic=True):
         if type(include_revision) is not bool:raise ValueError('include_revision must be boolean')
+        if type(allow_semantic) is not bool:raise ValueError('allow_semantic must be boolean')
         if not isinstance(query, str) or not query.strip():
             raise ValueError('A nonempty query is required')
+        if mode=='adaptive' and len(query)>1024:
+            raise ValueError('Adaptive query exceeds its bounded input size')
         if not isinstance(rerank_limit,int) or isinstance(rerank_limit,bool) or not 1<=rerank_limit<=100:
             raise ValueError('Rerank limit must be an integer from 1 to 100')
-        if mode not in {'text', 'hybrid', 'vector'} or not 1 <= limit <= 100 or page < 1:
+        if mode not in {'text', 'hybrid', 'vector', 'adaptive'} or not 1 <= limit <= 100 or page < 1:
             raise ValueError('Invalid search mode or pagination')
         if type(graph_hops) is not int or not 0<=graph_hops<=3:raise ValueError('Graph hops must be 0..3')
         with self.lock,self._catalog_read():
@@ -442,7 +483,7 @@ class MemoryRuntime:
                 revision=self.catalog.revision()
                 result=self._recall(query,scope=scope,after=after,before=before,include_history=include_history,
                     mode=mode,limit=limit,page=page,metadata=metadata,graph_hops=graph_hops,
-                    rerank_limit=rerank_limit,include_revision=include_revision)
+                    rerank_limit=rerank_limit,include_revision=include_revision,allow_semantic=allow_semantic)
                 sources={r['permalink'] for r in result['results']}
                 sources.update(s for r in result['results'] for s in r['evidence_sources'])
                 bindings=self.catalog.bindings(sources)
@@ -454,7 +495,7 @@ class MemoryRuntime:
                     **({'catalog_revision':self._query_revision_value()} if include_revision else {})}
 
     def _recall(self, query, *, scope, after, before, include_history, mode, limit, page,
-                metadata, graph_hops, rerank_limit, include_revision):
+                metadata, graph_hops, rerank_limit, include_revision, allow_semantic):
         with self.lock:
             self._passages={}
             notes = self._selected(scope, after, before, include_history, metadata)
@@ -464,6 +505,9 @@ class MemoryRuntime:
                 by_id[note['permalink']] = note
             notes = list(by_id.values())
             boolean = bool(re.search(r'\b(AND|OR|NOT)\b|"[^\"]+"', query))
+            anchors = literal_anchors(query) if mode == 'adaptive' and not boolean else ()
+            patterns = [re.compile(r'(?<![a-z0-9_.-])'+re.escape(anchor)+r'(?![a-z0-9_/-]|\.[a-z0-9])')
+                        for anchor in anchors]
             counters = {n['permalink']: Counter(tokens(n['title'] * 3 + '\n' + n['content'])) for n in notes} if boolean else {}
             df = Counter(t for c in counters.values() for t in c)
             lengths = {pid: sum(c.values()) for pid, c in counters.items()}
@@ -472,6 +516,9 @@ class MemoryRuntime:
             lexical = []
             expressions = re.findall(r'"([^"]+)"|\b(AND|OR|NOT)\b|([^\s"]+)', query)
             def literal_match(body):
+                if anchors:
+                    folded = body.replace('\\', '/').casefold()
+                    return all(pattern.search(folded) for pattern in patterns)
                 if not boolean:
                     return True
                 # Explicit literal Boolean expressions use OR groups of AND/NOT terms.
@@ -508,7 +555,50 @@ class MemoryRuntime:
                     # event note; exact-token validation also guards FTS token limits.
                     if terms.intersection(tokens(note['title']+'\n'+note['content'])):
                         lexical.append((score,note['permalink']))
-            dense = self._dense(query, notes) if self.models and mode != 'text' and not boolean else []
+            if anchors:
+                # Match the approved projection, including literal separators that
+                # are not preserved by FTS tokenization. Nearby spellings cannot win.
+                scores = dict((pid, score) for score, pid in lexical)
+                lexical = sorted(((scores.get(n['permalink'], 0.001), n['permalink']) for n in notes
+                                  if literal_match(n['title']+'\n'+n['content'])), reverse=True)
+            routing = None
+            novel_ids = set()
+            if mode == 'adaptive':
+                lexical_ids = {pid for _, pid in lexical}
+                strong = any(len(terms.intersection(tokens(by_id[pid]['title']+'\n'+by_id[pid]['content'])))
+                             >= 0.8 * len(terms) for _, pid in lexical[:5]) if terms else bool(lexical)
+                routing = {'route':'lexical_exact' if boolean or anchors else 'lexical_sufficient',
+                           'model_attempted':False, 'lexical_total':len(lexical), 'new_candidates':0,
+                           'passages':0, 'semantic_limited':False}
+                dense = []
+                if not notes:
+                    routing['route'] = 'lexical_empty_scope'
+                elif not (boolean or anchors or strong):
+                    if not allow_semantic:
+                        routing['route'] = 'lexical_batch_limit'
+                    elif not self.models:
+                        routing['route'] = 'lexical_model_unavailable'
+                    else:
+                        routing.update(route='lexical_no_semantic_gain', model_attempted=True)
+                        selected = [by_id[pid] for _, pid in lexical[:8]]
+                        selected_ids = {n['permalink'] for n in selected}
+                        selected += sorted((n for n in notes if n['permalink'] not in selected_ids),
+                                           key=lambda n:(n['date'],n['permalink']), reverse=True)[:16-len(selected)]
+                        bound = {'passages':0, 'limited':len(selected)<len(notes), 'deadline':time.monotonic()+6}
+                        try:
+                            recovered = self._dense(query, selected, bound)
+                            novel_ids = {pid for _, pid in recovered} - lexical_ids
+                            if novel_ids:
+                                dense = recovered
+                                routing.update(route='semantic_candidates_added', new_candidates=len(novel_ids))
+                            else:
+                                self._passages.clear()
+                        except Exception:
+                            self._passages.clear()
+                            routing['route'] = 'lexical_model_unavailable'
+                        routing.update(passages=bound['passages'], semantic_limited=bound['limited'])
+            else:
+                dense = self._dense(query, notes) if self.models and mode != 'text' and not boolean else []
             if mode == 'vector' and not self.models:
                 raise ValueError('Vector retrieval requires the configured multilingual model')
             ranks, reasons = {}, {}
@@ -526,7 +616,7 @@ class MemoryRuntime:
                     if other:
                         adjacency[pid].add(other);adjacency[other].add(pid)
             frontier=list(sorted(ranks,key=ranks.get,reverse=True)[:3]);visited=set(frontier)
-            for hop in range(0 if boolean else graph_hops):
+            for hop in range(0 if boolean or anchors else graph_hops):
                 next_frontier=[]
                 for pid in frontier:
                     for linked in sorted(adjacency[pid]):
@@ -536,15 +626,39 @@ class MemoryRuntime:
                             visited.add(linked);next_frontier.append(linked)
                 frontier=next_frontier
             order = sorted(ranks, key=lambda p: (ranks[p], by_id[p]['date'], p), reverse=True)
-            if self.models and mode != 'text' and order:
-                candidate_count=rerank_limit
+            adaptive_rerank = mode=='adaptive' and bool(dense) and time.monotonic()<bound['deadline']
+            if mode=='adaptive' and dense and not adaptive_rerank:
+                routing['semantic_limited'] = True
+            fallback = False
+            if self.models and mode != 'text' and order and (mode != 'adaptive' or adaptive_rerank):
+                candidate_count=min(8,rerank_limit) if mode=='adaptive' else rerank_limit
                 leading = order[:candidate_count]
-                texts = [by_id[p]['title'] + '\n' + self._excerpt(by_id[p], terms) for p in leading]
-                reranked = self.models.rerank(query, texts)
-                if len(reranked) != len(leading):
-                    raise ValueError('Reranker returned incomplete results')
-                order = [p for _,p in sorted(zip(reranked, leading), key=lambda x: (x[0], ranks[x[1]]), reverse=True)] + order[candidate_count:]
-            page_ids = order[(page-1)*limit:page*limit]
+                texts = [(by_id[p]['title'][:160] if mode=='adaptive' else by_id[p]['title'])
+                         + '\n' + self._excerpt(by_id[p], terms) for p in leading]
+                try:
+                    reranked = self.models.rerank(query, texts)
+                    if len(reranked) != len(leading):
+                        raise ValueError('Reranker returned incomplete results')
+                    order = [p for _,p in sorted(zip(reranked, leading), key=lambda x: (x[0], ranks[x[1]]), reverse=True)] + order[candidate_count:]
+                except Exception:
+                    if mode != 'adaptive':
+                        raise
+                    fallback = True
+                    routing.update(route='lexical_model_unavailable', new_candidates=0)
+            window = slice((page-1)*limit,page*limit)
+            if routing and routing['route']=='semantic_candidates_added':
+                visible = len(set(order[window]) & novel_ids)
+                if not visible:
+                    fallback = True
+                    routing.update(route='lexical_no_semantic_gain', new_candidates=0)
+                else:
+                    routing['new_visible'] = visible
+            if fallback:
+                order = [pid for _, pid in lexical]
+                ranks = {pid:1/(60+rank) for rank,pid in enumerate(order,1)}
+                reasons = {pid:{'keyword':rank} for rank,pid in enumerate(order,1)}
+                self._passages.clear()
+            page_ids = order[window]
             results = [{'title': by_id[p]['title'], 'permalink': p, 'path': by_id[p]['path'],
                         'excerpt': self._excerpt(by_id[p], terms), 'date': by_id[p]['date'],
                         'status': by_id[p]['status'], 'scope': by_id[p]['scope'],
@@ -554,7 +668,8 @@ class MemoryRuntime:
                         'source_session':by_id[p]['meta'].get('session_id'),
                         'source_event':by_id[p]['meta'].get('source_event') or by_id[p]['meta'].get('memory_event')} for p in page_ids]
             return {'results': results, 'total': len(order), 'page': page, 'mode': mode,
-                    'model': getattr(self.models, 'embedding_name', None),
+                    'model': None if routing and not routing['model_attempted'] else getattr(self.models, 'embedding_name', None),
+                    **({'routing':routing} if routing else {}),
                     **({'catalog_revision':self._query_revision_value()} if include_revision else {}),
                     'evidence_boundary': 'Retrieved history; verify applicability against current instructions.'}
 
@@ -813,7 +928,7 @@ class MemoryRuntime:
         with self.lock:return {'revision':self._query_revision_value(),'scope':'main_catalog'}
 
     def _query_revision_value(self):
-        return json.dumps({'catalog':self._generation(),'retrieval_policy':'knowledge-lifecycle-v1',
+        return json.dumps({'catalog':self._generation(),'retrieval_policy':'knowledge-lifecycle-adaptive-v2',
             'embedding':getattr(self.models,'embedding_name',None),'reranker':getattr(self.models,'reranker_name',None)},ensure_ascii=False)
 
     def page(self, name, query, scope=None, refresh=False, generator=None, *, history=False, version=None):

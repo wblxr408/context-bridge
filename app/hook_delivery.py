@@ -90,12 +90,19 @@ def prepare(memory, payload, max_chars=6000, max_bytes=3072):
                 return empty
             if prior[2] == 'prepared' and prior[0] == validated_receipt:
                 return {'output': json.loads(prior[3]), 'receipt': prior[0]}
+        if prior and prior[2] == 'flushed' and prior[3] not in (None, '{}'):
+            # Keep the completed delivery proof when this query needs a fresh
+            # candidate. Its receipt remains immutable; the new attempt gets a
+            # new receipt under the original query identity.
+            memory.db.execute('UPDATE memory_hook_deliveries SET identity=? WHERE identity=?',
+                              ('flushed:'+prior[0], identity))
         memory.db.execute('INSERT INTO memory_hook_deliveries(identity,receipt,revision,phase,output,expires,lane) VALUES(?,?,?,\'retrieving\',NULL,?,?) '
                           'ON CONFLICT(identity) DO UPDATE SET receipt=excluded.receipt,revision=excluded.revision,'
                           'phase=excluded.phase,output=NULL,expires=excluded.expires,lane=excluded.lane,bindings=NULL',
                           (identity, receipt, revision, time.time() + 30, lane))
     try:
-        found = memory.recall(prompt, scope=cwd, limit=4, rerank_limit=8)
+        found = memory.recall(prompt, scope=cwd, limit=4, rerank_limit=8,
+                              mode='adaptive' if len(prompt)<=1024 else 'text')
         sources = set(r['permalink'] for r in found['results'])
         sources.update(s for r in found['results'] for s in r.get('evidence_sources', []))
         bindings = memory.source_bindings(list(sources))
@@ -108,9 +115,16 @@ def prepare(memory, payload, max_chars=6000, max_bytes=3072):
             return empty
         with _transaction(memory), memory.db:
             serialized = json.dumps(output, ensure_ascii=False)
-            delivered = memory.db.execute("SELECT 1 FROM memory_hook_deliveries WHERE lane=? AND revision=? "
-                                          "AND phase='flushed' AND output=? LIMIT 1",
-                                          (lane, revision, serialized)).fetchone()
+            # A catalog change may be unrelated to this answer. Retrieval has
+            # already rechecked current eligibility; suppress only the same
+            # rendered answer from the same originals in this task/generation.
+            source_keys = {(b['path'], b['source'], b['version']) for b in bindings}
+            delivered = False
+            for row in memory.db.execute("SELECT bindings FROM memory_hook_deliveries WHERE lane=? "
+                                         "AND phase='flushed' AND output=?", (lane, serialized)):
+                if row[0] is not None and {(b['path'], b['source'], b['version']) for b in json.loads(row[0])} == source_keys:
+                    delivered = True
+                    break
             if delivered:
                 output = {}
             changed = memory.db.execute("UPDATE memory_hook_deliveries SET phase='prepared',output=?,bindings=? "

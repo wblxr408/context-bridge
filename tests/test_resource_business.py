@@ -129,6 +129,18 @@ class ResourceBusiness(unittest.TestCase):
             source.write_text(markdown({'title': name, 'scope': scope, 'permalink': 'main/' + name}, body), encoding='utf-8')
             admit_note(self.memory, source)
         query = 'How do we stop duplicate refunds when the provider retries a callback?'
+        literal = result_value(self.owner.execute(self.request('memory_recall', {
+            'query': 'idempotency', 'scope': 'D:/refund', 'mode': 'adaptive', 'limit': 2})))
+        self.assertEqual(literal['results'][0]['permalink'], 'main/refund')
+        self.assertFalse(literal['routing']['model_attempted'])
+        paraphrase = result_value(self.owner.execute(self.request('memory_recall', {
+            'query': '支付平台重复发送退款通知时，如何防止多次退钱？',
+            'scope': 'D:/refund', 'mode': 'adaptive', 'limit': 2})))
+        self.assertEqual(paraphrase['results'][0]['permalink'], 'main/refund')
+        self.assertEqual(paraphrase['routing']['lexical_total'], 0)
+        self.assertGreater(paraphrase['routing']['new_visible'], 0)
+        self.assertIn('idempotency key', paraphrase['results'][0]['excerpt'])
+        self.assertNotIn('main/foreign', [r['permalink'] for r in paraphrase['results']])
         enhanced = result_value(self.owner.execute(self.request('memory_recall', {
             'query': query, 'scope': 'D:/refund', 'mode': 'hybrid', 'limit': 2})))
         self.assertEqual(enhanced['results'][0]['permalink'], 'main/refund')

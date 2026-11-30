@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import sys
 import tempfile
 import unittest
@@ -17,6 +18,9 @@ class GovernedStdio(unittest.TestCase):
     def test_native_writes_shared_recall_and_original_read_remain_scope_bound(self):
         with tempfile.TemporaryDirectory() as temporary:
             home = Path(temporary)
+            # The installed SDK now imports the explicitly selected service app.
+            # Keep the actual native SDK inside this isolated candidate deployment.
+            shutil.copytree(ROOT / 'app', home / 'app', ignore=shutil.ignore_patterns('__pycache__', '*.pyc', '*.pyo'))
             vault = home / 'vault';vault.mkdir()
             native = home / 'native';native.mkdir()
             (home / 'config.json').write_text(json.dumps({'vault': str(vault), 'memory_models': False,
@@ -58,6 +62,14 @@ class GovernedStdio(unittest.TestCase):
                 recall = value(call('engineering/runtime', {'name': 'recall', 'args': ['ORBIT'],
                     'kwargs': {'scope': 'D:/refund', 'mode': 'text'}}))
                 self.assertEqual([r['permalink'] for r in recall['results']], [written[0][0]])
+                from jsonschema import validate
+                tools = call('tools/list', {})['tools']
+                arguments = {'query': 'ORBIT', 'scope': 'D:/refund', 'mode': 'adaptive', 'allow_semantic': False}
+                validate(arguments, next(t['inputSchema'] for t in tools if t['name'] == 'memory_recall'))
+                adaptive = tool('memory_recall', arguments)
+                self.assertEqual([r['permalink'] for r in adaptive['results']], [written[0][0]])
+                self.assertFalse(adaptive['routing']['model_attempted'])
+                self.assertIn(written[0][1], adaptive['results'][0]['excerpt'])
                 native_result = tool('bm_search', {'query': 'ORBIT', 'project': 'main', 'mode': 'text',
                                      'scope': 'D:/refund', 'page_size': 1, 'output_format': 'json'})
                 self.assertEqual([r['permalink'] for r in native_result['results']], [written[0][0]])

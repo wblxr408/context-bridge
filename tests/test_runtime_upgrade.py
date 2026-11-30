@@ -104,6 +104,26 @@ class RuntimeUpgrade(unittest.TestCase):
         self.assertEqual(self.queue.status(self.first['write_id'])['state'], 'queued')
         self.assertEqual([r['permalink'] for r in self.consume(BUSINESS_READ)['results']], ['main/original'])
 
+    def test_upgrade_replaces_prepared_hybrid_context_with_current_exact_route(self):
+        for name, body in [('transport', 'HTTP429 transport evidence. [[neighbor]]'),
+                           ('neighbor', 'UNRELATED_CONTEXT must not enter a literal-code answer.')]:
+            source = self.vault / (name + '.md')
+            source.write_text(markdown({'title': name, 'permalink': 'main/' + name, 'scope': 'D:/upgrade'},
+                                       body), encoding='utf-8')
+            admit_note(self.memory, source)
+        consumer = BUSINESS_READ.replace("try:print(json.dumps(memory.recall('ORBIT',scope='D:/upgrade',mode='text'),ensure_ascii=False))",
+            "from memory_integration import prepare_hook\n"
+            "try:print(json.dumps(prepare_hook(memory,{'session_id':'same-chat','task_id':'transport',"
+            "'cwd':'D:/upgrade','prompt':'HTTP429'}),ensure_ascii=False))")
+        before = self.consume(consumer)
+        self.assertIn('UNRELATED_CONTEXT', before['output']['hookSpecificOutput']['additionalContext'])
+        self.cli('--runtime-only', '--source', str(ROOT))
+        after = self.consume(consumer)
+        context = after['output']['hookSpecificOutput']['additionalContext']
+        self.assertIn('HTTP429 transport evidence', context)
+        self.assertNotIn('UNRELATED_CONTEXT', context,
+                         'An upgraded retrieval policy must not replay the previous prepared candidate.')
+
     def test_a_running_owner_rejects_upgrade_and_keeps_durable_work(self):
         import msvcrt
         with (self.home / 'listener.lock').open('a+b') as lock:
