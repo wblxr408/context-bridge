@@ -2,19 +2,45 @@
 
 计划：[token-quality-plan.md](token-quality-plan.md)。
 
-- [x] 基于 c399892 建立独立任务工作树，保留 Otari 和已安装服务。
-- [ ] B01：共享计费、知识治理、MCP、listener、SDK、旧任务迁移及保留数据的升级/回退已实现并在本机启用；Rail 新检索能力收敛仍待完成。
-- [ ] B02：增量目录、FTS5、治理视图缓存、热 O(1) 修订和原 watcher 事件接线已实现并启用；关系局部更新仍待完成。
-- [x] B03：移除包装层全进程轮询及对其他 MCP 的工作集清理；继续由原 ResourceBroker 管理所属 worker 的 CPU/内存限额和空闲回收。
-- [ ] B04：作用域/任务/代际交付去重、recall 前短路和低成本修订代码已启用；adaptive 候选复用及真实原生 Hook 效果仍待完成。
-- [ ] B05：可选 Hook 端到端期限、取消与短锁。
-- [ ] B06：时间、当前事实、冲突与弃答。
-- [ ] B07：紧凑接续和代际内 delta，区分交付状态。
-- [ ] B08：既有监听器内冻结合批、回执恢复和取消代码已启用；多事件保留率与真实模型质量、派生页面局部整理仍待完成。
-- [ ] 固定场景质量、注入 token、延迟和资源恢复对比。
-- [ ] Windows Codex/Claude 安装入口和真实任务验收。
+2026-11-30，用户要求续做此前暂停的 11 组优化。Bridge 的 6 组代码现已收齐，最后生产提交为 `83dc6206dc28444d8365c97e9fcf482ceb47ee61`。Windows 运行指针仍为 `239193278a8c0b7587d1414d37604e8e86504e96`，尚不含最后的 Codex 压缩代际修复。现役 owner 已读回已审阅的项目原文；实际配置的 Hook 完整交付仍待验收。用户最新要求先收齐代码，暂停追加运行验收及收益测量。跨账号接续入口为 `D:/ContextRail/CONTINUE_OPTIMIZATION.md`。
 
-## B03 实施与实际启用
+- [x] 基于 c399892 建立独立任务工作树，保留 Otari 和已安装服务。
+- [x] B01：共享计费、知识治理、MCP、listener、SDK、旧任务迁移、保留数据的升级/回退和 Rail adaptive 检索收敛已实现并在本机启用。
+- [x] B02 候选在已启用的笔记目录中按来源及审阅变更局部更新关系。重名候选有歧义时不选任一目标。
+- [x] B03：移除包装层全进程轮询及对其他 MCP 的工作集清理；继续由原 ResourceBroker 管理所属 worker 的 CPU/内存限额和空闲回收。
+- [x] B04 候选通过既有 Rail Claude Hook 调用 Bridge 准备检索材料，从宿主取得可信 task_id，以原始压缩事件确定代际。完整正文随最终 stdout 成功 flush 后才确认交付。
+- [x] B05 候选将可选 Hook 的冷启动、排队、管道和模型计入同一个两秒期限。超时只取消所属作业，模型在短锁之外运行，交付确认遇忙可以重试。
+- [x] B06 候选支持指定时点、历史和当前审阅视图。返回可引用原文，冲突时列出依据并弃答。新事件保留原始 source_time；只有日期或时区未知时按已有精度回答，旧事件已经丢失的精度无法恢复。
+- [x] B07 候选按已 flush 的原文范围发送增量。已准备结果遇到其他交付成功时重算差量，普通重复轮次不重发，新的压缩代际可重新交付。flush 表示已输出，对模型是否理解没有观测值。
+- [x] B07 Codex 直连入口消费同 workspace/session 的原生 `context.compacted` 事件身份。仅在已登记源与已提交游标追平时复用交付回执；监听落后、未知会话或源文件替换时保守允许重新交付。原生 payload 不能自选 task/generation，SDK 的可信代际接口保留。修复提交 `83dc620`，尚未部署。
+- [x] B08 候选按每事件最多 3 条笔记、12288 UTF-8 字节及供应商上限处理已返回批次。缺失或超预算的事件保留原文待处理，覆盖不全的材料进入 needs_review，同批有效结果可以发布。已保存响应可恢复发布，无须重复推理。知识页按 scope 跟踪输入，无关项目变更保留页版本，同 scope 仍保守失效。
+- [x] B06 补查旧值。`e9c1425` 使旧值可检索到历史证据，争议答案同时保留双方原文，14 个时间查询场景通过。
+- [x] B05 空写入队列轮询。`2391932` 将原生别名发现推迟到存在待处理写入时。新增两个消费者场景验证阻塞别名库时的 Hook 读取，以及有写入时的同目标顺序与重试。
+- [x] Windows 运行指针切到 `239193278a8c`，兼容回退 `c8206c8c18e4cb227e546774d24ad24fbf0120fd` 通过 3 个跨版本场景。切换回执为 `C:/Users/wblxr/.codex/services/engineering-memory/backups/runtime-20261130T152711Z-09a41e3a/receipt.json`。
+- [ ] 将最后的 `83dc620` 代际接线修复部署到既有服务；本次按用户指示先交付完整源码。
+- [ ] 用真实生成模型评估 B08 多事件提取的覆盖、遗漏和原文一致性。
+- [ ] 完成 Windows 实际配置的 Codex/Claude Hook 原文交付与去重验收。现役 owner 原文读取已通过；最近 Codex 两次调用遇后台写入占用执行槽，分别于 1.953 和 1.875 秒返回空结果，未形成可选原文交付。按用户最新指示暂不追加验收。
+- [ ] 每项目 12 个固定真实场景，旧新版各跑 3 次，对照任务质量、供应商总 token、整体 P95 和资源恢复。用户已确认此项不阻止当前使用。
+
+## 本轮续做与验收
+
+首轮集成验收时 Bridge 候选为 `9a3c025`，当时运行指针为 `148845ff`。该轮共通过 71 个不同功能场景。Bridge 45 个，包含时间与冲突 12 个、目录关系 2 个、知识页 2 个、批次发布 4 个、Hook 15 个、可选期限 6 个及受影响的保留/偏好 4 个。Rail 单独计 23 个，跨项目 Hook 另计 3 个。
+
+后续空队列修复在独立业务环境中验证。原生别名数据库持有排他锁、后台轮询已开始时，实际 CLI Hook 仍在两秒内读回已审阅的 “one credit”。同一条笔记先按标题排队、再按永久标识追加，两次写入保持提交顺序，重试后一项只追加一次。
+
+末次代码完备性核对发现 Codex 直连 Hook 未读取已有压缩事件，补齐为 `83dc620`。新消费者实际复现了已索引压缩、JSONL 已追加但监听尚未提交时原文被吞，以及 payload 自选 task/generation 绕过去重的问题。修复后 5 项相关功能检查通过（14.635 秒），覆盖完整 CLI 交付/重复/压缩/异作用域/异会话/未知会话序列、最终 stdout 失败重试、SDK 代际兼容及到期推理后同问题恢复。仅查询现有事件索引并检查已登记来源的状态，不扫描 transcript 正文；未知状态可能多次注入，以保留压缩后的原文可用性。
+
+B08 的五事件样例中，五条独立偏好从旧路径保留 0/5 提升为候选保留 5/5。受控模型替身返回一次，测试账本记录 639 tokens。这个对照验证发布路径保留已返回内容的能力。真实生成模型能从输入中提取多少有效信息，仍需单独测量。
+
+功能的 RED/GREEN 和续做交接记录见 `D:/ContextRail/.context-rail/work/token-quality-resume-receipt-20261130.md`。云配置 `runnable=false`，实际使用本机 Windows。未新增依赖，项目未提供独立 CI、type 或 lint 命令，本轮仅执行相关功能检查。
+
+现场运行记录：新监听器在主机内存紧张时长时间停留于模块加载；同一进程临时恢复普通 CPU、内存和 I/O 调度后，23:41:39 发布资源入口，23:42:05 完成 discovery，23:42:52 完成启动协调。现有计划任务配置、worker 资源限额及业务数据库保留。此操作与用户释放内存同时发生，不能把恢复因果完全归于调度调整。最新实际原文读取和 Hook 未交付结果见 `D:/ContextRail/.context-rail/token-quality-live-evidence.json`；进程调整回执见 `D:/ContextRail/.context-rail/work/token-quality-listener-priority.json`。没有为追加验收修改 Hook 的两秒可选期限。
+
+## 历史阶段记录
+
+以下各节保留此前候选和已启用版本的阶段性结论。文末的保留决定是本轮恢复之前的交接点。
+
+### B03 实施与实际启用
 
 找到的实际入口是原 EngineeringMemoryListener 计划任务的 `engineering_memory_lifecycle_entry.py`。该外部包装脚本通过 `_on_memory_ready` 注入轮询线程，独立于 listener.py 更新。因此单独修改服务源码不会消除扫描。
 
@@ -28,7 +54,7 @@ TDD：受控 listener 完成实际队列任务的同时，旧包装入口触发�
 
 尚未测得此修复对整体任务 P95/CPU/RSS 的因果收益；不能把去掉 8 秒超时路径直接宣称为任务提速 8 秒。B01、B02、B04 仍未完成。
 
-## B01 共享计费能力合并
+### B01 共享计费能力合并
 
 仓库保留 Otari operation_id 幂等与供应商费用；安装版保留 listener owner、额度释放、后台等待期限和实际/不确定/预留用量。两组能力现已汇合到同一个 `model_synthesis.py`，沿用原 SQLite 数据库与预算所有者。保留 positional usage 调用和安装版 owner 关键字，不另建模型服务。
 
@@ -38,7 +64,7 @@ TDD：初始 9 个行为场景 RED，合并后通过；补充旧安装版未知�
 
 完整请求估算沿用安装版 UTF-8 bytes 加输入/输出余量；该数值仅用于保守准入，不是供应商 tokenizer 实测。尚未接入新成本汇总口径，也未将此模块覆盖到安装服务。B01 的其他模块、B02/B04 与完整任务收益仍待完成。没有新增依赖；未找到独立 build/type/lint CI，未执行全量套件或被禁止的探针。
 
-## B01 保留安装版知识治理
+### B01 保留安装版知识治理
 
 来源映射 `D:/ContextRail/.context-rail/bridge-source-map.json` 比较了候选仓库、安装 app 和 Rail integration 的源码。发现 Rail integration 虽有 adaptive retrieval、关系与时间查询，却没有安装版的 source-bound admission；不能把整个较长文件视为能力超集。当前先采用 2026-11-30 安装版的 `memory_runtime.py` / `memory_integration.py` 及其 8 个支持模块，再按行为单独移植优化。MIT sanitizer 的完整许可与专属来源说明一并保留。
 
@@ -48,7 +74,7 @@ TDD：初始 9 个行为场景 RED，合并后通过；补充旧安装版未知�
 
 待办依赖：先把安装版 listener 的写入后准入/派生时序、资源路由与原生来源接入同一候选，再移植 Rail adaptive 检索。该 B01 阶段的 query_revision 仍会枚举来源和治理状态；下述 B02 候选已替换这一实现，实际服务接线仍待完成。
 
-## B04 / B07 Hook 交付与提前去重（候选源码）
+### B04 / B07 Hook 交付与提前去重（候选源码）
 
 新增 `hook_delivery.py`，在同一个 SQLite 中记录 session、cwd scope、task、context generation、query、来源 revision 与输出预算。已确认交付的同一请求在 recall 前返回空输出；新问题召回出同一批已交付正文时也不再注入。任务、代际或来源修订变化允许重新准备；缺失 cwd 时不做无作用域自动召回。
 
@@ -58,7 +84,7 @@ TDD：初始 9 个行为场景 RED，合并后通过；补充旧安装版未知�
 
 这里仅证明重复请求从两次 recall 降为一次，以及输出/状态边界。此阶段的 `query_revision` 仍扫描来源，首次准备还会重查版本；当时尚未证明整体提速或 token 降幅。B05 的 2 秒总期限、原生压缩事件到 generation 的接线、按具体证据版本的细粒度复用和安装服务启用仍未完成。候选 RemoteRuntime 已增加 query_revision 调用，完整 MCP 资源入口合并仍属 B01。
 
-## B02 增量目录与词法检索（候选源码）
+### B02 增量目录与词法检索（候选源码）
 
 `note_catalog.py` 复用原 SQLite 状态库，保留 Markdown 和来源审阅的权威。源事件更新解析结果和 FTS 待处理路径；准入与 scope alias 的数据库事务同时递增修订。热修订只读取一行；首次扫描、准入/来源变化后的治理重算及时间边界处理仍需要实际工作。`catalog_events=True` 只用于由现有监听器提供事件的运行时；默认直接调用继续核对文件系统，启动及显式 reconciliation 会重读原文。
 
@@ -82,7 +108,7 @@ FTS5 同时保存历史正文与已审阅投影，沿用现有 NFKC、中文双�
 
 下一步由 B01 接入安装版 listener 的原有 watchdog，处理创建/移动/删除及漏事件的 reconciliation；资源 MCP allowlist 和 `source_bindings`/`validate_sources` 已在下述阶段接入候选。随后移植 adaptive 检索与 B05 总期限。不能在事件尚未接线时给服务开启 `catalog_events=True`。关系治理目前按修订失效后重算，逐关系局部更新仍待实现；B02、B04 和总体验收继续保持未完成。
 
-## B01 原生治理与共享 MCP 资源入口（候选源码）
+### B01 原生治理与共享 MCP 资源入口（候选源码）
 
 合并安装服务的 `native_lifecycle.py`、`project_identity.py` 和既有资源所有者六个模块：`resource_broker.py`、`resource_worker.py`、`resource_limits.py`、`shared_inference.py`、`native_memory.py`、`deferred_writes.py`。没有引入第二个默认监听器、数据库或模型所有者。公开 stdio 入口现调用轻量 `resource_client`，`mcp_proxy` 由受限 worker 使用；原生子进程复用本地数值推理及 Windows Job Object 预算。
 
@@ -104,7 +130,7 @@ FTS5 同时保存历史正文与已审阅投影，沿用现有 NFKC、中文双�
 
 本阶段仍是本地候选。实际安装 listener、SDK adapter_reconcile、持久批次判断、目录事件和部署脚本尚未合并，不能用旧全量安装器交付本候选。B01 保持未完成。下一步先合并这些既有所有者路径，保留 Otari operation_id、未知用量及延期重试语义，再接 B02 原 watchdog；安装前要保留来源审批、延期写入与现有资源限额。
 
-## B01/B08 listener 来源收敛与冻结批次（后续候选进度）
+### B01/B08 listener 来源收敛与冻结批次（后续候选进度）
 
 合并安装版的来源身份、原生事件流、分代文件游标、历史投影排除、捕获规则、延期交付、取消、知识复核与 SDK adapter 源码。原 JSONL listener、SQLite 和 ResourceBroker 继续拥有各自的队列与资源；没有新默认服务。明确的窄范围语言偏好直接按原文准入，其他可复用信号进入语义判断。不同 workspace 的同一会话/turn 不再互相吞掉事件，自动注入的历史不再触发下一轮学习。
 
@@ -122,7 +148,7 @@ FTS5 同时保存历史正文与已审阅投影，沿用现有 NFKC、中文双�
 
 继续应用 A2AB 基线 v1.0 的“工程解决方案”“验收办法”：A2AB-03《上下文归属与跨租户隔离》在批次成员/原文校验执行，A2AB-06《并发状态版本与审批绑定》在冻结快照、持久结果和回执冲突拒绝执行，A2AB-10《委派环路检测与全链预算》沿用统一调用账本，A2AB-11《中断任务租约与有界资源回收》覆盖取消、进程中断与 HTTP 响应关闭。其余既有 11 项评估仍适用；未新增远程委派协议，不能据此宣称通用安全证明。
 
-## B02 既有 watcher 接线及 Windows 原生发布修复
+### B02 既有 watcher 接线及 Windows 原生发布修复
 
 2026-11-30：原 listener 的同一个 watchdog Observer 现同时覆盖去重后的 transcript/vault 根目录。创建、修改、移动、删除通知写入原 SQLite 的有界路径队列；目录事件或超过上限转为一次完整 reconciliation。通知应用与确认在同一事务中完成，前台 reader 可在 listener 处理较长任务时消费通知。启动、离线恢复和漏事件继续从原文恢复；选中来源仍在返回前核对实际版本。
 
@@ -148,7 +174,7 @@ FTS5 同时保存历史正文与已审阅投影，沿用现有 NFKC、中文双�
 
 实现进度口径：不计整体 token/延迟收益验收，两个项目共 16 个主项，完成 4 个、尚未闭环 12 个（Rail 5、Bridge 7）。未闭环项含已完成的子能力，不能把 12/16 解释为剩余代码量或工时比例；本次状态询问未取消原计划的最终收益验收。
 
-## B01 SDK 归属、运行时升级与旧任务迁移
+### B01 SDK 归属、运行时升级与旧任务迁移
 
 SDK 适配桥现绑定安装时选择的 service home，并继续支持明确的 `ENGINEERING_MEMORY_HOME` 覆盖。listener 自己的 home 同时拥有索引确认，不要求配置文件重复声明该路径。SDK 参数契约每次 reconciliation 都重新判定；旧 `@governed` 标记不能绕过已改变的原生参数约束。
 
@@ -164,7 +190,7 @@ SDK/部署/来源/原生/批次共有 32 项不同场景先通过：组合执行
 
 以上仍是本机候选源码与隔离业务证据；实际升级及真实任务收益另行记录。继续沿用 A2AB v1.0 的适用方案：03《上下文归属与跨租户隔离》在 SDK/索引确认 owner 处执行，06《并发状态版本与审批绑定》在回退代际、SDK 后续修改和旧结果绑定处执行，10《委派环路检测与全链预算》保留旧未知费用，11《中断任务租约与有界资源回收》通过既有字节锁和中断恢复状态执行。其余既有评估未变。
 
-## B01/B02 实际启用（2026-11-30 后续）
+### B01/B02 实际启用（2026-11-30 后续）
 
 在本机执行已提交候选 `e5b3ec89baf15fc97d44ad5da4b8952f40b0b815` 的运行时升级。原 listener 字节锁负责停写；既有 Windows 计划任务重新启动，action 和 B03 包装入口保留。回执：`C:/Users/wblxr/.codex/services/engineering-memory/backups/runtime-20261130T124239Z-5ad0b18c/receipt.json`。兼容回退来源为已验证 `ff464b8cd3e9cc580553f9b32789f725d64c9eaa`，导出目录 `D:/ContextRail/.context-rail/bridge-releases/ff464b8-20261130T124134Z`；原安装 app 也保留于本次备份，不以旧 SQLite 覆盖新业务数据。
 
@@ -176,7 +202,7 @@ SDK/部署/来源/原生/批次共有 32 项不同场景先通过：组合执行
 
 本阶段完整原生捕获流在最终迁移代码上再次通过（26.572s）。运行时启用不等于全部计划完成：B01 的 Rail adaptive 能力收敛、B02 的关系局部更新、B04/B05/B06/B07/B08 的剩余功能及整体任务收益目标继续推进。现场记录见根 workspace `.context-rail/b01-runtime-live-evidence.json`。
 
-## B01/B04 adaptive 检索与跨修订交付（后续候选）
+### B01/B04 adaptive 检索与跨修订交付（后续候选）
 
 从 Rail `132f74b5` 的 `integrations/engineering_memory/memory_runtime.py` 复用 lexical-first/adaptive 方法，保留本项目增量 FTS、审阅片段、scope、事实投影和返回前的来源校验。精确路径/错误码、充分字面命中及空作用域不执行模型；不足时复用当前字面候选并有限补充，最多 16 条笔记、64 个片段、每笔记 6 个片段、8 条重排。新语义证据未进入返回页或模型失败时保留字面结果。局部前缀不会污染完整向量缓存；不足覆盖通过 routing 明确返回。
 
@@ -189,3 +215,13 @@ SDK/部署/来源/原生/批次共有 32 项不同场景先通过：组合执行
 执行使用已安装 Basic Memory Python，测试位于临时 vault/队列，实际模型只读取已选本地权重；没有付费模型调用。未运行全量旧套件或被禁止的浅层探针；无独立 build/type/lint CI。整体 token、任务 P95 和真实多事件提取质量尚未验收。实际运行时启用和两个客户端配置的 Hook 消费证据另行追加后才关闭 B01/B04。
 
 继续应用 A2AB v1.0 的 A2AB-03《上下文归属与跨租户隔离》、A2AB-06《并发状态版本与审批绑定》、A2AB-10《委派环路检测与全链预算》和 A2AB-11《中断任务租约与有界资源回收》的“工程解决方案”“验收办法”：执行点分别为模型前已审阅 scope/片段筛选、选中原文复核与策略修订、显式候选/片段预算、既有 ResourceBroker。实际模型不能被软检查立即中断是已保留的 B05 差项；其余既有 11 项评估继续适用。
+
+### 历史部署与当时的保留决定（2026-11-30）
+
+运行中的 Bridge 已升级至 `148845ff2de50f8bc8051076e40f88ffa5385a18`。当前指针：`C:/Users/wblxr/.codex/services/engineering-memory/runtime-deployment.json`；启用回执：`backups/runtime-20261130T131329Z-c0bc33c5/receipt.json`（相对该 service home）。兼容回退代码为 `e5b3ec89baf15fc97d44ad5da4b8952f40b0b815`，保留源位于 `D:/ContextRail/.context-rail/bridge-releases/e5b3ec8-20261130T131250Z`。既有 listener、队列、模型、资源配置和业务数据库继续使用。
+
+实际 owner 的 adaptive 查询读到已审阅的 ContextRail 项目偏好，路由 lexical_sufficient，model_attempted=false；按 Codex 已配置的 Hook 命令实际调用，首轮返回该原文，第二轮返回空对象，完成重复抑制。证据：`D:/ContextRail/.context-rail/b04-live-evidence.json`。这是配置命令的业务消费证据，未将其称为 GUI 事件端到端验收。
+
+Claude 全局配置没有独立 Bridge Hook；本项目已有 Rail 的 UserPromptSubmit 等 Hook。继续使用这一归属，不因缺少直接 Hook 增加第二份注入。该路径的 Bridge 检索/去重衔接保留在 B04，不是已观测到的普通读写故障。B01 的版本收敛与 B04 的客户端集成分开计数，前文阶段性的“两个客户端完成才关闭 B01”条件由此更新。
+
+当时用户决定保留已验证改善，剩余优化以后继续。该交接点记录 Bridge 六组（B02/B04/B05/B06/B07/B08）和 Rail 五组，共 11 组，按组计数。随后恢复实施的结果见本文开头；完整收益指标和真实模型提取质量仍待测。
