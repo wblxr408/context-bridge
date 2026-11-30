@@ -37,13 +37,13 @@ class HistoryIsolation(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
             root = Path(tmp); vault = root / 'vault'; vault.mkdir()
             (vault / 'old.md').write_text(markdown({'title': '旧故障历史',
-                'permalink': 'main/old', 'type': 'checkpoint_history',
+                'permalink': 'main/old', 'type': 'checkpoint_history', 'scope': 'global',
                 'historical': True, 'auto_inject': False}, '紫色数据库连接曾经失败，后来已经解决。'), encoding='utf-8')
             memory = MemoryRuntime(vault, root / 'state.sqlite', use_models=False)
             try:
                 self.assertEqual(memory.recall('紫色数据库', mode='text')['results'], [])
                 self.assertEqual(hook_context(memory, {'session_id': 's', 'prompt': '紫色数据库',
-                    'hook_event_name': 'UserPromptSubmit'}), {})
+                    'cwd':'D:/current-project', 'hook_event_name': 'UserPromptSubmit'}), {})
                 self.assertEqual(memory.recall('紫色数据库', include_history=True,
                     mode='text')['results'][0]['permalink'], 'main/old')
             finally:

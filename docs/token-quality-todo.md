@@ -6,7 +6,7 @@
 - [ ] B01：共享计费、知识准入/治理及其检索运行时已收敛；listener、MCP 资源入口、原生源与 Rail 新检索能力仍待合并。
 - [ ] B02：增量目录/FTS/治理关系与 O(1) 修订。
 - [x] B03：移除包装层全进程轮询及对其他 MCP 的工作集清理；继续由原 ResourceBroker 管理所属 worker 的 CPU/内存限额和空闲回收。
-- [ ] B04：recall 前去重，复用 lexical-first/adaptive 候选。
+- [ ] B04：已实现作用域/任务/代际内的交付去重及 recall 前重复短路；仍需低成本修订查询和 adaptive 候选复用。
 - [ ] B05：可选 Hook 端到端期限、取消与短锁。
 - [ ] B06：时间、当前事实、冲突与弃答。
 - [ ] B07：紧凑接续和代际内 delta，区分交付状态。
@@ -47,3 +47,13 @@ TDD：初始 9 个行为场景 RED，合并后通过；补充旧安装版未知�
 13 个受影响的 Otari 引用、恢复、预算和 MCP/Hook 消费者通过。旧测试资料原先仅写 Markdown，未附当前知识审阅，因此出现无证据分支和空结果；测试资料现经真实 admission.review 明确审阅后验证原业务结果。没有放宽生产准入以迎合旧测试。安装服务原文与进程本阶段未改。
 
 待办依赖：先把安装版 listener 的写入后准入/派生时序、资源路由与原生来源接入同一候选，再移植 Rail adaptive 检索。B04 提前去重、B02 增量目录/O(1) 修订和 B05 总期限仍是独立未完成项；当前 query_revision 仍会枚举来源和治理状态。
+
+## B04 / B07 Hook 交付与提前去重（候选源码）
+
+新增 `hook_delivery.py`，在同一个 SQLite 中记录 session、cwd scope、task、context generation、query、来源 revision 与输出预算。已确认交付的同一请求在 recall 前返回空输出；新问题召回出同一批已交付正文时也不再注入。任务、代际或来源修订变化允许重新准备；缺失 cwd 时不做无作用域自动召回。
+
+准备结果只标为 prepared。`memory_cli.py` 输出 JSON 并成功 flush 后才确认 flushed；断流、召回失败与准备后重试不会永久屏蔽证据，也不把 flushed 宣称为模型理解。兼容 `hook_context` 只负责准备，真实输出所有者使用 prepare/acknowledge。既有 checkpoint 生命周期清理同时覆盖新派生交付表，没有新监听器或独立缓存服务。
+
+可选历史上下文最多 4 条、3 KiB UTF-8，保留完整标题/引用，按合法字符截断 excerpt。TDD 初始 6 场景中 5 RED；另复现新问题重复正文和极小剩余空间下省略号越界，分别修复。当前 11 场景通过，含真实 CLI 连续交付、stdout 断流重试、版本更新、任务/代际隔离、缺失 scope 与字节边界；9 个受影响治理、跨项目 Hook 和历史隔离场景通过。
+
+这里仅证明重复请求从两次 recall 降为一次，以及输出/状态边界。`query_revision` 目前仍扫描来源，首次准备还会重查版本；尚未证明整体提速或 token 降幅。B02 的 O(1) 修订、B05 的 2 秒总期限、原生压缩事件到 generation 的接线、按具体证据版本的细粒度复用和安装服务启用仍未完成。候选 RemoteRuntime 已增加 query_revision 调用，完整 MCP 资源入口合并仍属 B01。

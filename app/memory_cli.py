@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 import sys
 from memory_runtime import runtime_from_config
-from memory_integration import hook_context
+from memory_integration import prepare_hook, acknowledge_hook
 from canonical import canonical_path
 
 def main():
@@ -92,13 +92,15 @@ def main():
     try:
         if args.action=='hook':
             payload=json.load(sys.stdin)
-            result=hook_context(memory,payload)
+            prepared=prepare_hook(memory,payload)
+            result=prepared['output']
         elif args.action=='recall':result=memory.recall(args.query,scope=args.scope)
         elif args.action=='reflect':
             from model_synthesis import generator_from_config
             result=memory.reflect(args.query,args.scope,generator_from_config(config,home,memory))
         else: result=memory.page(args.name or args.query,args.query,args.scope,refresh=True)
-        print(json.dumps(result,ensure_ascii=False))
+        print(json.dumps(result,ensure_ascii=False),flush=True)
+        if args.action=='hook':acknowledge_hook(memory,prepared['receipt'])
     finally:memory.close()
 
 if __name__=='__main__':main()
