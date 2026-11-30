@@ -87,9 +87,10 @@ def answer(memory,query,scope,as_of,history):
         notes=[n for n in memory.notes() if scope_matches(n['scope'],scope)]
         records=document_evidence(notes,terms,instant,history,explicit)
         for group in groups:
-            if not terms.intersection(tokens(group['subject']+' '+group['predicate']+' '+group['current'])):
-                continue
             evidence=group['history'] if history else group.get('conflicting_evidence',group['current_evidence'])
+            if not terms.intersection(tokens(group['subject']+' '+group['predicate'])) and not any(
+                    terms.intersection(tokens(item['value']+' '+item['quote'])) for item in evidence):
+                continue
             for item in evidence:
                 if item in group['current_evidence']:
                     state='current'

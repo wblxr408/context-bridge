@@ -28,8 +28,8 @@ class TemporalAnswers(unittest.TestCase):
         self.between=(self.now-timedelta(days=2)).isoformat()
         self.new=(self.now-timedelta(days=1)).isoformat()
 
-    def fact(self,event,value,when,scope=None,subject='refund',kind='preference',**extra):
-        quote=f'The recorded {subject} rule is {value}.'
+    def fact(self,event,value,when,scope=None,subject='refund',kind='preference',quote=None,**extra):
+        quote=quote or f'The recorded {subject} rule is {value}.'
         claims=[dict(subject=subject,predicate='rule',value=value,quote=quote,source='user',
                      scope=scope or self.scope,kind=kind,authority=True,verified_at=when,**extra)]
         retained=self.memory.retain(event,claims,{'user':quote},when)
@@ -37,8 +37,8 @@ class TemporalAnswers(unittest.TestCase):
         admit_note(self.memory,path)
         return parse_note(path,self.vault)['permalink'],quote
 
-    def ask(self,**options):
-        return dispatch(self.memory,'memory_reflect',dict(query='refund',scope=self.scope,**options))['structuredContent']['result']
+    def ask(self,query='refund',**options):
+        return dispatch(self.memory,'memory_reflect',dict(query=query,scope=self.scope,**options))['structuredContent']['result']
 
     def test_as_of_and_history_return_exact_scoped_observations(self):
         old=self.fact('old','one credit',self.old)
@@ -62,6 +62,22 @@ class TemporalAnswers(unittest.TestCase):
         self.assertEqual(answer['status'],'conflicting_evidence')
         self.assertEqual({(s['citation'],s['quote']) for s in answer['support']},{left,right})
         self.assertEqual(self.memory.recall('refund',scope=self.scope,mode='text')['results'],[])
+
+    def test_history_search_finds_a_replaced_value_and_its_original_wording(self):
+        old=self.fact('old','ORBIT',self.old,quote='Use ORBIT for the Solstice account.')
+        new=self.fact('new','NOVA',self.new)
+        for query in ('ORBIT','Solstice'):
+            with self.subTest(query=query):
+                history=self.ask(query,history=True)
+                self.assertEqual(history['citations'],[old[0],new[0]])
+                self.assertEqual(history['timeline'][0]['quote'],old[1])
+
+    def test_searching_one_side_of_a_conflict_preserves_both_sources(self):
+        left=self.fact('left','ORBIT',self.old)
+        right=self.fact('right','NOVA',self.old)
+        answer=self.ask('ORBIT')
+        self.assertEqual(answer['status'],'conflicting_evidence')
+        self.assertEqual({(s['citation'],s['quote']) for s in answer['support']},{left,right})
 
     def test_missing_history_cannot_be_answered_from_a_later_fact(self):
         self.fact('new','two credits',self.new)
