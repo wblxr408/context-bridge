@@ -7,6 +7,8 @@ attributed ELv2 context-mode port; this module does not start a process or model
 from datetime import datetime, timezone
 import base64
 import json
+from pathlib import Path
+import sqlite3
 import time
 
 from capture_sanitizer import CaptureError, sanitize_capture, require_safe_identity
@@ -24,9 +26,45 @@ CREATE TABLE IF NOT EXISTS normalized_events(
  workspace TEXT NOT NULL, client TEXT NOT NULL, native_session TEXT NOT NULL,
  role TEXT NOT NULL, event_type TEXT NOT NULL, metadata TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS normalized_events_scope ON normalized_events(workspace,client,native_session,sequence);
+CREATE INDEX IF NOT EXISTS normalized_codex_compactions ON normalized_events(workspace,native_session,sequence)
+ WHERE client='codex' AND event_type='context.compacted';
 '''
 SCHEMA += CAPTURE_SCHEMA
 SCHEMA += TIMELINE_SCHEMA
+
+
+def codex_hook_generation(db, cwd, session, transcript_path=None):
+    """A flush can suppress a native Hook only for a caught-up, scoped stream."""
+    from listener import Store
+    from stream_cursor import identity
+
+    workspace=Store.event_workspace(cwd)
+    try:
+        row=db.execute("""SELECT src.path, c.offset, json_extract(c.context,'$._file'),
+            (SELECT event_id FROM normalized_events WHERE workspace=? AND client='codex'
+             AND native_session=? AND event_type='context.compacted' ORDER BY sequence DESC LIMIT 1)
+            FROM (SELECT json_extract(metadata,'$.source.path') AS path FROM normalized_events
+                  WHERE workspace=? AND client='codex' AND native_session=?
+                  ORDER BY sequence DESC LIMIT 1) src JOIN cursors c ON c.path=src.path
+            WHERE json_extract(c.context,'$._stream.session')=?""",
+            (workspace,session,workspace,session,session)).fetchone()
+    except sqlite3.OperationalError as error:
+        if 'no such table:' not in str(error):raise
+        return None  # Standalone runtimes can have no transcript owner.
+    if not row or not row[2]:return None
+    path=Path(row[0])
+    if transcript_path is not None and (not isinstance(transcript_path,str) or Path(transcript_path)!=path):
+        return None
+    cursor=json.loads(row[2])
+    try:
+        state=path.stat()  # The path comes only from the recorded source.
+    except OSError:
+        return None
+    if (cursor.get('state') not in {'caught_up','baselined'} or cursor.get('legacy_identity_unverified')
+            or row[1]!=state.st_size or cursor.get('mtime_ns')!=state.st_mtime_ns
+            or cursor.get('identity')!=identity(state)):
+        return None
+    return row[3] or 0
 
 
 def source_time(value):

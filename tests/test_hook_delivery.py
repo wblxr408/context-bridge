@@ -156,7 +156,18 @@ class HookDeliveryTests(unittest.TestCase):
         self.memory.recall = original
         self.assertIn('one business effect', self.context(self.prepare()))
 
+    def register_cli_session(self):
+        from listener import Store
+        store=Store(self.root)
+        self.addCleanup(store.db.close)
+        transcript=self.root/'chat.jsonl'
+        record={'type':'session_meta','payload':{'id':self.payload['session_id'],'cwd':self.payload['cwd']}}
+        transcript.write_text(json.dumps(record)+'\n',encoding='utf-8')
+        store.ingest(transcript,'codex')
+        return store,transcript
+
     def test_cli_acknowledges_only_after_emitting_business_context(self):
+        self.register_cli_session()
         (self.root / 'config.json').write_text(json.dumps({'vault': str(self.vault), 'memory_models': False}), encoding='utf-8')
         command = [sys.executable, '-X', 'utf8', str(ROOT / 'app/memory_cli.py'), 'hook', '--home', str(self.root)]
         first = subprocess.run(command, input=json.dumps(self.payload), capture_output=True,
@@ -168,8 +179,46 @@ class HookDeliveryTests(unittest.TestCase):
         self.assertEqual(second.returncode, 0, second.stderr)
         self.assertEqual(json.loads(second.stdout), {})
 
+    def test_codex_cli_resets_only_for_its_own_native_compaction(self):
+        store,transcript = self.register_cli_session()
+        (self.root/'config.json').write_text(json.dumps({'vault':str(self.vault),'memory_models':False}),encoding='utf-8')
+        def record(path, kind, payload, ingest=True):
+            with path.open('a',encoding='utf-8') as stream:
+                stream.write(json.dumps({'type':kind,'payload':payload})+'\n')
+            if ingest:store.ingest(path,'codex')
+        def submit(**changes):
+            payload = {'session_id':'one-chat','cwd':'D:/refund-app','prompt':'ORBIT refund',
+                       'transcript_path':str(transcript),**changes}
+            completed=subprocess.run([sys.executable,'-X','utf8',str(ROOT/'app/memory_cli.py'),
+                'hook','--home',str(self.root)],input=json.dumps(payload),capture_output=True,
+                text=True,encoding='utf-8',timeout=15,check=True)
+            return json.loads(completed.stdout).get('hookSpecificOutput',{}).get('additionalContext','')
+
+        self.assertIn('one business effect',submit())
+        self.assertEqual(submit(),'')
+        for file,session,cwd in [('other-session','other','D:/refund-app'),('other-workspace','one-chat','D:/other')]:
+            path=self.root/(file+'.jsonl')
+            record(path,'session_meta',{'id':session,'cwd':cwd})
+            record(path,'compacted',{'window_id':'elsewhere'})
+        self.assertEqual(submit(),'')
+        record(transcript,'compacted',{'window_id':'first'})
+        with self.subTest('indexed native compaction'):
+            self.assertIn('one business effect',submit())
+        self.assertEqual(submit(),'')
+        record(transcript,'compacted',{'window_id':'second'},ingest=False)
+        with self.subTest('listener has not committed the new event'):
+            self.assertIn('one business effect',submit())
+        with self.subTest('native payload cannot choose the delivery generation'):
+            store.ingest(transcript,'codex')
+            submit()
+            self.assertEqual(submit(task_id='other-task',context_generation=999),'')
+        with self.subTest('unindexed session never inherits an older flush'):
+            self.assertIn('one business effect',submit(session_id='not-yet-indexed'))
+            self.assertIn('one business effect',submit(session_id='not-yet-indexed'))
+
     def test_failed_stdout_delivery_can_be_retried_with_the_prepared_evidence(self):
         import memory_cli
+        self.register_cli_session()
         (self.root / 'config.json').write_text(json.dumps({'vault': str(self.vault), 'memory_models': False}), encoding='utf-8')
         class DisconnectedOutput:
             def write(self, value):
@@ -179,7 +228,7 @@ class HookDeliveryTests(unittest.TestCase):
                 patch.object(sys, 'stdout', DisconnectedOutput()):
             with self.assertRaises(BrokenPipeError):
                 memory_cli.main()
-        retry = self.prepare()
+        retry = self.prepare(_native_codex_hook=True,task_id=None)
         self.assertIn('one business effect', self.context(retry))
         self.assertEqual(self.lookups, 0, 'Transport failure should reuse prepared evidence, not repeat retrieval.')
 

@@ -124,6 +124,13 @@ class OptionalDeadlineTests(unittest.TestCase):
                 self.assertLessEqual(elapsed, 2)
 
     def test_expired_inference_is_cancelled_and_same_prompt_can_recover(self):
+        from listener import Store
+        source=Store(self.home)
+        self.addCleanup(source.db.close)
+        transcript=self.home/'chat.jsonl'
+        transcript.write_text(json.dumps({'type':'session_meta','payload':{
+            'id':self.payload['session_id'],'cwd':self.payload['cwd']}})+'\n',encoding='utf-8')
+        source.ingest(transcript,'codex')
         owner = self.broker()
         from resource_client import RemoteRuntime
         remote = RemoteRuntime(self.home)

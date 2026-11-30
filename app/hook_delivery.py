@@ -106,11 +106,17 @@ def prepare(memory, payload, max_chars=6000, max_bytes=3072, *, deadline=None, m
         raise ValueError('Optional Hook mode must be adaptive or text')
     if deadline is not None and time.monotonic()>=deadline:return empty
     policy = POLICY if mode=='adaptive' else POLICY+':text'
-    identity = json.dumps([policy, session, scope_key(cwd), payload.get('task_id') or session,
-                           payload.get('context_generation', 0), prompt, max_chars, max_bytes],
-                          ensure_ascii=False, sort_keys=True)
-    lane = json.dumps([POLICY, session, scope_key(cwd), payload.get('task_id') or session,
-                       payload.get('context_generation', 0)], ensure_ascii=False, sort_keys=True)
+    generation=payload.get('context_generation',0)
+    if payload.get('_native_codex_hook') is True:
+        from native_event_stream import codex_hook_generation
+        with _transaction(memory):
+            confirmed=codex_hook_generation(memory.db,cwd,session,payload.get('transcript_path'))
+        # If the watcher is behind, this attempt can deliver evidence without
+        # consulting an older flush. A later indexed event has a stable identity.
+        generation=['codex',confirmed] if confirmed is not None else ['unconfirmed',uuid4().hex]
+    parts=[session,scope_key(cwd),payload.get('task_id') or session,generation]
+    identity=json.dumps([policy,*parts,prompt,max_chars,max_bytes],ensure_ascii=False,sort_keys=True)
+    lane=json.dumps([POLICY,*parts],ensure_ascii=False,sort_keys=True)
     validated_receipt = None
     with _transaction(memory),memory.db:
         memory.db.execute('BEGIN IMMEDIATE')

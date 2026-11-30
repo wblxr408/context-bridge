@@ -150,6 +150,11 @@ def main():
     try:
         if args.action=='hook':
             payload=json.load(sys.stdin)
+            # This entry is the directly installed Codex Hook. Only the SDK
+            # host supplies its own trusted task and compaction generation.
+            payload.pop('task_id',None)
+            payload.pop('context_generation',None)
+            payload['_native_codex_hook']=True
             from memory_integration import prepare_hook
             result=prepare_hook(memory,payload,deadline=min(deadline,args.prepare_until))
         elif args.action=='recall':result=memory.recall(args.query,scope=args.scope)
