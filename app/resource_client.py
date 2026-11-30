@@ -66,7 +66,12 @@ class RemoteRuntime:
                               'params':{'name':name,'args':args,'kwargs':kwargs}})
         if 'error' in response:raise RuntimeError(response['error']['message'])
         result=response['result']
-        if result.get('isError'):raise RuntimeError(result['content'][0]['text'])
+        if result.get('isError'):
+            details=result.get('structuredContent',{}).get('gateway_error')
+            if name=='judge' and details is not None:
+                from otari_gateway import GatewayError
+                raise GatewayError.from_record(details)
+            raise RuntimeError(result['content'][0]['text'])
         return result['structuredContent']['result']
     def recall(self,*args,**kwargs):return self.invoke('recall',*args,**kwargs)
     def query_revision(self):return self.invoke('query_revision')

@@ -31,7 +31,12 @@ class Adapter:
             kwargs=dict(supplied)
             if name=='judge':
                 from listener import judge
-                value=judge(self.config,self.home,*args,**kwargs)
+                from otari_gateway import GatewayError
+                try:value=judge(self.config,self.home,*args,**kwargs)
+                except GatewayError as error:
+                    return {'jsonrpc':'2.0','id':message['id'],'result':{'isError':True,
+                        'content':[{'type':'text','text':str(error)}],
+                        'structuredContent':{'gateway_error':error.record()}}}
             else:
                 synthesize=kwargs.pop('_synthesize',False)
                 if type(synthesize) is not bool or synthesize and name not in {'reflect','page'}:

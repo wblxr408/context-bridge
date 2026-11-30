@@ -19,11 +19,29 @@ from uuid import uuid4
 
 class GatewayError(RuntimeError):
     def __init__(self, kind, message, *, status=None, request_id=None,
-                 dispatched=False, metadata=None):
+                 dispatched=False, metadata=None, usage=None):
         super().__init__(message)
         self.kind, self.status = kind, status
         self.request_id, self.dispatched = request_id, dispatched
         self.metadata = metadata or {}
+        self.usage = usage
+
+    def record(self):
+        return {'kind': self.kind, 'message': str(self), 'status': self.status,
+                'request_id': self.request_id, 'dispatched': self.dispatched,
+                'metadata': self.metadata, 'usage': self.usage}
+
+    @classmethod
+    def from_record(cls, record):
+        if (not isinstance(record, dict) or not isinstance(record.get('kind'), str)
+                or not isinstance(record.get('message'), str) or type(record.get('dispatched')) is not bool
+                or not isinstance(record.get('metadata'), dict)
+                or record.get('usage') is not None and not isinstance(record.get('usage'), dict)
+                or record.get('status') is not None and type(record.get('status')) is not int):
+            raise RuntimeError('Invalid shared classifier failure receipt; inference outcome is unknown')
+        return cls(record['kind'], record['message'], status=record.get('status'),
+                   request_id=record.get('request_id'), dispatched=record['dispatched'],
+                   metadata=record['metadata'], usage=record.get('usage'))
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -255,7 +273,8 @@ class GatewayClient:
                 headers = response.headers
         except HTTPError as exc:
             # Do not expose gateway/provider free text: it can contain inputs or credentials.
-            raw_error = exc.read(min(self.max_bytes, 16384)).decode('utf-8', errors='replace').lower()
+            with exc:
+                raw_error = exc.read(min(self.max_bytes, 16384)).decode('utf-8', errors='replace').lower()
             kind = ('budget_exceeded' if exc.code == 402 or 'budget' in raw_error
                     else 'authentication' if exc.code == 401
                     else 'permission_denied' if exc.code == 403
@@ -273,6 +292,7 @@ class GatewayClient:
             raise GatewayError('invalid_output', 'Otari response exceeds the configured byte limit', dispatched=True)
         metadata = {'request_id': headers.get('Otari-Request-ID'), 'operation_id': operation_id,
                     'role': role, 'requested_model': model, 'cost_usd': None}
+        normalized = None
         try:
             result = _native_messages(raw) if native_tools else json.loads(raw)
             message = result['choices'][0]['message']
@@ -295,21 +315,22 @@ class GatewayClient:
             if not isinstance(tool_calls, list) or any(not isinstance(t, dict) for t in tool_calls):
                 raise ValueError('invalid gateway tool records')
         except GatewayError as exc:
-            exc.metadata = normalized['otari']
-            exc.request_id = normalized['otari']['request_id']
+            exc.metadata = metadata
+            exc.request_id = headers.get('Otari-Request-ID')
+            exc.usage = normalized
             raise
         except (KeyError, IndexError, TypeError, ValueError, UnicodeError):
             raise GatewayError('invalid_output', 'Otari returned an incomplete or invalid model result',
                                request_id=headers.get('Otari-Request-ID'), dispatched=True,
-                               metadata=metadata) from None
+                               metadata=metadata, usage=normalized) from None
         return GatewayReply(content, value, normalized, tuple(tool_calls))
 
 
-def judge(config, payload, existing, schema, instructions):
+def judge(config, payload, existing, schema, instructions, *, contract=None):
     role = 'reflect' if Path(schema).name == 'reflect-schema.json' else 'extract'
     reply = GatewayClient(config).complete([
-        {'role': 'system', 'content': Path(instructions).read_text(encoding='utf-8')},
+        {'role': 'system', 'content': contract['instructions'] if contract is not None else Path(instructions).read_text(encoding='utf-8')},
         {'role': 'user', 'content': json.dumps({'event': payload, 'existing_notes': existing}, ensure_ascii=False)}
-    ], role=role, schema=json.loads(Path(schema).read_text(encoding='utf-8')),
+    ], role=role, schema=contract['schema'] if contract is not None else json.loads(Path(schema).read_text(encoding='utf-8')),
         operation_id=payload.get('_gateway_operation_id') if isinstance(payload, dict) else None)
     return reply.value, reply.usage

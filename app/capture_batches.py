@@ -1,0 +1,265 @@
+"""Frozen classifier work in the existing listener database, with explicit recovery."""
+import json
+from pathlib import Path
+import time
+from uuid import uuid4
+
+from admission import POLICY
+from capture_sanitizer import sanitize_capture
+from model_synthesis import reserve_call, settle_call, estimate_call, BudgetExceeded, _not_inferred
+
+SCHEMA = '''
+CREATE TABLE IF NOT EXISTS memory_capture_batches(
+ id TEXT PRIMARY KEY,request TEXT NOT NULL,entries TEXT NOT NULL,routing TEXT NOT NULL,
+ contract TEXT NOT NULL,estimate INTEGER NOT NULL,policy TEXT NOT NULL,state TEXT NOT NULL,
+ call_id INTEGER,result TEXT,usage TEXT,error TEXT,created REAL NOT NULL,updated REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS memory_capture_batch_members(job_id TEXT PRIMARY KEY,batch_id TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS capture_batch_state ON memory_capture_batches(state);
+CREATE TABLE IF NOT EXISTS memory_capture_batch_reconciliations(
+ id INTEGER PRIMARY KEY,batch_id TEXT NOT NULL,operation_id TEXT NOT NULL,evidence TEXT NOT NULL,
+ result TEXT NOT NULL,usage TEXT NOT NULL,at REAL NOT NULL,state TEXT NOT NULL DEFAULT 'pending',
+ error TEXT,updated REAL NOT NULL);
+'''
+
+ROUTING_KEYS = {'model_backend', 'model', 'codex_executable', 'codex_runtime_home', 'judge_timeout_seconds', 'otari'}
+OTARI_KEYS = {'base_url', 'models', 'api_key_env', 'timeout_seconds', 'max_response_bytes',
+              'max_request_bytes', 'max_output_tokens', 'allow_loopback_http', 'tool_transport'}
+
+
+def encoded(value):
+    return json.dumps(value, ensure_ascii=False, sort_keys=True)
+
+
+def routing(config):
+    result = {k: config[k] for k in ROUTING_KEYS - {'otari'} if k in config}
+    result.setdefault('model_backend', 'codex')
+    if result['model_backend'] not in {'codex', 'otari'}:
+        raise ValueError('NO_INFERENCE: unknown classifier backend')
+    if result['model_backend'] == 'codex' and not result.get('model'):
+        import tomllib
+        settings = tomllib.loads((Path.home() / '.codex/config.toml').read_text(encoding='utf-8-sig'))
+        model = settings.get('model')
+        if not isinstance(model, str) or not model.strip():
+            raise ValueError('NO_INFERENCE: a concrete model is required to freeze classifier work')
+        result['model'] = model
+    if result['model_backend'] == 'otari':
+        result['otari'] = {k: v for k, v in config.get('otari', {}).items() if k in OTARI_KEYS}
+    return result
+
+
+def for_job(db, identity):
+    return db.execute('SELECT b.* FROM memory_capture_batches b JOIN memory_capture_batch_members m '
+                      'ON m.batch_id=b.id WHERE m.job_id=?', (identity,)).fetchone()
+
+
+def freeze(service, entries, estimate):
+    identity = 'capture-' + uuid4().hex
+    request = {'batch': [{k: v for k, v in e.items() if not k.startswith('_')} for e in entries],
+               '_gateway_operation_id': identity}
+    snapshots = [{k: v for k, v in e.items() if k != '_row'} for e in entries]
+    directory = Path(__file__).parent
+    contract = {'schema': json.loads((directory / 'judge-batch-schema.json').read_text(encoding='utf-8')),
+                'instructions': (directory / 'judge-batch-instructions.txt').read_text(encoding='utf-8')}
+    db = service.store.db
+    with db:
+        db.execute('BEGIN IMMEDIATE')
+        db.execute('INSERT INTO memory_capture_batches(id,request,entries,routing,contract,estimate,policy,state,created,updated) '
+                   "VALUES(?,?,?,?,?,?,?,'prepared',?,?)",
+                   (identity, encoded(request), encoded(snapshots), encoded(routing(service.config)), encoded(contract),
+                    max(estimate, estimate_call(request)), POLICY, time.time(), time.time()))
+        for e in entries:
+            db.execute('INSERT INTO memory_capture_batch_members VALUES(?,?)', (e['id'], identity))
+    return db.execute('SELECT * FROM memory_capture_batches WHERE id=?', (identity,)).fetchone()
+
+
+def transition(service, batch, state, *, job_state=None, error=None, delay=0):
+    db = service.store.db
+    with db:
+        db.execute('UPDATE memory_capture_batches SET state=?,error=?,updated=? WHERE id=?',
+                   (state, error, time.time(), batch['id']))
+        if job_state:
+            db.execute("UPDATE jobs SET state=?,available=?,error=? WHERE id IN "
+                       "(SELECT job_id FROM memory_capture_batch_members WHERE batch_id=?) AND state!='cancelled'",
+                       (job_state, time.time() + delay, error, batch['id']))
+        cancel_members(db, json.loads(batch['entries']))
+
+
+def cancel_members(db, entries):
+    """Called within the existing owner's transaction, including a late response."""
+    active = []
+    for entry in entries:
+        row = db.execute('SELECT j.state,c.cancel_requested FROM jobs j LEFT JOIN job_control c '
+                         'ON c.job_id=j.id WHERE j.id=?', (entry['id'],)).fetchone()
+        if row is None:raise ValueError('Original batch member is unavailable')
+        if row[0] == 'cancelled' or row[1]:
+            db.execute("UPDATE jobs SET state='cancelled' WHERE id=?", (entry['id'],))
+            db.execute("UPDATE job_control SET stage='cancelled',cancel_requested=0,next_retry=NULL,updated=? WHERE job_id=?",
+                       (time.time(), entry['id']))
+        else:active.append(entry)
+    return active
+
+
+def recover_started(service):
+    """Only the existing serialized listener calls this between processing passes."""
+    rows = service.store.db.execute("SELECT * FROM memory_capture_batches WHERE state='dispatching'").fetchall()
+    for batch in rows:
+        error = RuntimeError('Classifier owner stopped after dispatch began; outcome requires reconciliation')
+        settle_call(service.store.db, batch['call_id'], error=error)
+        transition(service, batch, 'reconciliation_required', job_state='reconciliation_required', error=str(error))
+
+
+def validate_result(batch, result):
+    from otari_gateway import validate_json, GatewayError
+    from listener import validate_notes
+    contract = json.loads(batch['contract'])
+    try:validate_json(result, contract['schema'])
+    except GatewayError as exc:raise ValueError(str(exc)) from exc
+    entries = json.loads(batch['entries'])
+    outputs = result['events']
+    ids = [r['id'] for r in outputs]
+    if len(ids) != len(entries) or set(ids) != {e['id'] for e in entries}:
+        raise ValueError('Batch result identities do not bind original events')
+    if sum(len(r['notes']) for r in outputs) > 3:
+        raise ValueError('Batch exceeds bounded note output allowance')
+    by_id = {r['id']: r for r in outputs}
+    for entry in entries:
+        validate_notes(by_id[entry['id']], entry['_payload'], entry['existing_notes'])
+    return entries, by_id
+
+
+def publish(service, batch):
+    db = service.store.db
+    try:
+        result, usage = json.loads(batch['result']), json.loads(batch['usage'])
+        settle_call(db, batch['call_id'], usage=usage)
+        entries, outputs = validate_result(batch, result)
+        with db:
+            db.execute('BEGIN IMMEDIATE')
+            for entry in cancel_members(db, entries):
+                envelope = {'judgment': outputs[entry['id']], 'existing': entry['existing_notes'],
+                            'admission_policy': batch['policy'], 'call_id': batch['call_id'], 'batch_id': batch['id']}
+                db.execute("UPDATE jobs SET state='ready_to_save',payload=?,result=?,available=?,error=NULL WHERE id=?",
+                           (encoded(entry['_payload']), encoded(envelope), time.time(), entry['id']))
+            db.execute("UPDATE memory_capture_batches SET state='completed',error=NULL,updated=? WHERE id=?",
+                       (time.time(), batch['id']))
+        return True
+    except (ValueError, KeyError, TypeError) as exc:
+        transition(service, batch, 'needs_review', job_state='needs_review', error=str(exc)[-1200:])
+    except Exception as exc:
+        # Model output is already durable. Retry only the local publication.
+        transition(service, batch, 'returned', job_state='retry', error=str(exc)[-1200:], delay=300)
+    return False
+
+
+def execute(service, batch):
+    if batch['state'] == 'returned':return publish(service, batch)
+    if batch['state'] != 'prepared':return False
+    db = service.store.db
+    entries = json.loads(batch['entries'])
+    with db:
+        db.execute('BEGIN IMMEDIATE')
+        active = cancel_members(db, entries)
+        if not active:
+            db.execute("UPDATE memory_capture_batches SET state='cancelled',updated=? WHERE id=?", (time.time(), batch['id']))
+    if not active:return False
+    try:
+        call = reserve_call(db, service.config, estimate=batch['estimate'], operation_id=batch['id'],
+                            owner=encoded([e['id'] for e in entries]))
+    except BudgetExceeded:
+        transition(service, batch, 'prepared', job_state='retry', error='model_budget_exhausted', delay=300)
+        return False
+    with db:
+        db.execute("UPDATE memory_capture_batches SET state='dispatching',call_id=?,updated=? WHERE id=?",
+                   (call, time.time(), batch['id']))
+        db.execute("UPDATE memory_call_ledger SET phase='dispatching' WHERE call_id=?", (call,))
+        for entry in entries:
+            db.execute("UPDATE jobs SET state='processing',attempts=attempts+1 WHERE id=? AND state!='cancelled'", (entry['id'],))
+    try:
+        from listener import judge
+        request = json.loads(batch['request'])
+        contract = json.loads(batch['contract'])
+        selected_routing = json.loads(batch['routing'])
+        if service.config.get('resource_manager', {}).get('enabled'):
+            result, usage = service.memory.invoke('judge', request, [], contract=contract, routing=selected_routing)
+        else:
+            result, usage = judge({**service.config, **selected_routing}, service.home, request, [], contract=contract)
+        result = sanitize_capture(result, 'memory').value
+        with db:
+            db.execute("UPDATE memory_capture_batches SET state='returned',result=?,usage=?,error=NULL,updated=? WHERE id=?",
+                       (encoded(result), encoded(usage), time.time(), batch['id']))
+        returned = db.execute('SELECT * FROM memory_capture_batches WHERE id=?', (batch['id'],)).fetchone()
+        return publish(service, returned)
+    except Exception as exc:
+        usage=getattr(exc, 'usage', None)
+        settle_call(db, call, usage=usage, error=exc)
+        unsent = _not_inferred(exc)
+        invalid = getattr(exc, 'kind', None) in {'invalid_output', 'output_limit'}
+        state = 'prepared' if unsent else 'needs_review' if invalid else 'reconciliation_required'
+        with db:
+            if usage is not None:db.execute('UPDATE memory_capture_batches SET usage=? WHERE id=?', (encoded(usage), batch['id']))
+        transition(service, batch, state, job_state='retry' if unsent else state,
+                   error=str(exc)[-1200:], delay=300 if unsent else 0)
+        return False
+
+
+def receipt_values(db, batch_id, operation_id, result, usage, evidence):
+    if not isinstance(evidence, str) or not evidence.strip():raise ValueError('Reconciliation needs receipt evidence')
+    if len(evidence) > 8000:raise ValueError('Receipt evidence exceeds limit')
+    if not isinstance(usage, dict):raise ValueError('Receipt usage must be an object')
+    batch = db.execute('SELECT * FROM memory_capture_batches WHERE id=?', (batch_id,)).fetchone()
+    if batch is None or operation_id != batch['id']:raise ValueError('Receipt does not identify this batch operation')
+    if batch['state'] not in {'reconciliation_required', 'returned', 'completed'}:
+        raise ValueError('Batch is not awaiting a provider receipt')
+    result = sanitize_capture(result, 'memory').value
+    validate_result(batch, result)
+    if batch['result'] is not None and json.loads(batch['result']) != result:
+        raise ValueError('Receipt conflicts with the already retained response')
+    if batch['usage']:
+        prior = json.loads(batch['usage'])
+        for key in ('input_tokens', 'output_tokens'):
+            if isinstance(prior.get(key), int) and key in usage and prior[key] != usage[key]:
+                raise ValueError('Receipt conflicts with retained actual usage')
+    return batch, result, usage, sanitize_capture(evidence.strip(), 'memory').value
+
+
+def submit_receipt(store, *, batch_id, operation_id, result, usage, evidence):
+    """Persist an explicit receipt; only the existing listener publishes knowledge."""
+    db = store.db
+    with db:
+        db.execute('BEGIN IMMEDIATE')
+        _, result, usage, evidence = receipt_values(db, batch_id, operation_id, result, usage, evidence)
+        prior = db.execute('SELECT id,state FROM memory_capture_batch_reconciliations WHERE batch_id=? '
+                           'AND operation_id=? AND result=? AND usage=? AND evidence=?',
+                           (batch_id, operation_id, encoded(result), encoded(usage), evidence)).fetchone()
+        if prior:return dict(prior)
+        identity = db.execute('INSERT INTO memory_capture_batch_reconciliations'
+                              '(batch_id,operation_id,evidence,result,usage,at,updated) VALUES(?,?,?,?,?,?,?)',
+                              (batch_id, operation_id, evidence, encoded(result), encoded(usage), time.time(), time.time())).lastrowid
+    return {'id': identity, 'state': 'pending'}
+
+
+def drain_receipts(service, limit=4):
+    db = service.store.db
+    rows = db.execute("SELECT * FROM memory_capture_batch_reconciliations WHERE state='pending' ORDER BY id LIMIT ?", (limit,)).fetchall()
+    for receipt in rows:
+        try:
+            batch, result, usage, _ = receipt_values(db, receipt['batch_id'], receipt['operation_id'],
+                                                     json.loads(receipt['result']), json.loads(receipt['usage']), receipt['evidence'])
+            with db:
+                if batch['state'] != 'completed':
+                    db.execute("UPDATE memory_capture_batches SET state='returned',result=?,usage=?,error=NULL,updated=? WHERE id=?",
+                               (encoded(result), encoded(usage), time.time(), batch['id']))
+            settle_call(db, batch['call_id'], usage=usage)
+            if batch['state'] == 'completed' or publish(service, db.execute('SELECT * FROM memory_capture_batches WHERE id=?', (batch['id'],)).fetchone()):
+                with db:db.execute("UPDATE memory_capture_batch_reconciliations SET state='applied',updated=? WHERE id=?", (time.time(), receipt['id']))
+        except (ValueError, KeyError, TypeError) as exc:
+            with db:db.execute("UPDATE memory_capture_batch_reconciliations SET state='rejected',error=?,updated=? WHERE id=?",
+                               (str(exc)[-1200:], time.time(), receipt['id']))
+
+
+def status(store, *, limit=20):
+    if type(limit) is not int or not 1 <= limit <= 100:raise ValueError('Batch status limit requires 1..100')
+    rows = store.db.execute('SELECT id,state,entries,routing,call_id,error FROM memory_capture_batches ORDER BY created DESC LIMIT ?', (limit,)).fetchall()
+    return {'batches': [{'id': r['id'], 'state': r['state'], 'members': [e['id'] for e in json.loads(r['entries'])],
+                         'backend': json.loads(r['routing'])['model_backend'], 'call_id': r['call_id'], 'error': r['error']} for r in rows],
+            'receipts': [dict(r) for r in store.db.execute('SELECT id,batch_id,state,error FROM memory_capture_batch_reconciliations ORDER BY id DESC LIMIT ?', (limit,))]}

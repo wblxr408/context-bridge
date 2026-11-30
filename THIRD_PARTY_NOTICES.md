@@ -27,3 +27,26 @@ Hindsight service or its SDKs.
 
 This notice does not assign a new license to the project's own or inherited
 workflow materials. No repository-wide open-source license has been selected.
+
+Listener source convergence retains adaptations from
+[mksglu/context-mode](https://github.com/mksglu/context-mode/tree/90af14e34bf35120c3310f7a75f54fa99d2cabba),
+revision `90af14e34bf35120c3310f7a75f54fa99d2cabba`:
+`app/context_mode_tools.py`, `context_mode_scene.py`, and `context_mode_errors.py`
+adapt tool normalization, direct file/task/git facts and error categories from
+`src/session/extract.ts`; `app/context_mode_usage.py` adapts Codex usage parsing
+from `src/adapters/codex/usage.ts`. These files are marked MODIFIED Python
+adaptations and retain Elastic License 2.0 (ELv2), Copyright 2026 Mert Koseoglu
+and context-mode contributors. The full license is in
+[app/context_mode_LICENSE.txt](app/context_mode_LICENSE.txt).
+ELv2 is source available; it is not relabeled as a permissive open-source license.
+The existing listener owns events, scope, accounting and delivery; no upstream
+Node server or background observer is installed by this adaptation.
+
+`app/capture_rules.py` adapts capture-policy concepts from
+[akitaonrails/ai-memory](https://github.com/akitaonrails/ai-memory/tree/1bd866375b01031d63db54862a133376598d3701),
+revision `1bd866375b01031d63db54862a133376598d3701`, under the MIT license,
+Copyright 2026 Fabio Akita. Its local closed fields and fnmatch rules do not
+interpret arbitrary scripts or reproduce the upstream glob algebra. The full
+MIT license and related sanitizer attribution remain in
+[app/capture_sanitizer_LICENSE.txt](app/capture_sanitizer_LICENSE.txt) and
+[app/capture_sanitizer_NOTICES.md](app/capture_sanitizer_NOTICES.md).

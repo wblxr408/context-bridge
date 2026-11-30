@@ -122,6 +122,23 @@ class GatewayContract(unittest.TestCase):
         _, usage = self.judge()
         self.assertIsNone(usage['otari']['cost_usd'])
 
+    def test_refused_response_releases_its_network_resource(self):
+        from urllib.error import HTTPError
+        import otari_gateway
+        self.status = 429;self.raw = {'detail': 'budget limit'}
+        opener = otari_gateway.build_opener(otari_gateway._NoRedirect())
+        responses = []
+        class ObservedTransport:
+            def open(inner, *args, **kwargs):
+                try:return opener.open(*args, **kwargs)
+                except HTTPError as response:
+                    responses.append(response)
+                    raise
+        with patch.object(otari_gateway, 'build_opener', return_value=ObservedTransport()):
+            with self.assertRaises(otari_gateway.GatewayError):self.judge()
+        self.assertEqual(len(responses), 1)
+        self.assertTrue(responses[0].closed, 'Refused HTTP responses must release their owned resources immediately.')
+
 
 if __name__ == '__main__':
     unittest.main()

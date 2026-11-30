@@ -3,14 +3,14 @@
 计划：[token-quality-plan.md](token-quality-plan.md)。
 
 - [x] 基于 c399892 建立独立任务工作树，保留 Otari 和已安装服务。
-- [ ] B01：共享计费、知识准入/治理、MCP 资源入口与原生查询治理已收敛到候选；listener、SDK 接线、安装流程与 Rail 新检索能力仍待合并。
+- [ ] B01：共享计费、知识准入/治理、MCP 资源入口、原生查询治理与 listener 来源/批处理流程已收敛到候选；SDK 宿主接线验证、安装流程与 Rail 新检索能力仍待完成。
 - [ ] B02：增量目录、FTS5、治理视图缓存和热 O(1) 修订已在候选实现；既有 listener 事件接线、关系局部更新和安装验收待完成。
 - [x] B03：移除包装层全进程轮询及对其他 MCP 的工作集清理；继续由原 ResourceBroker 管理所属 worker 的 CPU/内存限额和空闲回收。
 - [ ] B04：已实现作用域/任务/代际内的交付去重、recall 前重复短路及候选中的低成本修订；adaptive 候选复用和实际服务接线待完成。
 - [ ] B05：可选 Hook 端到端期限、取消与短锁。
 - [ ] B06：时间、当前事实、冲突与弃答。
 - [ ] B07：紧凑接续和代际内 delta，区分交付状态。
-- [ ] B08：已有监听器内事件合批和有界后台整理。
+- [ ] B08：已有监听器内冻结事件合批、回执恢复和取消已实现；多事件保留率评估、派生页面局部整理与实际启用待完成。
 - [ ] 固定场景质量、注入 token、延迟和资源恢复对比。
 - [ ] Windows Codex/Claude 安装入口和真实任务验收。
 
@@ -103,3 +103,21 @@ FTS5 同时保存历史正文与已审阅投影，沿用现有 NFKC、中文双�
 `requirements.txt` 依据实际验收环境更新 Basic Memory 1.0.0、NumPy 2.5.4、tokenizers 0.23.3、MCP 2.3.0；其余已记录依赖沿用。未在全新环境安装依赖。没有运行全量旧套件、烟雾/导入/启动/存在性/哈希/措辞探针；仓库没有独立 build/type/lint CI。
 
 本阶段仍是本地候选。实际安装 listener、SDK adapter_reconcile、持久批次判断、目录事件和部署脚本尚未合并，不能用旧全量安装器交付本候选。B01 保持未完成。下一步先合并这些既有所有者路径，保留 Otari operation_id、未知用量及延期重试语义，再接 B02 原 watchdog；安装前要保留来源审批、延期写入与现有资源限额。
+
+## B01/B08 listener 来源收敛与冻结批次（后续候选进度）
+
+合并安装版的来源身份、原生事件流、分代文件游标、历史投影排除、捕获规则、延期交付、取消、知识复核与 SDK adapter 源码。原 JSONL listener、SQLite 和 ResourceBroker 继续拥有各自的队列与资源；没有新默认服务。明确的窄范围语言偏好直接按原文准入，其他可复用信号进入语义判断。不同 workspace 的同一会话/turn 不再互相吞掉事件，自动注入的历史不再触发下一轮学习。
+
+新增 `capture_batches.py` 在原数据库冻结事件成员、来源快照、检索证据、模型路由、schema、指令和 operation_id。Codex 默认模型在冻结时解析，Otari 路由按允许字段保存，环境密钥仍由现有网关读取。已返回结果先持久化再保存知识；本地保存中断只恢复结果发布，不再次推理。明确未发送/拒绝释放预留；传输不明或进程在发送后退出进入 reconciliation_required，不依赖幂等请求头自动重发。
+
+批次保留每个事件的独立原文/作用域，跨事件错配引文被拒绝。已取消成员不复活；全体成员在发送前取消则不调用模型。已返回结果的发布不受新模型工作的额度阻塞。无效输出进入 needs_review，已报告的实际用量保留；未知用量仍是未知。真实共享 worker 验证发现网关拒绝状态原来在 RPC 中丢失，现由受控 judge 错误信封保留派发状态、供应商元数据与用量，账本可正确释放并重试原操作。
+
+运行中的 listener 可通过现有命令入口接收人工核对后的供应商回执。`batch-status --home <service-home>` 返回批次/成员/回执状态；`batch-reconcile --home <service-home> --input <receipt.json>` 接收最多 1 MiB JSON，字段为 `batch_id`、`operation_id`、`result`、`usage`、`evidence`。必须来自对应原操作，结果与保留原文/schema 一致；冲突结果或已有实际用量冲突被拒绝。命令仅持久化 pending 回执，原 listener 在下一处理轮应用；重复回执返回同一记录，applied 不等于原生索引已验证。没有供应商回执时保持待核对，不自行填入零用量或重新生成答案。
+
+本阶段 37 项不同业务场景通过：4 项来源收敛、14 项批次/恢复、1 项真实 Windows ResourceBroker→worker→本地 HTTP 网关、1 项历史补录、7 项网关与 10 项共享预算。旧 listener 的语言偏好额外调用、历史再次学习及跨项目事件丢失先复现失败；批次的重试/结果恢复、取消、异常输出、RPC 拒绝状态、额度阻塞与默认模型漂移也经过 RED→GREEN。最后修复 HTTP 拒绝响应未及时关闭的资源泄漏，实际 HTTP 场景先失败、修复后通过。没有付费模型调用。
+
+本轮主要命令为 `python -X utf8 -m unittest -q test_listener_batches test_listener_convergence test_batch_resource test_history_report test_otari_gateway test_budget_convergence`（cwd 为 tests，使用本机 Basic Memory Python）；资源关闭修复后只重跑受影响的 7 项网关、1 项 HTTP 冻结重试与 1 项真实 worker 场景。没有运行探针或全量旧套件。`git diff --check` 是改动审阅，不作为业务验收。`THIRD_PARTY_NOTICES.md` 补齐 context-mode 固定版本的 ELv2 和 ai-memory MIT 来源；没有把 source-available 文件改标为宽松开源。
+
+这里验证的是队列/原文/费用边界，不是整体 token 降幅、真实模型提取质量或 P95 收益。批次仍沿用最多 8 个事件、约 8,000 输入字符、全批最多 3 条笔记的已有契约；需要在 B08 多事件质量评估中验证遗漏率，再决定分批/输出预算，不能把较少输出直接当作质量提升。SDK adapter 的实际宿主改写、原生索引完成、B02 watchdog 接线、受控部署和完整任务对照尚未在本阶段完成；保持 B01/B02/B08 未勾选，下一步接原 watcher 的笔记变更与漏事件恢复，再进行隔离的 listener→owner→原生索引完整业务验收。
+
+继续应用 A2AB 基线 v1.0 的“工程解决方案”“验收办法”：A2AB-03《上下文归属与跨租户隔离》在批次成员/原文校验执行，A2AB-06《并发状态版本与审批绑定》在冻结快照、持久结果和回执冲突拒绝执行，A2AB-10《委派环路检测与全链预算》沿用统一调用账本，A2AB-11《中断任务租约与有界资源回收》覆盖取消、进程中断与 HTTP 响应关闭。其余既有 11 项评估仍适用；未新增远程委派协议，不能据此宣称通用安全证明。

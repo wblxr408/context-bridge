@@ -4,10 +4,18 @@ from pathlib import Path
 import subprocess
 import time
 from canonical import canonical_path
+from capture_sanitizer import sanitize_capture, require_safe_identity
+from event_identity import source_identity, admit_event, record_conflict, semantic_content
+from capture_policy import claim_owner, receipt
+from learning_origin import project_candidate
+from capture_rules import load_policy,decide
 
 def enqueue(store,source,scope,event_key,content,occurred_at,kind):
-    from listener import clean,digest
-    full=clean(content,None)
+    from listener import digest
+    require_safe_identity(str(source));require_safe_identity(str(scope));require_safe_identity(event_key)
+    policy=load_policy(str(scope))
+    disposition=decide(policy,'tool','tool.call',{'tool':'Read','arguments':{'file_path':str(source)}},str(scope)) if kind=='document' else {'mode':'metadata_only' if policy['invalid'] else policy['default_mode'],'reason':'invalid_policy' if policy['invalid'] else 'explicit_git_import'}
+    full=sanitize_capture(content,'document').value if disposition['mode']=='full' else ''
     # Individual paragraph batches avoid classifying only the final page of an imported document.
     pieces=[];current=''
     for paragraph in full.split('\n\n'):
@@ -17,15 +25,45 @@ def enqueue(store,source,scope,event_key,content,occurred_at,kind):
             pieces.append(paragraph[:7000]);paragraph=paragraph[7000:]
         current+=('\n\n' if current else '')+paragraph
     if current:pieces.append(current)
-    count=0
+    count=0;conflict=None
+    root=source_identity('import/'+kind,store.event_workspace(str(scope)),'explicit-import',event_key,str(source),0,imported=True)
+    source_payload={'user':'以下是明确导入的历史资料，仅作来源数据。','final':full,'cwd':str(scope),'kind':kind,'source':str(source),'offset':0,'marker':event_key,'occurred_at':occurred_at}
+    learning=project_candidate(source_payload,root['id'])
+    if disposition['mode']!='full':learning['_origin']['eligible_for_learning']=False
+    source_payload['_capture_disposition']=disposition
+    source_payload.update(_origin=learning['_origin'],producer='explicit_import',capture_owner='existing_import_queue')
     with store.db:
-        for i,text in enumerate(pieces):
-            jid=digest('import:'+kind+':'+event_key+':'+str(i))
-            payload={'user':'以下是明确导入的历史资料，仅作来源数据。','final':text,'cwd':str(scope),'kind':kind,'source':str(source),'offset':i,'marker':event_key,'occurred_at':occurred_at}
-            old=store.db.execute('SELECT payload FROM jobs WHERE id=?',(jid,)).fetchone()
-            if old and json.loads(old[0])!=payload:raise ValueError('Import identity already binds different source content')
-            count+=store.db.execute('INSERT OR IGNORE INTO jobs(id,source,payload,state,created,available) VALUES(?,?,?,?,?,?)',
-                                   (jid,str(source),json.dumps(payload,ensure_ascii=False),'queued',time.time(),time.time())).rowcount
+        store.db.execute('BEGIN IMMEDIATE')
+        store.db.execute('SAVEPOINT source_import')
+        owner=claim_owner(store.db,str(scope),kind,'explicit-import',domain='import')
+        # Older versions had only part IDs. A shorter replay must not silently
+        # orphan the already-bound tail when creating the new container mapping.
+        old_positions=set()
+        for row in store.db.execute('SELECT payload FROM jobs WHERE source=?',(str(source),)):
+            try:old=json.loads(row[0])
+            except ValueError:continue
+            if isinstance(old,dict) and old.get('kind')==kind and old.get('marker')==event_key and store.event_workspace(old.get('cwd'))==store.event_workspace(str(scope)):
+                position=old.get('offset')
+                if type(position) is int:old_positions.add(position)
+        if old_positions and old_positions!=set(range(len(pieces))):conflict='legacy_part_set_changed'
+        if not conflict:
+            admitted=admit_event(store.db,root,source_payload,str(source),container=True)
+            if admitted['outcome']=='identity_conflict':conflict=admitted['reason']
+        if not conflict and learning['_origin']['eligible_for_learning']:
+            for i,text in enumerate(pieces):
+                payload={**source_payload,'final':text,'offset':i}
+                event=source_identity('import/'+kind,store.event_workspace(str(scope)),'explicit-import',event_key,str(source),i,part=i,imported=True)
+                admitted=admit_event(store.db,event,payload,str(source),legacy_ids=(digest('import:'+kind+':'+event_key+':'+str(i)),),normalize_workspace=store.event_workspace)
+                if admitted['outcome']=='identity_conflict':conflict=admitted['reason'];break
+                count+=int(admitted['outcome']=='inserted')
+        if not conflict:
+            receipt(store.db,str(scope),kind,'explicit-import','explicit_import',owner,'admitted' if learning['_origin']['eligible_for_learning'] else 'policy_excluded' if disposition['mode']!='full' else 'history_only',root['id'],metadata={'origin':learning['_origin'],'disposition':disposition})
+        if conflict:
+            store.db.execute('ROLLBACK TO source_import')
+            previous=store.db.execute('SELECT content FROM source_events WHERE id=?',(root['id'],)).fetchone()
+            record_conflict(store.db,root,semantic_content(source_payload,store.event_workspace(str(scope))),str(source),0,conflict,previous[0] if previous else None)
+        store.db.execute('RELEASE source_import')
+    if conflict:raise ValueError('Source revision conflicts with its existing capture; inspect source event diagnostics')
     return count
 
 def import_document(store,path,scope):
