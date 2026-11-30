@@ -21,13 +21,19 @@ class HistoryIsolation(unittest.TestCase):
                 'permalink':'main/history'},'已经完成的旧工作'),encoding='utf-8')
             memory=MemoryRuntime(vault,home/'state.sqlite',use_models=False)
             try:
+                from admission_fixture import admit_note
+                current=vault/'current.md'
+                current.write_text(markdown({'title':'当前要求','scope':'global',
+                    'permalink':'main/current'},'今天的要求'),encoding='utf-8')
+                admit_note(memory,current)
                 adapter=Adapter(memory,{'vault':str(vault)},home)
                 request={'id':7,'method':'tools/call','params':{'name':'build_context',
                     'arguments':{'project':'main','url':'memory://main/*'}}}
                 adapter.request(request)
                 response=adapter.response({'id':7,'result':{'structuredContent':{'result':{'results':[
                     {'primary_result':{'permalink':'main/history','content':'已经完成的旧工作'},'observations':[{'content':'旧秘密'}]},
-                    {'primary_result':{'permalink':'main/current','content':'今天的要求'}}]}}}})
+                    {'primary_result':{'permalink':'main/current','content':'今天的要求'}},
+                    {'primary_result':{'permalink':'main/unknown','content':'尚无审阅来源的要求'}}]}}}})
                 rows=response['result']['structuredContent']['result']['results']
                 self.assertEqual(len(rows),1)
                 self.assertEqual(rows[0]['primary_result']['content'],'今天的要求')

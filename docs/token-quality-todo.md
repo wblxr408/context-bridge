@@ -3,7 +3,7 @@
 计划：[token-quality-plan.md](token-quality-plan.md)。
 
 - [x] 基于 c399892 建立独立任务工作树，保留 Otari 和已安装服务。
-- [ ] B01：共享计费、知识准入/治理及其检索运行时已收敛；listener、MCP 资源入口、原生源与 Rail 新检索能力仍待合并。
+- [ ] B01：共享计费、知识准入/治理、MCP 资源入口与原生查询治理已收敛到候选；listener、SDK 接线、安装流程与 Rail 新检索能力仍待合并。
 - [ ] B02：增量目录、FTS5、治理视图缓存和热 O(1) 修订已在候选实现；既有 listener 事件接线、关系局部更新和安装验收待完成。
 - [x] B03：移除包装层全进程轮询及对其他 MCP 的工作集清理；继续由原 ResourceBroker 管理所属 worker 的 CPU/内存限额和空闲回收。
 - [ ] B04：已实现作用域/任务/代际内的交付去重、recall 前重复短路及候选中的低成本修订；adaptive 候选复用和实际服务接线待完成。
@@ -80,4 +80,26 @@ FTS5 同时保存历史正文与已审阅投影，沿用现有 NFKC、中文双�
 
 数据与边界见 [评估记录](b02-catalog-evaluation.json)，脚本为 `tests/evaluate_catalog.py`，可用 `--app-root` 指向导出的基线 app。中间版本的 326 ms→182 ms→3 ms 只用于定位，不作为原始基线。字节不是供应商 token；此处未测模型效果、CPU/RSS、真实完整任务或安装服务的收益。
 
-下一步由 B01 接入安装版 listener 的原有 watchdog 和资源 MCP allowlist，增加 `source_bindings`/`validate_sources`，处理创建/移动/删除及漏事件的 reconciliation；然后移植 adaptive 检索与 B05 总期限。不能在事件尚未接线时给服务开启 `catalog_events=True`。关系治理目前按修订失效后重算，逐关系局部更新仍待实现；B02、B04 和总体验收继续保持未完成。
+下一步由 B01 接入安装版 listener 的原有 watchdog，处理创建/移动/删除及漏事件的 reconciliation；资源 MCP allowlist 和 `source_bindings`/`validate_sources` 已在下述阶段接入候选。随后移植 adaptive 检索与 B05 总期限。不能在事件尚未接线时给服务开启 `catalog_events=True`。关系治理目前按修订失效后重算，逐关系局部更新仍待实现；B02、B04 和总体验收继续保持未完成。
+
+## B01 原生治理与共享 MCP 资源入口（候选源码）
+
+合并安装服务的 `native_lifecycle.py`、`project_identity.py` 和既有资源所有者六个模块：`resource_broker.py`、`resource_worker.py`、`resource_limits.py`、`shared_inference.py`、`native_memory.py`、`deferred_writes.py`。没有引入第二个默认监听器、数据库或模型所有者。公开 stdio 入口现调用轻量 `resource_client`，`mcp_proxy` 由受限 worker 使用；原生子进程复用本地数值推理及 Windows Job Object 预算。
+
+共享 RPC 只允许已有业务操作及 `query_revision`、`source_bindings`、`validate_sources`，拒绝 `close` 等私有方法。旧工具名转换成当前 Basic Memory 1.0.0 的原生入口，保留原生 Boolean 查询；来源资格在客户端分页前过滤。来自索引的正文不作为当前知识权威，返回内容重新绑定实际审阅原文。
+
+新增并修复的具体问题：
+
+- 私有原生子进程误进入已安装 SDK 的延期队列，写入只返回 queued。恢复原有 `ENGINEERING_MEMORY_NATIVE_RAW=1` 私有子进程契约，公开入口仍由原 ResourceBroker 持久化写入。
+- 项目 A 与项目 B 的同名相对路径不能互相继承正文或审批；混合库检索优先尊重原生响应的明确 bank 身份，去重包含 bank。
+- 原生响应到达前发生正文替换、scope alias 改向、重新审阅时，旧检索资格必须复核。旧原生正文不能继承新版审批。
+- 明确读取保留完整原文，但切片、旧版本及只审阅了部分片段的原文不能整体标为当前知识；自动查询只返回已审阅片段。
+- 原生 registry 跟随 `BASIC_MEMORY_CONFIG_DIR` / `XDG_CONFIG_HOME`，隔离配置中的 external project ID 不再绕过治理。
+
+16 项 MCP 治理场景、1 项真实原生 stdio 读写/召回、1 项公开 stdio 到既有 owner 的召回、3 项真实 Windows ResourceBroker 业务场景及 23 项受影响功能验证，合计 44 项不同场景通过。治理与入口错误先复现失败断言，再修复。旧历史上下文测试的“当前”行原先没有真实来源；现加入原文和真实 admission，并额外验证未知来源被排除，没有放宽生产准入。
+
+资源所有者的两项业务契约先在安装版基线上通过，再在候选中通过：queued 不等于 saved，明确审阅前不进入当前召回；相同传输身份只产生一个写入，原生保存成功后丢失回执可通过原文读回确认，attempts 保持 1。另用本机已有多语 MiniLM / BGE 权重执行增强与原生 hybrid 查询，两条路径均找到退款幂等来源，排除其他 scope。配置、笔记和状态库位于临时目录；没有付费供应商调用。这些结果不构成完整任务 token、模型通用质量、CPU/RSS 或 P95 收益证明。
+
+`requirements.txt` 依据实际验收环境更新 Basic Memory 1.0.0、NumPy 2.5.4、tokenizers 0.23.3、MCP 2.3.0；其余已记录依赖沿用。未在全新环境安装依赖。没有运行全量旧套件、烟雾/导入/启动/存在性/哈希/措辞探针；仓库没有独立 build/type/lint CI。
+
+本阶段仍是本地候选。实际安装 listener、SDK adapter_reconcile、持久批次判断、目录事件和部署脚本尚未合并，不能用旧全量安装器交付本候选。B01 保持未完成。下一步先合并这些既有所有者路径，保留 Otari operation_id、未知用量及延期重试语义，再接 B02 原 watchdog；安装前要保留来源审批、延期写入与现有资源限额。

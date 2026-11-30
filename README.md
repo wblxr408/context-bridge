@@ -60,7 +60,7 @@ flowchart LR
 
 ## 环境与安装
 
-当前部署脚本针对 **Windows + Python 3.12**。验收运行环境使用 Basic Memory **0.23.2**、FastEmbed **0.8.1**；已记录的依赖见 [requirements.txt](requirements.txt)。
+当前部署脚本针对 **Windows + Python 3.12**。2026-11-30 优化候选的原生 MCP 与本地模型业务验收使用 Basic Memory **1.0.0**、FastEmbed **0.8.1**；依赖记录见 [requirements.txt](requirements.txt)。上方 2026-10-13 的部署记录使用 Basic Memory 0.23.2。优化分支仍在合并安装版 listener、SDK 和部署流程，完整升级尚待这些工作完成，阶段证据与下一步见 [优化 TODO](docs/token-quality-todo.md)。
 
 这是对既有个人记忆安装的升级。运行安装脚本前，目标机器需要已有：
 

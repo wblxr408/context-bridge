@@ -1,0 +1,129 @@
+"""Actual native saves and source-bound retrieval through one Windows worker owner.
+
+ENGINEERING_TEST_APP_ROOT selects the installed baseline or candidate, allowing
+the same business contract to be checked before source convergence.
+"""
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, os.environ.get('ENGINEERING_TEST_APP_ROOT', str(ROOT / 'app')))
+from resource_broker import ResourceBroker
+from deferred_writes import result_value
+from memory_runtime import MemoryRuntime, markdown
+from admission_fixture import admit_note
+
+
+class ResourceBusiness(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup)
+        self.home = Path(self.temp.name);self.vault = self.home / 'vault';self.vault.mkdir()
+        native = self.home / 'native';native.mkdir()
+        self.config = {'vault': str(self.vault), 'memory_models': False, 'model_cache': str(self.home / 'models'),
+                       'resource_manager': {'enabled': True, 'request_seconds': 45}}
+        (self.home / 'config.json').write_text(json.dumps(self.config), encoding='utf-8')
+        (native / 'config.json').write_text(json.dumps({'projects': {'main': {'path': str(self.vault)}},
+            'default_project': 'main', 'semantic_search_enabled': False, 'reranker_enabled': False,
+            'sync_changes': True, 'logfire_enabled': False, 'logfire_send_to_logfire': False}), encoding='utf-8')
+        environment = patch.dict(os.environ, {'ENGINEERING_MEMORY_HOME': str(self.home),
+            'BASIC_MEMORY_CONFIG_DIR': str(native), 'BASIC_MEMORY_HOME': str(self.vault),
+            'BASIC_MEMORY_AUTO_UPDATE': 'false', 'HF_HUB_OFFLINE': '1', 'TRANSFORMERS_OFFLINE': '1'})
+        environment.start();self.addCleanup(environment.stop)
+        self.memory = MemoryRuntime(self.vault, self.home / 'state.sqlite', use_models=False)
+        self.addCleanup(self.memory.close)
+        self.owner = ResourceBroker(self.home, self.config);self.addCleanup(self.owner.close)
+
+    def request(self, name, arguments, key='test-write'):
+        return {'jsonrpc': '2.0', 'id': 'consumer', 'method': 'tools/call',
+                'params': {'name': name, 'arguments': arguments}, '_engineering_request_key': key}
+
+    def write(self, body='ORBIT has one business effect.'):
+        message = self.request('bm_write', {'title': 'Refund', 'directory': 'acceptance', 'content': body,
+            'metadata': {'scope': 'D:/refund'}, 'project': 'main', 'output_format': 'json'})
+        return message, result_value(self.owner.execute(message))
+
+    def read(self):
+        return result_value(self.owner.execute(self.request('bm_read', {
+            'identifier': 'acceptance/refund', 'project': 'main', 'output_format': 'json'})))
+
+    def test_queued_save_is_not_current_until_review_and_duplicate_transport_has_one_effect(self):
+        message, receipt = self.write()
+        self.assertEqual(receipt['state'], 'queued');self.assertFalse(receipt['saved'])
+        replay = result_value(self.owner.execute(message))
+        self.assertEqual(replay['write_id'], receipt['write_id'])
+        self.assertTrue(self.owner.drain_write())
+        saved = self.owner.writes.status(receipt['write_id'])
+        self.assertTrue(saved['saved'], saved)
+        original = self.read();self.assertIn('one business effect', original['content'])
+        self.assertFalse(original['governance']['usable_as_current'])
+        admit_note(self.memory, self.vault / original['file_path'].removeprefix('main/'))
+        found = result_value(self.owner.execute(self.request('memory_recall', {
+            'query': 'ORBIT', 'scope': 'D:/refund', 'mode': 'text'})))
+        self.assertEqual(len(found['results']), 1)
+        self.assertIn('one business effect', found['results'][0]['excerpt'])
+        replay = result_value(self.owner.execute(message))
+        self.assertEqual(replay['write_id'], receipt['write_id']);self.assertTrue(replay['saved'])
+        self.assertFalse(self.owner.drain_write())
+        self.assertEqual(self.read()['content'], original['content'])
+
+    def test_unknown_create_receipt_recovers_saved_original_without_replaying(self):
+        message, receipt = self.write('ORBIT confirmed after a lost receipt.')
+        exchange = self.owner._exchange
+        def lose_after_save(request, deadline):
+            response = exchange(request, deadline)
+            if request.get('params', {}).get('name') == 'bm_write':
+                raise ConnectionError('Injected loss after native save, before receipt delivery')
+            return response
+        self.owner._exchange = lose_after_save
+        self.assertFalse(self.owner.drain_write())
+        uncertain = self.owner.writes.status(receipt['write_id'])
+        self.assertEqual(uncertain['state'], 'confirming');self.assertFalse(uncertain['saved'])
+        self.owner.close()
+        self.owner = ResourceBroker(self.home, self.config);self.addCleanup(self.owner.close)
+        deadline = time.monotonic() + 50
+        while time.monotonic() < deadline:
+            if self.owner.drain_write():break
+            time.sleep(.05)
+        recovered = self.owner.writes.status(receipt['write_id'])
+        self.assertTrue(recovered['saved'], recovered)
+        self.assertEqual(recovered['attempts'], 1, 'Confirmation must not reapply the completed create.')
+        self.assertIn('confirmed after a lost receipt', self.read()['content'])
+
+    @unittest.skipUnless(os.environ.get('ENGINEERING_TEST_MODEL_CONFIG'), 'Requires explicitly selected local model configuration')
+    def test_real_local_models_return_reviewed_evidence_through_both_retrieval_paths(self):
+        selected = json.loads(Path(os.environ['ENGINEERING_TEST_MODEL_CONFIG']).read_text(encoding='utf-8'))
+        for name in ('model_cache', 'memory_embedding_model', 'memory_embedding_path',
+                     'memory_reranker_model', 'memory_reranker_path'):
+            self.config[name] = selected[name]
+        self.config['memory_models'] = True
+        self.config['resource_manager']['request_seconds'] = 120
+        (self.home / 'config.json').write_text(json.dumps(self.config), encoding='utf-8')
+        native_config = self.home / 'native/config.json'
+        native = json.loads(native_config.read_text(encoding='utf-8'))
+        native.update(semantic_search_enabled=True, reranker_enabled=True)
+        native_config.write_text(json.dumps(native), encoding='utf-8')
+        for name, scope, body in [
+            ('refund', 'D:/refund', 'Refund callbacks must use an idempotency key so retries only apply one credit.'),
+            ('shipping', 'D:/refund', 'Warehouse shipping notes must record the parcel tracking number.'),
+            ('foreign', 'D:/other', 'Refund callbacks in this other project apply a separate reconciliation process.')]:
+            source = self.vault / (name + '.md')
+            source.write_text(markdown({'title': name, 'scope': scope, 'permalink': 'main/' + name}, body), encoding='utf-8')
+            admit_note(self.memory, source)
+        query = 'How do we stop duplicate refunds when the provider retries a callback?'
+        enhanced = result_value(self.owner.execute(self.request('memory_recall', {
+            'query': query, 'scope': 'D:/refund', 'mode': 'hybrid', 'limit': 2})))
+        self.assertEqual(enhanced['results'][0]['permalink'], 'main/refund')
+        self.assertIn('idempotency key', enhanced['results'][0]['excerpt'])
+        self.assertNotIn('main/foreign', [r['permalink'] for r in enhanced['results']])
+        native_result = result_value(self.owner.execute(self.request('bm_search', {
+            'query': query, 'project': 'main', 'scope': 'D:/refund', 'mode': 'hybrid',
+            'page_size': 2, 'output_format': 'json'})))
+        self.assertEqual(native_result['results'][0]['permalink'], 'main/refund')
+        self.assertIn('idempotency key', native_result['results'][0]['content'])
+        self.assertNotIn('main/foreign', [r['permalink'] for r in native_result['results']])
