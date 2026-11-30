@@ -1,0 +1,83 @@
+"""Watch actual notes and consume them through the existing bounded worker."""
+import json
+import os
+import time
+import unittest
+from unittest.mock import patch
+
+import test_listener_catalog as fixture
+from admission_fixture import admit_note
+from memory_runtime import markdown
+from resource_client import RemoteRuntime
+from resource_client import rpc
+from deferred_writes import result_value
+from model_synthesis import budget_report
+import test_listener_convergence as source_fixture
+
+
+class ListenerCatalogResource(unittest.TestCase):
+    start = fixture.ListenerCatalog.start
+    stop = fixture.ListenerCatalog.stop
+    note = fixture.ListenerCatalog.note
+
+    def setUp(self):
+        fixture.ListenerCatalog.setUp(self)
+        self.config.update(service_home=str(self.home), model_cache=str(self.home / 'models'),
+                           resource_manager={'enabled': True, 'request_seconds': 45})
+        (self.home / 'config.json').write_text(json.dumps(self.config), encoding='utf-8')
+        native = self.home / 'native';native.mkdir()
+        (native / 'config.json').write_text(json.dumps({'projects': {'main': {'path': str(self.vault)}},
+            'default_project': 'main', 'semantic_search_enabled': False, 'reranker_enabled': False,
+            'sync_changes': True, 'logfire_enabled': False, 'logfire_send_to_logfire': False}), encoding='utf-8')
+        environment = patch.dict(os.environ, {'ENGINEERING_MEMORY_HOME': str(self.home),
+            'BASIC_MEMORY_CONFIG_DIR': str(native), 'BASIC_MEMORY_HOME': str(self.vault),
+            'BASIC_MEMORY_AUTO_UPDATE': 'false', 'HF_HUB_OFFLINE': '1', 'TRANSFORMERS_OFFLINE': '1'})
+        environment.start();self.addCleanup(environment.stop)
+        self.remote = RemoteRuntime(self.home);self.addCleanup(self.remote.close)
+        self.addCleanup(self.stop)
+
+    def recall(self, expected):
+        deadline = time.monotonic() + 7;rows = []
+        while time.monotonic() < deadline:
+            rows = self.remote.recall('ORBIT', scope='D:/catalog', mode='text')['results']
+            if {r['permalink'] for r in rows} == set(expected):return rows
+            time.sleep(.04)
+        self.assertEqual({r['permalink'] for r in rows}, set(expected), rows)
+
+    def test_watched_sources_reach_shared_worker_and_replacement_needs_new_review(self):
+        self.start();self.recall([])
+        path = self.note('refund.md', 'ORBIT refunds require a stable original business key.')
+        rows = self.recall(['main/refund'])
+        self.assertIn('stable original business key', rows[0]['excerpt'])
+        self.assertEqual(self.remote.recall('ORBIT', scope='D:/unrelated', mode='text')['results'], [])
+        path.write_text(markdown({'scope': 'D:/catalog', 'title': 'replacement', 'permalink': 'main/refund'},
+                                 'ORBIT replacement requires a reviewed reconciliation key.'), encoding='utf-8')
+        self.recall([])
+        admit_note(self.reader, path)
+        self.assertIn('reviewed reconciliation key', self.recall(['main/refund'])[0]['excerpt'])
+        path.unlink();self.recall([])
+
+    def test_completed_native_turn_reaches_saved_index_and_scoped_recall_without_model_call(self):
+        self.start()
+        self.sources = self.transcripts
+        quote = '以后在本项目中回答问题时默认使用中文，并完整保留必要的代码标识符。'
+        source_fixture.ListenerConvergence.turn(self, 'native-language', quote,
+            '已记录完整原始声明和适用范围。', cwd='D:/catalog', session='native-catalog', turn='language')
+        deadline = time.monotonic() + 40;row = None
+        while time.monotonic() < deadline:
+            row = self.reader.db.execute("SELECT id,state,files,error FROM jobs WHERE json_extract(payload,'$.kind')='codex'").fetchone()
+            if row and row['state'] == 'saved':break
+            if self.errors:raise self.errors[0]
+            time.sleep(.1)
+        self.assertIsNotNone(row, 'The actual transcript event never reached the existing queue')
+        self.assertEqual(row['state'], 'saved', dict(row))
+        files = json.loads(row['files']);self.assertTrue(files)
+        original = result_value(rpc(self.home, {'jsonrpc': '2.0', 'id': 'original-read', 'method': 'tools/call',
+            'params': {'name': 'bm_read', 'arguments': {'identifier': files[0]['permalink'], 'project': 'main',
+                                                      'include_frontmatter': True, 'output_format': 'json'}}}))
+        self.assertIn(quote, original['content'])
+        self.assertEqual(original['frontmatter']['source_event'], row['id'])
+        found = self.remote.recall('中文', scope='D:/catalog', mode='text')['results']
+        self.assertTrue(found);self.assertIn(quote, found[0]['excerpt'])
+        self.assertEqual(self.remote.recall('中文', scope='D:/other', mode='text')['results'], [])
+        self.assertEqual(budget_report(self.reader.db, self.config)['charged_calls'], 0)

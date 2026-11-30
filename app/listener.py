@@ -385,34 +385,8 @@ def validate_notes(result, payload, existing):
 
 
 def save_notes(config, jid, payload, notes):
-    vault=Path(config['vault']).resolve()
-    folder=vault/'40-Automatic'
-    folder.mkdir(exist_ok=True)
-    saved=[]
-    for index,note in enumerate(notes):
-        # Stable file names make crash/retry idempotent. Never overwrite human notes.
-        path=folder/(jid[:24]+'-'+str(index)+'.md')
-        status='accepted' if note['kind']=='preference' or note.get('durability')=='consequential_decision' else 'experimental'
-        meta={'title':note['title'],'type':note['kind'],'status':status,
-              'date':(payload.get('occurred_at') or time.strftime('%Y-%m-%d')),'permalink':'main/40-automatic/'+path.stem,
-              'cwd':payload.get('cwd') or 'global',
-              'source_client':payload['kind'],'source_event':jid,'automatic_capture':True,
-              'derived_from':payload.get('_origin',{}).get('derived_from',[]),
-              'history_origin':'automatic_capture'}
-        meta.update(subject=note['subject'],predicate=note['predicate'],value=note['value'],applicability=note['scope'])
-        fm='\n'.join(k+': '+json.dumps(v,ensure_ascii=False) for k,v in meta.items())
-        evidence='\n'.join('- ['+q['source']+'] '+q['quote'].replace('\n',' ') for q in note['evidence'])
-        related='\n\n## Related\n\n'+note['related_path'] if note.get('related_path') else ''
-        text=f'---\n{fm}\n---\n\n# {note["title"]}\n\n## Applies when\n\n{note["scope"]}\n\n## Lesson\n\n{note["value"]}\n\n## Evidence\n\n{evidence}\n\nSource: {payload["source"]} (byte {payload["offset"]})\n\n## Limits\n\n{note["limitations"]}\n\nAutomatically extracted from conversation; technical claims have not been independently rerun by this listener.{related}\n'
-        if not path.exists():
-            with path.open('x',encoding='utf-8') as f:
-                f.write(text)
-        if path.read_text(encoding='utf-8') != text:
-            raise RuntimeError('Existing capture differs; manual review required')
-        from deferred_writes import document
-        saved.append({'path':str(path),'permalink':meta['permalink'],'title':note['title'],
-            'expected_body':document(text)['body'],'expected_event':jid})
-    return saved
+    from capture_publication import save
+    return save(config,jid,payload,notes)
 
 
 def verify_files(config, files):
@@ -440,6 +414,8 @@ class Service:
         self.lock=threading.Lock(); self.events=set(); self.moves=[]; self.wake=threading.Event()
         self.stop=threading.Event(); self.observer=None
         self.memory = runtime_from_config(config, home)
+        self.catalog=None;self.catalog_gap=False
+        self.catalog_notification_limit=max(1,min(4096,int(config.get('catalog_notification_limit',4096))))
 
     def roots(self):
         return [(s['kind'],Path(s['path']).expanduser().resolve()) for s in self.config['sources'] if s.get('enabled',True)]
@@ -462,18 +438,36 @@ class Service:
         with self.store.db:self.store.db.execute("INSERT OR REPLACE INTO meta VALUES('alias_reconcile_offset',?)",(str(offset+len(aliases) if len(aliases)==32 else 0),))
         return count
 
-    def changed(self,path):
-        with self.lock:self.events.add(str(path))
+    def changed(self,path,*,directory=False):
+        path=Path(path).absolute()
+        if self.catalog:
+            try:self.catalog.catalog_notify(path,directory=directory,limit=self.catalog_notification_limit)
+            except (OSError,sqlite3.Error):
+                with self.lock:self.catalog_gap=True
+                logging.exception('Note notification deferred to source reconciliation')
+        # Vault notes use the existing shared catalog, not the JSONL cursor queue.
+        if not directory and (not self.catalog or not path.is_relative_to(self.catalog.vault) or path.suffix=='.jsonl'):
+            with self.lock:self.events.add(str(path))
         self.wake.set()
 
-    def moved(self,source,destination):
-        with self.lock:self.moves.append((str(source),str(destination)))
+    def moved(self,source,destination,*,directory=False):
+        self.changed(source,directory=directory);self.changed(destination,directory=directory)
+        if not directory and (not self.catalog or not Path(source).absolute().is_relative_to(self.catalog.vault) or Path(source).suffix=='.jsonl'):
+            with self.lock:self.moves.append((str(source),str(destination)))
         self.wake.set()
 
     def flush_events(self):
         with self.lock:
             events,self.events=self.events,set()
             moves,self.moves=self.moves,[]
+            gap,self.catalog_gap=self.catalog_gap,False
+        if self.catalog:
+            try:
+                if gap:self.catalog.catalog_reconcile()
+                self.catalog.catalog_flush()
+            except (OSError,sqlite3.Error):
+                with self.lock:self.catalog_gap=True
+                logging.exception('Catalog event application deferred; original sources retained')
         for source,destination in moves:
             for kind,root in self.roots():
                 if Path(source).is_relative_to(root) and 'subagents' not in Path(source).parts and (source.endswith('.jsonl') or self.store.db.execute('SELECT 1 FROM stream_aliases WHERE read_path=?',(source,)).fetchone()):
@@ -516,7 +510,10 @@ class Service:
             payload['_capture']=processed.provenance()
             with db: db.execute('UPDATE jobs SET payload=? WHERE id=?',(json.dumps(payload,ensure_ascii=False),jid))
             if job['state']=='awaiting_index':
-                verify_files(self.config,json.loads(job['files']))
+                files=json.loads(job['files'])
+                from capture_publication import repair
+                if repair(self,job,payload,files):return
+                verify_files(self.config,files)
                 with db: db.execute("UPDATE jobs SET state='saved',error=NULL WHERE id=?",(jid,))
                 return
             learning=project_candidate(payload,payload.get('_event',{}).get('id') or jid)
@@ -601,12 +598,20 @@ class Service:
         from watchdog.events import FileSystemEventHandler
         service=self
         class Handler(FileSystemEventHandler):
-            def on_modified(self,e): service.changed(e.src_path)
-            def on_created(self,e): service.changed(e.src_path)
-            def on_moved(self,e):service.moved(e.src_path,e.dest_path);service.changed(e.dest_path)
+            def on_modified(self,e):
+                if not e.is_directory:service.changed(e.src_path)
+            def on_created(self,e):service.changed(e.src_path,directory=e.is_directory)
+            def on_deleted(self,e):service.changed(e.src_path,directory=e.is_directory)
+            def on_moved(self,e):service.moved(e.src_path,e.dest_path,directory=e.is_directory)
         self.observer=Observer()
-        for _,root in self.roots():
+        self.catalog=self.memory if isinstance(self.memory,MemoryRuntime) else MemoryRuntime(
+            self.config['vault'],self.home/'state.sqlite',use_models=False,catalog_events=True)
+        roots=sorted({root for _,root in self.roots()}|{self.catalog.vault},key=lambda p:len(p.parts))
+        watched=[]
+        for root in roots:
+            if any(root.is_relative_to(parent) for parent in watched):continue
             if root.exists(): self.observer.schedule(Handler(),str(root),recursive=True)
+            watched.append(root)
         broker=None
         observer_started=False
         try:
@@ -615,10 +620,13 @@ class Service:
             atomic_json(self.home/'adapter-reconciliation.json',adapters)
             from closure_recovery import recover
             logging.info('Operational recovery: %s',recover(self.store))
+            self.observer.start();observer_started=True
+            self.catalog.catalog_reconcile()
+            self.catalog._catalog_events=True
             # Foreground reads/writes must not wait for transcript reconciliation.
             if self.config.get('resource_manager',{}).get('enabled'):
                 from resource_broker import ResourceBroker
-                broker=ResourceBroker(self.home,self.config)
+                broker=ResourceBroker(self.home,self.config,worker_env={'ENGINEERING_MEMORY_CATALOG_EVENTS':'1'})
                 broker.start()
             logging.info('Memory access ready; reconciling transcript sources')
             on_ready=getattr(self,'_on_memory_ready',None)
@@ -632,21 +640,21 @@ class Service:
             with self.store.db:
                 self.store.db.execute("INSERT OR REPLACE INTO meta VALUES('initialized','1')")
                 self.store.db.execute("UPDATE jobs SET state='retry' WHERE state='processing'")
-            self.observer.start();observer_started=True
             self.discover()  # Covers the small baseline-to-watcher gap.
             next_scan=time.monotonic()
             logging.info('Listener started')
             while not (self.home/'stop').exists():
                 self.wake.wait(2); self.wake.clear()
+                if not self.observer.is_alive() or any(not emitter.is_alive() for emitter in self.observer.emitters):
+                    with self.lock:self.catalog_gap=True
                 self.flush_events()
                 self.store.drain_deliveries(limit=4)
                 if time.monotonic()>=next_scan:
                     self.discover(); next_scan=time.monotonic()+self.config['reconcile_seconds']
                     try:
+                        self.catalog.catalog_reconcile()
                         from closure_reconcile import reconcile
-                        local=MemoryRuntime(self.config['vault'],self.home/'state.sqlite',use_models=False)
-                        try:triage=reconcile(local,limit=64)
-                        finally:local.close()
+                        triage=reconcile(self.catalog,limit=64)
                         atomic_json(self.home/'candidate-reconciliation.json',triage)
                         atomic_json(self.home/'adapter-reconciliation.json',reconcile_adapters(self.home))
                         recover(self.store)
@@ -667,9 +675,11 @@ class Service:
                 self.process_one()
                 atomic_json(self.home/'status.json',self.status())
         finally:
-            if broker:broker.close()
-            self.memory.close()
             if observer_started:self.observer.stop(); self.observer.join(timeout=5)
+            if broker:broker.close()
+            if self.catalog is not self.memory:self.catalog.close()
+            self.catalog=None
+            self.memory.close()
             logging.info('Listener stopped')
 
 

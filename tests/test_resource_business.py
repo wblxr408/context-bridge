@@ -52,6 +52,19 @@ class ResourceBusiness(unittest.TestCase):
         return result_value(self.owner.execute(self.request('bm_read', {
             'identifier': 'acceptance/refund', 'project': 'main', 'output_format': 'json'})))
 
+    def test_unwatched_owner_does_not_inherit_another_owners_event_mode(self):
+        with patch.dict(os.environ, {'ENGINEERING_MEMORY_CATALOG_EVENTS': '1'}):
+            first = result_value(self.owner.execute(self.request('memory_recall', {
+                'query': 'ORBIT', 'scope': 'D:/refund', 'mode': 'text'})))
+        self.assertEqual(first['results'], [])
+        path = self.vault / 'external.md'
+        path.write_text(markdown({'scope': 'D:/refund', 'permalink': 'main/external'},
+                                 'ORBIT external updates remain visible without a watcher.'), encoding='utf-8')
+        admit_note(self.memory, path)
+        found = result_value(self.owner.execute(self.request('memory_recall', {
+            'query': 'ORBIT', 'scope': 'D:/refund', 'mode': 'text'})))
+        self.assertEqual([r['permalink'] for r in found['results']], ['main/external'])
+
     def test_queued_save_is_not_current_until_review_and_duplicate_transport_has_one_effect(self):
         message, receipt = self.write()
         self.assertEqual(receipt['state'], 'queued');self.assertFalse(receipt['saved'])

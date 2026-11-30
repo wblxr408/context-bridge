@@ -48,6 +48,7 @@ class NoteCatalog:
           CREATE INDEX IF NOT EXISTS memory_catalog_events ON memory_catalog_notes(event_id);
           CREATE TABLE IF NOT EXISTS memory_catalog_index_pending(path TEXT PRIMARY KEY);
           CREATE TABLE IF NOT EXISTS memory_catalog_index_policy(name TEXT PRIMARY KEY);
+          CREATE TABLE IF NOT EXISTS memory_catalog_notifications(path TEXT PRIMARY KEY);
           CREATE VIRTUAL TABLE IF NOT EXISTS memory_catalog_fts USING fts5(
             path UNINDEXED, original, current,
             tokenize="unicode61 remove_diacritics 0 tokenchars '._-'");
@@ -85,17 +86,53 @@ class NoteCatalog:
             db.execute('UPDATE memory_catalog_state SET revision=revision+1')
         db.commit()
 
-    def _identity(self, path):
+    def _relative(self, path):
         path = Path(path).absolute()
         try:
             relative = path.relative_to(self.vault)
         except ValueError:
             return None
-        if path.suffix.lower() != '.md' or any(p.startswith('.') for p in relative.parts):
+        if any(p.startswith('.') for p in relative.parts):
             return None
         if any(p in {'_templates', 'knowledge-pages', 'observations'} for p in relative.parts):
             return None
         return relative.as_posix()
+
+    def _identity(self, path):
+        return self._relative(path) if Path(path).suffix.lower() == '.md' else None
+
+    def notify(self, paths, *, directory=False, limit=4096):
+        """The existing watcher persists a bounded set; readers may drain it too."""
+        names = {self._relative(p) if directory else self._identity(p) for p in paths}
+        names.discard(None)
+        if not names:return False
+        limit = max(1, min(4096, int(limit)))
+        with self.transaction():
+            if self.db.execute("SELECT 1 FROM memory_catalog_notifications WHERE path='' ").fetchone():return True
+            if directory:
+                self.db.execute('DELETE FROM memory_catalog_notifications')
+                self.db.execute("INSERT INTO memory_catalog_notifications VALUES('')")
+            else:
+                # Stop at the cap; an empty path is a full-reconciliation signal,
+                # never an instruction to discard original notes or source events.
+                count = self.db.execute('SELECT count(*) FROM memory_catalog_notifications').fetchone()[0]
+                for name in names:
+                    count += self.db.execute('INSERT OR IGNORE INTO memory_catalog_notifications VALUES(?)', (name,)).rowcount
+                    if count > limit:
+                        self.db.execute('DELETE FROM memory_catalog_notifications')
+                        self.db.execute("INSERT INTO memory_catalog_notifications VALUES('')")
+                        break
+        return True
+
+    def drain_notifications(self):
+        if not self.db.execute('SELECT 1 FROM memory_catalog_notifications LIMIT 1').fetchone():return False
+        with self.transaction():
+            paths = [r[0] for r in self.db.execute('SELECT path FROM memory_catalog_notifications')]
+            changed = self.synchronize(None if '' in paths else paths, verify=True)
+            # Both synchronization and acknowledgement share the write transaction.
+            # Later notifications cannot be lost behind this acknowledgement.
+            self.db.execute('DELETE FROM memory_catalog_notifications')
+        return changed
 
     @staticmethod
     def _version(path):

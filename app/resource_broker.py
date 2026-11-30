@@ -50,7 +50,10 @@ class ResourceBroker:
         if self.discovery is None:
             self.discovery_error=None;self.discovery_ready.clear()
         started=time.monotonic()
-        env=os.environ.copy();env.update(numeric_environment());env.update(self.worker_env)
+        env=os.environ.copy();env.update(numeric_environment())
+        # Event mode belongs to this listener's live watcher, not a parent process.
+        env.pop('ENGINEERING_MEMORY_CATALOG_EVENTS',None)
+        env.update(self.worker_env)
         env['ENGINEERING_MEMORY_HOME']=str(self.home);env['ENGINEERING_MEMORY_WORKER']='1'
         python=Path(sys.executable)
         if python.name.lower()=='pythonw.exe':python=python.with_name('python.exe')

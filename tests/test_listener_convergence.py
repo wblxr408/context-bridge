@@ -87,3 +87,48 @@ class ListenerConvergence(unittest.TestCase):
                 'durability': 'explicit_future_preference', 'durability_quote': quote}
         with self.assertRaises(ValueError):
             listener.validate_notes({'notes': [note]}, {'user': quote, 'final': ''}, [])
+
+    def test_distinct_full_event_ids_publish_distinct_discoverable_originals(self):
+        from closure_queue import triage
+        quote = '以后在本项目中回答问题时默认使用中文，并完整保留必要的代码标识符。'
+        payload = {'kind': 'codex', 'cwd': 'D:/refund', 'source': 'original-transcript', 'offset': 0,
+                   'occurred_at': '2026-11-30T00:00:00Z', 'user': quote, 'final': '已记录完整声明。'}
+        notes = triage(payload)[2]
+        identities = ['source-event-v1:' + 'a' * 31 + ending for ending in ('b', 'c')]
+        for identity in identities:listener.save_notes(self.config, identity, payload, notes)
+        discovered = self.service.memory.notes()
+        self.assertEqual({n['meta']['source_event'] for n in discovered}, set(identities))
+        self.assertTrue(all(quote in n['content'] for n in discovered))
+
+    def test_legacy_stream_publication_recovers_indexable_note_without_rejudging_or_deleting_original(self):
+        quote = '以后在本项目中回答问题时默认使用中文，并完整保留必要的代码标识符。'
+        source = self.turn('legacy', quote, '已记录完整声明。')
+        self.service.store.ingest(source, 'codex');self.now += 31;self.service.process_one()
+        row = self.service.store.db.execute('SELECT * FROM jobs').fetchone()
+        files = json.loads(row['files']);published = Path(files[0]['path'])
+        legacy = published.parent / (row['id'][:24] + '-0.md')
+        legacy_permalink = 'main/40-automatic/' + legacy.stem
+        raw = published.read_text(encoding='utf-8').replace(files[0]['permalink'], legacy_permalink)
+        legacy.write_text(raw, encoding='utf-8')
+        if legacy != published:published.unlink()
+        files[0].update(path=str(legacy), permalink=legacy_permalink)
+        with self.service.store.db:
+            self.service.store.db.execute("UPDATE jobs SET state='verification_failed',files=?,available=0,error='No note matches original publication' WHERE id=?",
+                                          (json.dumps(files), row['id']))
+        from closure_recovery import recover
+        recover(self.service.store)
+        def indexed_read(home, message, **kwargs):
+            from memory_integration import mcp_result
+            wanted = message['params']['arguments']['identifier']
+            matches = [n for n in self.service.memory.notes() if n['permalink'] == wanted]
+            if not matches:raise ValueError('Native Markdown discovery cannot find this original')
+            note = matches[0]
+            return {'result': mcp_result({'permalink': wanted, 'frontmatter': note['meta'], 'content': note['content']})}
+        with patch('resource_client.rpc', side_effect=indexed_read):
+            self.now += 31;self.service.process_one()
+            self.now += 31;self.service.process_one()
+        saved = self.service.store.db.execute('SELECT state,files FROM jobs WHERE id=?', (row['id'],)).fetchone()
+        self.assertEqual(saved['state'], 'saved', dict(saved))
+        self.assertEqual(legacy.read_text(encoding='utf-8'), raw, 'Recovery retains the original publication evidence.')
+        self.assertNotEqual(json.loads(saved['files'])[0]['permalink'], legacy_permalink)
+        self.assertEqual(self.calls, [])

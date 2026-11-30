@@ -224,9 +224,11 @@ class MemoryRuntime:
 
     @contextmanager
     def _catalog_read(self):
-        if self._catalog_read_depth==0 and (not self._catalog_ready or not self._catalog_events):
-            self.catalog.synchronize(verify=not self._catalog_ready)
-            self._catalog_ready=True
+        if self._catalog_read_depth==0:
+            if not self._catalog_ready or not self._catalog_events:
+                self.catalog.synchronize(verify=not self._catalog_ready)
+                self._catalog_ready=True
+            self.catalog.drain_notifications()
         self._catalog_read_depth+=1
         try:yield
         finally:self._catalog_read_depth-=1
@@ -234,6 +236,13 @@ class MemoryRuntime:
     def catalog_changed(self, *paths):
         """Apply source events from the existing owner, including a move's two paths."""
         with self.lock:return self.catalog.synchronize(paths,verify=True)
+
+    def catalog_notify(self, *paths, directory=False, limit=4096):
+        """Persist source events without parsing files on the observer thread."""
+        with self.lock:return self.catalog.notify(paths,directory=directory,limit=limit)
+
+    def catalog_flush(self):
+        with self.lock:return self.catalog.drain_notifications()
 
     def catalog_reconcile(self):
         """Owner reconciliation after startup, event loss, or an offline interval."""
@@ -825,7 +834,9 @@ def runtime_from_config(config, home):
         return RemoteRuntime(home)
     result= MemoryRuntime(config['vault'], Path(home)/'state.sqlite',
                          use_models=config.get('memory_models', True),
-                         cache=config.get('model_cache') or Path(home)/'models')
+                         cache=config.get('model_cache') or Path(home)/'models',
+                         catalog_events=os.environ.get('ENGINEERING_MEMORY_WORKER')=='1' and
+                                        os.environ.get('ENGINEERING_MEMORY_CATALOG_EVENTS')=='1')
     if isinstance(result.models,LocalModels):
         result.models.embedding_name=config.get('memory_embedding_model',result.models.embedding_name)
         result.models.reranker_name=config.get('memory_reranker_model',result.models.reranker_name)
