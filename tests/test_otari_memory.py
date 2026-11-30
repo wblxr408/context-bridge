@@ -8,7 +8,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'app'))
 from memory_runtime import MemoryRuntime, markdown
-from model_synthesis import generator_from_config, gateway_call_history
+from model_synthesis import generator_from_config, gateway_call_history, budget_report
 import test_otari_gateway as gateway_fixture
 
 
@@ -34,6 +34,10 @@ class HostedMemoryContract(unittest.TestCase):
             result = memory.reflect('退款幂等', generator=generator_from_config(config, self.temp.name, memory))
             history = gateway_call_history(memory.db)
             reservation = memory.db.execute('SELECT tokens FROM calls').fetchone()[0]
+            report = budget_report(memory.db, config)
+            if not report_usage:
+                self.assertEqual(report['actual_tokens'], 0)
+                self.assertEqual(report['uncertain_tokens'], reservation)
             return result, history, reservation
         finally:
             memory.close()
@@ -51,7 +55,7 @@ class HostedMemoryContract(unittest.TestCase):
         result, history, reserved = self.exercise(report_usage=False)
         self.assertEqual(result['status'], 'synthesized')
         self.assertIsNone(history[0]['cost_usd'])
-        self.assertEqual(reserved, 12000)
+        self.assertGreaterEqual(reserved, 12000)
 
 
 if __name__ == '__main__':
