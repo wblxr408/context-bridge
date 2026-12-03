@@ -40,8 +40,16 @@ class WorkflowContract(unittest.TestCase):
         self.a=self.reg.enroll('lab','A')['token'];self.b=self.reg.enroll('lab','B','reviewer')['token']
     def act(self,a,**data):
         return self.reg.execute(self.a,a,data)
+    def governance(self,source):
+        self.act('knowledge_sources',scope='docs',source_id=source,text='Release requires a signed form.',
+                 fact_at='2026-01-02T00:00:00Z')
+        return dict(evidence=[dict(id='e',source=source,quote='signed form',stance='support')],
+                    cases=[dict(id='release',category='in_scope',facts={'operation':'release'},expect='allow',evidence='e'),
+                           dict(id='other',category='out_of_scope',facts={'operation':'other'},expect='out_of_scope',evidence='e')],
+                    policy={'clauses':[{'when':{'operation':'release'},'outcome':'allow'}],'default':'out_of_scope'})
     def seed(self):
-        n=self.act('propose',base=0,rule='R',scope='docs',text='sign',source='form')['version']
+        n=self.act('knowledge_propose',base=0,rule='R',scope='docs',text='sign',source='form',
+                   **self.governance('form'))['version']
         self.reg.execute(self.b,'publish',dict(rule='R',version=n))
         self.act('use',rule='R',version=n,scope='docs',task='release',result='report@1')
     def module(self):
@@ -58,7 +66,8 @@ class WorkflowContract(unittest.TestCase):
         return self.act('workflow-enqueue',key=key,adapter=adapter,rule='R',version=1,scope='docs',
                         task='release',result='report@1',external_id=external)
     def test_three_way_edits_conflicts_and_frozen_resubmission(self):
-        try: d=self.act('draft-create',draft='order',rule='R',base=0,scope='docs',text='keep form',source='handbook')
+        gov=self.governance('handbook §7')
+        try: d=self.act('draft-create',draft='order',rule='R',base=0,scope='docs',text='keep form',source='handbook',gov=gov)
         except RegistryError as e:self.fail(f'Member could not create a shared draft: {e}')
         self.assertEqual(d['revision'],1)
         self.act('draft-edit',draft='order',revision=1,changes={'text':'keep signed form'})
@@ -70,7 +79,7 @@ class WorkflowContract(unittest.TestCase):
         s=self.act('draft-submit',draft='order',revision=3);self.assertEqual(s['version'],1)
         self.reg.execute(self.b,'draft-edit',dict(draft='order',revision=3,changes={'text':'keep signed original and scan'}))
         self.assertRaises(RegistryError,self.reg.execute,self.b,'publish',dict(rule='R',version=1))
-        self.act('draft-submit',draft='order',revision=4)
+        self.act('draft-submit',draft='order',revision=4,reason='Require both originals and scans.')
         self.reg.execute(self.b,'publish',dict(rule='R',version=2))
         rules=self.act('view')['rules'];self.assertEqual({(r['version'],r['text'],r['status']) for r in rules},
                          {(1,'keep signed form','obsolete'),(2,'keep signed original and scan','active')})

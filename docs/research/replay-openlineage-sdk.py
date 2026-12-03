@@ -32,7 +32,13 @@ def main():
             independent=OrgRegistry(outgoing)
             a=independent.enroll('publisher','owner')['token'];b=independent.enroll('publisher','reviewer','reviewer')['token']
             bind(outgoing,'publisher','reports','openlineage',url,space,token_env=slot)
-            independent.execute(a,'propose',dict(rule='R',scope='reports',base=0,text='Use the signed record',source='Guide'))
+            independent.execute(a,'knowledge_sources',dict(scope='reports',source_id='Guide',text='Use the signed record',
+                                                           fact_at='2026-01-02T00:00:00Z'))
+            independent.execute(a,'knowledge_propose',dict(rule='R',scope='reports',base=0,text='Use the signed record',source='Guide',
+                evidence=[dict(id='e',source='Guide',quote='signed record',stance='support')],
+                cases=[dict(id='review',category='in_scope',facts={'operation':'review'},expect='allow',evidence='e'),
+                       dict(id='other',category='out_of_scope',facts={'operation':'other'},expect='out_of_scope',evidence='e')],
+                policy={'clauses':[{'when':{'operation':'review'},'outcome':'allow'}],'default':'out_of_scope'}))
             independent.execute(b,'publish',dict(rule='R',version=1))
             independent.execute(a,'use',dict(rule='R',version=1,scope='reports',task='review',result='export-v1'))
             j=independent.execute(a,'workflow-enqueue',dict(key='sdk-trial',rule='R',version=1,scope='reports',task='review',
