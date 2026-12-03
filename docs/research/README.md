@@ -2,6 +2,8 @@
 
 2026 年 12 月 3 日。两份作品的贡献可以各用一个可观察的动作来说明。Rail 在有限预算里选出本次任务仍然有效的原文，并让下一会话按坐标回读。Bridge 让团队发布一条有依据的规则，并且在规则改变时找回用它做过的交付和责任人。分别用模型任务结果、组织业务记录检验，不共享一份成绩。
 
+**后续实现进度**见[Bridge TODO](../ORGANIZATION_TODO.md)和[Rail TODO](https://github.com/wblxr408/ContextRail/blob/feat/evidence-memory-consolidation/EVIDENCE_MEMORY_TODO.md)。以下缺口与实验数字记录的是首轮基线；间接复核、未来生效和双人试用工具已有后续实作。
+
 ## 从现有不足开始
 
 | 先补的缺口 | 此前已有什么 | 本轮做到哪一步 | 余下的证据或实现 |

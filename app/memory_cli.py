@@ -5,6 +5,12 @@ from pathlib import Path
 import sys
 
 def main():
+    if sys.argv[1:2] == ['study-example']:
+        from org_study_example import cli
+        raise SystemExit(cli(sys.argv[2:]))
+    if sys.argv[1:2] == ['study']:
+        from org_study import cli
+        raise SystemExit(cli(sys.argv[2:]))
     if sys.argv[1:2] == ['org']:
         from org_rules import cli
         raise SystemExit(cli(sys.argv[2:]))

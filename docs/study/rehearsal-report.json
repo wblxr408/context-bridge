@@ -1,0 +1,137 @@
+{
+  "kind": "rehearsal",
+  "reviewers": [
+    "练习题编制角色",
+    "练习题复核角色"
+  ],
+  "reviewer_participant_overlap": [],
+  "trials": [
+    {
+      "participant": "P1",
+      "case": "release",
+      "method": "shared",
+      "round": 1,
+      "seconds": 0.015,
+      "started": "2026-12-03T05:15:06.950966+00:00",
+      "ended": "2026-12-03T05:15:06.966045+00:00",
+      "record": "synthetic-demonstration/P1/release",
+      "tp": 1,
+      "fp": 0,
+      "fn": 1,
+      "unknown_selected": 0,
+      "direct_found": 1,
+      "direct_total": 1,
+      "indirect_found": 0,
+      "indirect_total": 1,
+      "missed": [
+        "发布会讲稿@2"
+      ],
+      "false_alarms": [],
+      "unjudged": [],
+      "gold_basis": "人工设定的 release 演练参考分类；未披露项记未知。"
+    },
+    {
+      "participant": "P1",
+      "case": "purchase",
+      "method": "bridge",
+      "round": 2,
+      "seconds": 0.015,
+      "started": "2026-12-03T05:15:06.971574+00:00",
+      "ended": "2026-12-03T05:15:06.986850+00:00",
+      "record": "synthetic-demonstration/P1/purchase",
+      "tp": 2,
+      "fp": 0,
+      "fn": 0,
+      "unknown_selected": 0,
+      "direct_found": 1,
+      "direct_total": 1,
+      "indirect_found": 1,
+      "indirect_total": 1,
+      "missed": [],
+      "false_alarms": [],
+      "unjudged": [],
+      "gold_basis": "人工设定的 purchase 演练参考分类；未披露项记未知。"
+    },
+    {
+      "participant": "P2",
+      "case": "release",
+      "method": "bridge",
+      "round": 1,
+      "seconds": 0.014,
+      "started": "2026-12-03T05:15:06.992836+00:00",
+      "ended": "2026-12-03T05:15:07.007324+00:00",
+      "record": "synthetic-demonstration/P2/release",
+      "tp": 2,
+      "fp": 0,
+      "fn": 0,
+      "unknown_selected": 0,
+      "direct_found": 1,
+      "direct_total": 1,
+      "indirect_found": 1,
+      "indirect_total": 1,
+      "missed": [],
+      "false_alarms": [],
+      "unjudged": [],
+      "gold_basis": "人工设定的 release 演练参考分类；未披露项记未知。"
+    },
+    {
+      "participant": "P2",
+      "case": "purchase",
+      "method": "shared",
+      "round": 2,
+      "seconds": 0.005,
+      "started": "2026-12-03T05:15:07.011143+00:00",
+      "ended": "2026-12-03T05:15:07.016102+00:00",
+      "record": "synthetic-demonstration/P2/purchase",
+      "tp": 1,
+      "fp": 0,
+      "fn": 1,
+      "unknown_selected": 0,
+      "direct_found": 1,
+      "direct_total": 1,
+      "indirect_found": 0,
+      "indirect_total": 1,
+      "missed": [
+        "采购陈述附件@1"
+      ],
+      "false_alarms": [],
+      "unjudged": [],
+      "gold_basis": "人工设定的 purchase 演练参考分类；未披露项记未知。"
+    }
+  ],
+  "by_method": {
+    "shared": {
+      "tp": 2,
+      "fp": 0,
+      "fn": 2,
+      "direct_found": 2,
+      "direct_total": 2,
+      "indirect_found": 0,
+      "indirect_total": 2,
+      "unknown_selected": 0,
+      "precision": 1.0,
+      "recall": 0.5,
+      "seconds_by_participant": {
+        "P1": 0.015,
+        "P2": 0.005
+      }
+    },
+    "bridge": {
+      "tp": 4,
+      "fp": 0,
+      "fn": 0,
+      "direct_found": 2,
+      "direct_total": 2,
+      "indirect_found": 2,
+      "indirect_total": 2,
+      "unknown_selected": 0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "seconds_by_participant": {
+        "P1": 0.015,
+        "P2": 0.014
+      }
+    }
+  },
+  "interpretation": "工程演练：共享文档组被刻意设置成遗漏下游，用于验证评分。非真人研究，毫秒级用时没有业务意义。"
+}
