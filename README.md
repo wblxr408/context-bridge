@@ -1,5 +1,7 @@
 # Context Bridge
 
+**组织知识管理分支。** [团队规则工作台](docs/ORGANIZATION.md)可在本机为两个成员建立独立身份，审核、发布和撤回有出处的规则，按版本追到受影响的结果，并由责任人关闭复核。代理可在指定范围内登记任务使用。参见[调研总览](docs/research/README.md)。
+
 [![M8ven Score](https://m8ven.ai/badge/mcp/wblxr408-context-bridge-1g1nhf?v=cc714653076f803031e714c85887629e)](https://m8ven.ai/mcp/wblxr408-context-bridge-1g1nhf?s=readme)
 
 **为 Codex 和 Claude Code 提供可恢复的任务交接、有出处的长期记忆，以及 checkpoint 的摘要、隔离、恢复和到期删除。**

@@ -1,0 +1,229 @@
+{
+  "participants": "two software members, real research deliverables",
+  "view": {
+    "team": "competition-research",
+    "member": "paper-researcher",
+    "role": "reviewer",
+    "rules": [
+      {
+        "rule": "corpus-count",
+        "version": 1,
+        "base": 0,
+        "scope": "catalog",
+        "text": "按卷记录实际扫描标题数与命中数，去掉 front matter，范围重叠的扫描不能相加。",
+        "source": "会议标题候选表应让读者了解检索分母及重叠范围。",
+        "author": "paper-researcher",
+        "status": "active"
+      },
+      {
+        "rule": "reference-proof",
+        "version": 2,
+        "base": 1,
+        "scope": "research-delivery",
+        "text": "除一手来源外，论文须标会议年份和研究边界，开源实现须给三个优先参考模块固定提交的源码地址",
+        "source": "读者需要区分同行评审论文实际结论与工程推断，并能在代码演进后复现关键模块的依据。",
+        "author": "paper-researcher",
+        "status": "active"
+      },
+      {
+        "rule": "reference-proof",
+        "version": 1,
+        "base": 0,
+        "scope": "research-delivery",
+        "text": "每项核心技术判断都给读者一手来源",
+        "source": "本次双作品调研需逐项核对论文会议与开源实现，支持读者查回原始材料。",
+        "author": "paper-researcher",
+        "status": "superseded"
+      }
+    ],
+    "uses": [
+      {
+        "rule": "corpus-count",
+        "version": 1,
+        "scope": "catalog",
+        "task": "catalog",
+        "result": "conference-search-coverage.tsv",
+        "member": "paper-researcher"
+      },
+      {
+        "rule": "reference-proof",
+        "version": 1,
+        "scope": "research-delivery",
+        "task": "oss-selection",
+        "result": "bridge-oss.md",
+        "member": "software-researcher"
+      },
+      {
+        "rule": "reference-proof",
+        "version": 1,
+        "scope": "research-delivery",
+        "task": "paper-selection",
+        "result": "bridge-papers.md",
+        "member": "paper-researcher"
+      },
+      {
+        "rule": "reference-proof",
+        "version": 2,
+        "scope": "research-delivery",
+        "task": "oss-selection",
+        "result": "bridge-oss.md",
+        "member": "software-researcher"
+      },
+      {
+        "rule": "reference-proof",
+        "version": 2,
+        "scope": "research-delivery",
+        "task": "paper-selection",
+        "result": "bridge-papers.md",
+        "member": "paper-researcher"
+      }
+    ],
+    "reviews": [
+      {
+        "id": 2,
+        "rule": "reference-proof",
+        "version": 1,
+        "scope": "research-delivery",
+        "task": "paper-selection",
+        "result": "bridge-papers.md",
+        "status": "closed",
+        "disposition": "confirmed",
+        "note": "逐行核对了十篇论文的一手文献、正式场馆与年份，并复查最后一列的适用边界。Wikum 仅支持讨论理解，SMOKE 追踪数据库依赖，SOPBench 评价程序遵从；三者均未被写成 Bridge 的实测效果。论文清单符合第 2 版，无须改文。",
+        "resolved_against": 2,
+        "against": 2
+      },
+      {
+        "id": 1,
+        "rule": "reference-proof",
+        "version": 1,
+        "scope": "research-delivery",
+        "task": "oss-selection",
+        "result": "bridge-oss.md",
+        "status": "closed",
+        "disposition": "corrected",
+        "note": "已修正 bridge-oss.md「三个优先模块的复核位置」并替换比较表中的分支链接。按固定提交读取 Paperclip fc09515c approvals.ts 第15–34行，Wagtail bf14d6cb workflows.py 第413–433行，Python PROV 0e0cca76 bundle.py 第1832–1846行；三个位置分别支持按公司查审批、按修订重审、使用与派生关系。",
+        "resolved_against": 2,
+        "against": 2
+      }
+    ],
+    "events": [
+      {
+        "id": 13,
+        "kind": "resolve",
+        "rule": "reference-proof",
+        "version": 1,
+        "member": "software-researcher",
+        "at": "2026-12-03T04:38:26.875940+00:00",
+        "detail": "[1, \"oss-selection\", \"bridge-oss.md\", 2, \"corrected\", \"已修正 bridge-oss.md「三个优先模块的复核位置」并替换比较表中的分支链接。按固定提交读取 Paperclip fc09515c approvals.ts 第15–34行，Wagtail bf14d6cb workflows.py 第413–433行，Python PROV 0e0cca76 bundle.py 第1832–1846行；三个位置分别支持按公司查审批、按修订重审、使用与派生关系。\"]"
+      },
+      {
+        "id": 12,
+        "kind": "resolve",
+        "rule": "reference-proof",
+        "version": 1,
+        "member": "paper-researcher",
+        "at": "2026-12-03T04:37:59.613324+00:00",
+        "detail": "[2, \"paper-selection\", \"bridge-papers.md\", 2, \"confirmed\", \"逐行核对了十篇论文的一手文献、正式场馆与年份，并复查最后一列的适用边界。Wikum 仅支持讨论理解，SMOKE 追踪数据库依赖，SOPBench 评价程序遵从；三者均未被写成 Bridge 的实测效果。论文清单符合第 2 版，无须改文。\"]"
+      },
+      {
+        "id": 11,
+        "kind": "publish",
+        "rule": "reference-proof",
+        "version": 2,
+        "member": "software-researcher",
+        "at": "2026-12-03T04:37:57.985698+00:00",
+        "detail": ""
+      },
+      {
+        "id": 10,
+        "kind": "propose",
+        "rule": "reference-proof",
+        "version": 2,
+        "member": "paper-researcher",
+        "at": "2026-12-03T04:37:38.072582+00:00",
+        "detail": "读者需要区分同行评审论文实际结论与工程推断，并能在代码演进后复现关键模块的依据。"
+      },
+      {
+        "id": 9,
+        "kind": "use",
+        "rule": "corpus-count",
+        "version": 1,
+        "member": "paper-researcher",
+        "at": "2026-12-03T04:37:38.065314+00:00",
+        "detail": "[\"catalog\", \"conference-search-coverage.tsv\"]"
+      },
+      {
+        "id": 8,
+        "kind": "use",
+        "rule": "reference-proof",
+        "version": 1,
+        "member": "paper-researcher",
+        "at": "2026-12-03T04:37:38.059782+00:00",
+        "detail": "[\"paper-selection\", \"bridge-papers.md\"]"
+      },
+      {
+        "id": 7,
+        "kind": "use",
+        "rule": "reference-proof",
+        "version": 1,
+        "member": "software-researcher",
+        "at": "2026-12-03T04:37:20.255467+00:00",
+        "detail": "[\"oss-selection\", \"bridge-oss.md\"]"
+      },
+      {
+        "id": 6,
+        "kind": "publish",
+        "rule": "corpus-count",
+        "version": 1,
+        "member": "software-researcher",
+        "at": "2026-12-03T04:37:20.251302+00:00",
+        "detail": ""
+      },
+      {
+        "id": 5,
+        "kind": "publish",
+        "rule": "reference-proof",
+        "version": 1,
+        "member": "software-researcher",
+        "at": "2026-12-03T04:37:20.247152+00:00",
+        "detail": ""
+      },
+      {
+        "id": 4,
+        "kind": "propose",
+        "rule": "corpus-count",
+        "version": 1,
+        "member": "paper-researcher",
+        "at": "2026-12-03T04:36:56.060149+00:00",
+        "detail": "会议标题候选表应让读者了解检索分母及重叠范围。"
+      },
+      {
+        "id": 3,
+        "kind": "propose",
+        "rule": "reference-proof",
+        "version": 1,
+        "member": "paper-researcher",
+        "at": "2026-12-03T04:36:56.056148+00:00",
+        "detail": "本次双作品调研需逐项核对论文会议与开源实现，支持读者查回原始材料。"
+      },
+      {
+        "id": 2,
+        "kind": "enroll",
+        "rule": null,
+        "version": null,
+        "member": "[host]",
+        "at": "2026-12-03T04:36:10.781633+00:00",
+        "detail": "[\"software-researcher\", \"reviewer\"]"
+      },
+      {
+        "id": 1,
+        "kind": "enroll",
+        "rule": null,
+        "version": null,
+        "member": "[host]",
+        "at": "2026-12-03T04:36:10.774707+00:00",
+        "detail": "[\"paper-researcher\", \"reviewer\"]"
+      }
+    ]
+  }
+}

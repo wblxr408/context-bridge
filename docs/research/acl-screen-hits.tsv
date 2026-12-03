@@ -1,0 +1,201 @@
+id	title	url	topics	fields	terms
+2020.acl-main.573	Continual Relation Learning via Episodic Memory Activation and Reconsolidation	https://aclanthology.org/2020.acl-main.573/	Rail	abstract	long-term memory
+2020.acl-main.603	Recurrent Chunking Mechanisms for Long-Text Machine Reading Comprehension	https://aclanthology.org/2020.acl-main.603/	Rail	abstract	sufficient context
+2020.emnlp-main.175	Dynamic Context Selection for Document-level Neural Machine Translation via Reinforcement Learning	https://aclanthology.org/2020.emnlp-main.175/	Rail	title	Context Selection
+2020.emnlp-main.550	Dense Passage Retrieval for Open-Domain Question Answering	https://aclanthology.org/2020.emnlp-main.550/	Rail	title	Dense Passage Retrieval
+2020.emnlp-main.592	A Rigorous Study on Named Entity Recognition: Can Fine-tuning Pretrained Model Lead to the Promised Land?	https://aclanthology.org/2020.emnlp-main.592/	Rail	abstract	sufficient context
+2021.acl-long.477	xMoCo: Cross Momentum Contrastive Learning for Open-Domain Question Answering	https://aclanthology.org/2021.acl-long.477/	Rail	abstract	Dense passage retrieval
+2021.emnlp-main.148	Robust Retrieval Augmented Generation for Zero-shot Slot Filling	https://aclanthology.org/2021.emnlp-main.148/	Rail	abstract	dense passage retrieval
+2021.emnlp-main.224	RocketQAv2: A Joint Training Method for Dense Passage Retrieval and Passage Re-ranking	https://aclanthology.org/2021.emnlp-main.224/	Rail	title	Dense Passage Retrieval
+2021.emnlp-main.227	Simple and Effective Unsupervised Redundancy Elimination to Compress Dense Vectors for Passage Retrieval	https://aclanthology.org/2021.emnlp-main.227/	Rail	abstract	dense passage retrieval
+2021.emnlp-main.439	Modeling Document-Level Context for Event Detection via Important Context Selection	https://aclanthology.org/2021.emnlp-main.439/	Rail	title	Context Selection
+2021.emnlp-main.561	Generative Context Pair Selection for Multi-hop Question Answering	https://aclanthology.org/2021.emnlp-main.561/	Rail	abstract	context selection
+2021.emnlp-main.573	On the Influence of Masking Policies in Intermediate Pre-training	https://aclanthology.org/2021.emnlp-main.573/	Bridge	abstract	policy design
+2021.emnlp-main.678	Cross-Policy Compliance Detection via Question Answering	https://aclanthology.org/2021.emnlp-main.678/	Bridge	title	Policy Compliance
+2021.naacl-main.466	RocketQA: An Optimized Training Approach to Dense Passage Retrieval for Open-Domain Question Answering	https://aclanthology.org/2021.naacl-main.466/	Rail	title	Dense Passage Retrieval
+2022.acl-long.147	Learning from Sibling Mentions with Scalable Graph Inference in Fine-Grained Entity Typing	https://aclanthology.org/2022.acl-long.147/	Rail	abstract	sufficient context
+2022.acl-long.202	Learning to Mediate Disparities Towards Pragmatic Communication	https://aclanthology.org/2022.acl-long.202/	Rail	abstract	long-term memory
+2022.acl-long.203	Unsupervised Corpus Aware Language Model Pre-training for Dense Passage Retrieval	https://aclanthology.org/2022.acl-long.203/	Rail	title	Dense Passage Retrieval
+2022.acl-long.375	\infty-former: Infinite Memory Transformer	https://aclanthology.org/2022.acl-long.375/	Rail	abstract	long-term memories
+2022.acl-long.493	Hyperlink-induced Pre-training for Passage Retrieval in Open-domain Question Answering	https://aclanthology.org/2022.acl-long.493/	Rail	abstract	dense passage retrieval
+2022.acl-long.92	WatClaimCheck: A new Dataset for Claim Entailment and Inference	https://aclanthology.org/2022.acl-long.92/	Rail	abstract	dense passage retrieval
+2022.acl-short.39	To Find Waldo You Need Contextual Cues: Debiasing Who’s Waldo	https://aclanthology.org/2022.acl-short.39/	Rail	abstract	sufficient context
+2022.emnlp-main.551	Entity-Focused Dense Passage Retrieval for Outside-Knowledge Visual Question Answering	https://aclanthology.org/2022.emnlp-main.551/	Rail	title	Dense Passage Retrieval
+2022.emnlp-main.730	Recovering Gold from Black Sand: Multilingual Dense Passage Retrieval with Hard and False Negative Samples	https://aclanthology.org/2022.emnlp-main.730/	Rail	title	Dense Passage Retrieval
+2022.emnlp-main.772	Retrieval Augmented Visual Question Answering with Outside Knowledge	https://aclanthology.org/2022.emnlp-main.772/	Rail	abstract	Dense Passage Retrieval
+2023.acl-long.125	SimLM: Pre-training with Representation Bottleneck for Dense Passage Retrieval	https://aclanthology.org/2023.acl-long.125/	Rail	title	Dense Passage Retrieval
+2023.acl-long.97	Query Enhanced Knowledge-Intensive Conversation via Unsupervised Joint Modeling	https://aclanthology.org/2023.acl-long.97/	Bridge	abstract	knowledge provenance
+2023.acl-short.134	How Well Apply Simple MLP to Incomplete Utterance Rewriting?	https://aclanthology.org/2023.acl-short.134/	Rail	abstract	sufficient context
+2023.acl-short.86	Trading Syntax Trees for Wordpieces: Target-oriented Opinion Words Extraction with Wordpieces and Aspect Enhancement	https://aclanthology.org/2023.acl-short.86/	Rail	abstract	sufficient context
+2023.eacl-main.217	Should You Mask 15% in Masked Language Modeling?	https://aclanthology.org/2023.eacl-main.217/	Rail	abstract	sufficient context
+2023.emnlp-main.118	Query-as-context Pre-training for Dense Passage Retrieval	https://aclanthology.org/2023.emnlp-main.118/	Rail	title	Dense Passage Retrieval
+2023.emnlp-main.395	Towards Reliable Misinformation Mitigation: Generalization, Uncertainty, and GPT-4	https://aclanthology.org/2023.emnlp-main.395/	Rail	abstract	sufficient context
+2023.emnlp-main.794	Context Compression for Auto-regressive Transformers with Sentinel Tokens	https://aclanthology.org/2023.emnlp-main.794/	Rail	title	Context Compression
+2024.acl-long.143	SirLLM: Streaming Infinite Retentive LLM	https://aclanthology.org/2024.acl-long.143/	Rail	abstract	long-term memory
+2024.acl-long.172	LongBench: A Bilingual, Multitask Benchmark for Long Context Understanding	https://aclanthology.org/2024.acl-long.172/	Rail	abstract	Context compression
+2024.acl-long.340	FastFiD: Improve Inference Efficiency of Open Domain Question Answering via Sentence Selection	https://aclanthology.org/2024.acl-long.340/	Rail	abstract	dense passage retrieval
+2024.acl-long.536	Dodo: Dynamic Contextual Compression for Decoder-only LMs	https://aclanthology.org/2024.acl-long.536/	Rail	abstract	context compression
+2024.acl-long.570	LLMs in the Imaginarium: Tool Learning through Simulated Trial and Error	https://aclanthology.org/2024.acl-long.570/	Rail	abstract	long-term memory
+2024.acl-long.685	Retaining Key Information under High Compression Ratios: Query-Guided Compressor for LLMs	https://aclanthology.org/2024.acl-long.685/	Rail	abstract	context compression
+2024.acl-long.747	Evaluating Very Long-Term Conversational Memory of LLM Agents	https://aclanthology.org/2024.acl-long.747/	Rail	title	Long-Term Conversational Memory
+2024.emnlp-main.110	Self-Bootstrapped Visual-Language Model for Knowledge Selection and Question Answering	https://aclanthology.org/2024.emnlp-main.110/	Rail	abstract	Dense Passage Retrieval
+2024.emnlp-main.1194	CompAct: Compressing Retrieved Documents Actively for Question Answering	https://aclanthology.org/2024.emnlp-main.1194/	Rail	abstract	Context compression
+2024.emnlp-main.336	MTA4DPR: Multi-Teaching-Assistants Based Iterative Knowledge Distillation for Dense Passage Retrieval	https://aclanthology.org/2024.emnlp-main.336/	Rail	title	Dense Passage Retrieval
+2024.emnlp-main.38	MSI-Agent: Incorporating Multi-Scale Insight into Embodied Agents for Superior Planning and Decision-Making	https://aclanthology.org/2024.emnlp-main.38/	Rail	abstract	long-term memory
+2024.emnlp-main.636	Improve Dense Passage Retrieval with Entailment Tuning	https://aclanthology.org/2024.emnlp-main.636/	Rail	title	Dense Passage Retrieval
+2024.emnlp-main.975	LLoCO: Learning Long Contexts Offline	https://aclanthology.org/2024.emnlp-main.975/	Rail	abstract	context compression
+2024.naacl-long.101	TISE: A Tripartite In-context Selection Method for Event Argument Extraction	https://aclanthology.org/2024.naacl-long.101/	Rail	title	context Selection
+2024.naacl-long.132	LLM-based Medical Assistant Personalization with Short- and Long-Term Memory Coordination	https://aclanthology.org/2024.naacl-long.132/	Rail	title	Long-Term Memory
+2025.acl-long.1096	MMRC: A Large-Scale Benchmark for Understanding Multimodal Large Language Model in Real-World Conversation	https://aclanthology.org/2025.acl-long.1096/	Rail	abstract	long-term memory
+2025.acl-long.1227	Unveiling Privacy Risks in LLM Agent Memory	https://aclanthology.org/2025.acl-long.1227/	Rail	title	Agent Memory
+2025.acl-long.1394	Pretraining Context Compressor for Large Language Models with Embedding-Based Memory	https://aclanthology.org/2025.acl-long.1394/	Rail	abstract	context compression
+2025.acl-long.1464	R2D2: Remembering, Replaying and Dynamic Decision Making with a Reflective Agentic Memory	https://aclanthology.org/2025.acl-long.1464/	Rail	title	Agentic Memory
+2025.acl-long.241	A Silver Bullet or a Compromise for Full Attention? A Comprehensive Study of Gist Token-based Context Compression	https://aclanthology.org/2025.acl-long.241/	Rail	title	Context Compression
+2025.acl-long.413	In Prospect and Retrospect: Reflective Memory Management for Long-term Personalized Dialogue Agents	https://aclanthology.org/2025.acl-long.413/	Rail	abstract	LongMemEval
+2025.acl-long.663	ReflecTool: Towards Reflection-Aware Tool-Augmented Clinical Agents	https://aclanthology.org/2025.acl-long.663/	Rail	abstract	long-term memory
+2025.acl-long.863	ChatSOP: An SOP-Guided MCTS Planning Framework for Controllable LLM Dialogue Agents	https://aclanthology.org/2025.acl-long.863/	Bridge	abstract	Standard Operating Procedure
+2025.acl-long.964	From Tools to Teammates: Evaluating LLMs in Multi-Session Coding Interactions	https://aclanthology.org/2025.acl-long.964/	Rail	abstract	cross session
+2025.emnlp-main.1017	Efficient Context Selection for Long-Context QA: No Tuning, No Iteration, Just Adaptive‐k	https://aclanthology.org/2025.emnlp-main.1017/	Rail	title	Context Selection
+2025.emnlp-main.1069	Flexibly Utilize Memory for Long-Term Conversation via a Fragment-then-Compose Framework	https://aclanthology.org/2025.emnlp-main.1069/	Rail	abstract	long-term memory
+2025.emnlp-main.1214	Query-Focused Retrieval Heads Improve Long-Context Reasoning and Re-ranking	https://aclanthology.org/2025.emnlp-main.1214/	Rail	abstract	LongMemEval
+2025.emnlp-main.1318	Memory OS of AI Agent	https://aclanthology.org/2025.emnlp-main.1318/	Rail	abstract	long-term memory
+2025.emnlp-main.1345	Decoding Dense Embeddings: Sparse Autoencoders for Interpreting and Discretizing Dense Retrieval	https://aclanthology.org/2025.emnlp-main.1345/	Rail	abstract	Dense Passage Retrieval
+2025.emnlp-main.1582	MA-DPR: Manifold-aware Distance Metrics for Dense Passage Retrieval	https://aclanthology.org/2025.emnlp-main.1582/	Rail	title	Dense Passage Retrieval
+2025.emnlp-main.1644	Detecting LLM Hallucination Through Layer-wise Information Deficiency: Analysis of Ambiguous Prompts and Unanswerable Questions	https://aclanthology.org/2025.emnlp-main.1644/	Rail	abstract	sufficient context
+2025.emnlp-main.1683	MemInsight: Autonomous Memory Augmentation for LLM Agents	https://aclanthology.org/2025.emnlp-main.1683/	Rail	abstract	long-term memory
+2025.emnlp-main.235	Recall with Reasoning: Chain-of-Thought Distillation for Mamba’s Long-Context Memory and Extrapolation	https://aclanthology.org/2025.emnlp-main.235/	Rail	abstract	LONGMEMEVAL
+2025.emnlp-main.584	AnyMAC: Cascading Flexible Multi-Agent Collaboration via Next-Agent Prediction	https://aclanthology.org/2025.emnlp-main.584/	Rail	abstract	Context Selection
+2025.emnlp-main.777	Minimal, Local, and Robust: Embedding-Only Edits for Implicit Bias in T2I Models	https://aclanthology.org/2025.emnlp-main.777/	Rail	abstract	sufficient context
+2025.ijcnlp-long.193	SurveyGen-I: Consistent Scientific Survey Generation with Evolving Plans and Memory-Guided Writing	https://aclanthology.org/2025.ijcnlp-long.193/	Rail	abstract	sufficient context
+2025.ijcnlp-long.27	LLM-Based Behavior Prediction for Social Media Users with Continuous Memory	https://aclanthology.org/2025.ijcnlp-long.27/	Rail	abstract	long-term memory
+2025.naacl-long.276	Query-focused Referentiability Learning for Zero-shot Retrieval	https://aclanthology.org/2025.naacl-long.276/	Rail	abstract	Dense passage retrieval
+2025.naacl-long.499	MADial-Bench: Towards Real-world Evaluation of Memory-Augmented Dialogue Generation	https://aclanthology.org/2025.naacl-long.499/	Rail	abstract	Long-term memory
+2025.naacl-long.540	Handling Missing Entities in Zero-Shot Named Entity Recognition: Integrated Recall and Retrieval Augmentation	https://aclanthology.org/2025.naacl-long.540/	Rail	abstract	sufficient context
+2026.aacl-long.169	Llm agent memory: a survey from a unified representation–management perspective	https://aclanthology.org/2026.aacl-long.169/	Rail	title	agent memory
+2026.aacl-long.19	Episodic Memory from Compression Boundaries in Latent Representation Space	https://aclanthology.org/2026.aacl-long.19/	Rail	abstract	Long-term memory
+2026.aacl-long.211	Exploring Cross-Scenario Generality of Agentic Memory Systems: Diagnostics and a Strong Baseline	https://aclanthology.org/2026.aacl-long.211/	Rail	title	Agentic Memory
+2026.aacl-long.239	Policy-Conditioned Constrained Decoding for Column-Level Access Control in Text-to-SQL	https://aclanthology.org/2026.aacl-long.239/	Bridge	abstract	policy compliance
+2026.aacl-long.246	Beyond Retrieval: Deterministic Memory Governance with Pairwise Constraints and Certified Repair for Long-Term Language Agents	https://aclanthology.org/2026.aacl-long.246/	Rail	abstract	Long-term memory
+2026.aacl-long.39	EnComp: Lightweight Encoder-Only Context Compression for Retrieval-Augmented Question Answering	https://aclanthology.org/2026.aacl-long.39/	Rail	title	Context Compression
+2026.aacl-long.44	AgentArch: A Benchmark for Evaluating Agent Architectures in Enterprise Workflows	https://aclanthology.org/2026.aacl-long.44/	Bridge	title	Enterprise Workflow
+2026.aacl-long.88	CoMMA: Conflict-Aware Read-Time Control for Conversational Memory QA	https://aclanthology.org/2026.aacl-long.88/	Rail	abstract	LongMemEval
+2026.aacl-short.37	CogMem: A Cognitive Memory Architecture for Sustained Multi-Turn Reasoning in Large Language Models	https://aclanthology.org/2026.aacl-short.37/	Rail	abstract	Long-Term Memory
+2026.aacl-short.48	The Guardrail Trinity: Procedural Safety Schemas, Reasoning Chain Decomposition, and Dual-Mode Inference for LLM Guardrails	https://aclanthology.org/2026.aacl-short.48/	Bridge	abstract	policy compliance
+2026.acl-long.1021	OS-Symphony: A Holistic Framework for Robust and Generalist Computer-Using Agents	https://aclanthology.org/2026.acl-long.1021/	Rail	abstract	long-term memory
+2026.acl-long.1046	SADA: Bridging In-Context Learning and Fine-Tuning via State-Aligned Distillation Adapters	https://aclanthology.org/2026.acl-long.1046/	Rail	abstract	context compression
+2026.acl-long.1096	Mnemis: Dual-Route Retrieval on Hierarchical Graphs for Long-Term LLM Memory	https://aclanthology.org/2026.acl-long.1096/	Rail	abstract	long-term memory
+2026.acl-long.1150	Locomo-Plus: Beyond-Factual Cognitive Memory Evaluation Framework for LLM Agents	https://aclanthology.org/2026.acl-long.1150/	Rail	abstract	Long-term conversational memory
+2026.acl-long.1244	Harmonizing the Past, Present, and Future: A Null-Space Constrained Region-Specific Method for Continual Learning in LLMs	https://aclanthology.org/2026.acl-long.1244/	Rail	abstract	long-term memory
+2026.acl-long.1260	When Personalization Legitimizes Risks: Uncovering Safety Vulnerabilities in Personalized Dialogue Agents	https://aclanthology.org/2026.acl-long.1260/	Rail	abstract	Long-term memory
+2026.acl-long.1284	MemBuilder: Reinforcing LLMs for Long-Term Memory Construction via Attributed Dense Rewards	https://aclanthology.org/2026.acl-long.1284/	Rail	title	Long-Term Memory
+2026.acl-long.1309	Read As Human: Compressing Context via Parallelizable Close Reading and Skimming	https://aclanthology.org/2026.acl-long.1309/	Rail	abstract	context compression
+2026.acl-long.1324	GMSA: Enhancing Context Compression via Group Merging and Layer Semantic Alignment	https://aclanthology.org/2026.acl-long.1324/	Rail	title	Context Compression
+2026.acl-long.1471	Gated Differentiable Working Memory for Long-Context Language Modeling	https://aclanthology.org/2026.acl-long.1471/	Rail	abstract	memory consolidation
+2026.acl-long.1549	CloneMem: Benchmarking Long-Term Memory for AI Clones	https://aclanthology.org/2026.acl-long.1549/	Rail	title	Long-Term Memory
+2026.acl-long.1600	GAM: Hierarchical Graph-based Agentic Memory for LLM Agents	https://aclanthology.org/2026.acl-long.1600/	Rail	title	Agentic Memory
+2026.acl-long.162	Long Context Modeling with Ranked Memory-Augmented Retrieval	https://aclanthology.org/2026.acl-long.162/	Rail	abstract	long-term memory
+2026.acl-long.1627	HyperMem: Hypergraph Memory for Long-Term Conversations	https://aclanthology.org/2026.acl-long.1627/	Rail	abstract	Long-term memory
+2026.acl-long.1663	Attn-GS: Attention-Guided Context Compression for Efficient Personalized LLMs	https://aclanthology.org/2026.acl-long.1663/	Rail	title	Context Compression
+2026.acl-long.1709	MAGMA: A Multi-Graph based Agentic Memory Architecture for AI Agents	https://aclanthology.org/2026.acl-long.1709/	Rail	title	Agentic Memory
+2026.acl-long.1717	Frozen LLMs are Native Decoders for High-Norm Semantic Vectors	https://aclanthology.org/2026.acl-long.1717/	Rail	abstract	context compression
+2026.acl-long.174	SAGE: Sparse Adaptive Guidance for Dependency-Aware Tabular Data Generation	https://aclanthology.org/2026.acl-long.174/	Rail	abstract	context selection
+2026.acl-long.1815	HowToNarrate: A General-Domain Benchmark for Synchronized Video Narration with External Knowledge	https://aclanthology.org/2026.acl-long.1815/	Rail	abstract	context compression
+2026.acl-long.1886	CAR-bench: Evaluating the Consistency and Limit-Awareness of LLM Agents under Real-World Uncertainty	https://aclanthology.org/2026.acl-long.1886/	Bridge	abstract	policy adherence
+2026.acl-long.1892	Mem-Gallery: Benchmarking Multimodal Long-Term Conversational Memory for MLLM Agents	https://aclanthology.org/2026.acl-long.1892/	Rail	title	Long-Term Conversational Memory
+2026.acl-long.1956	Can Large Language Models Keep Up? Benchmarking Online Adaptation to Continual Knowledge Streams	https://aclanthology.org/2026.acl-long.1956/	Rail	abstract	agentic memory
+2026.acl-long.1990	AdapShot: Adaptive Many-Shot In-Context Learning with Semantic-Aware KV Cache Reuse	https://aclanthology.org/2026.acl-long.1990/	Rail	abstract	sufficient context
+2026.acl-long.2024	MolMem: Memory-Augmented Agentic Reinforcement Learning for Sample-Efficient Molecular Optimization	https://aclanthology.org/2026.acl-long.2024/	Rail	abstract	long-term memory
+2026.acl-long.2125	EverMemOS: A Self-Organizing Memory Operating System for Structured Long-Horizon Reasoning	https://aclanthology.org/2026.acl-long.2125/	Rail	abstract	sufficient context
+2026.acl-long.2139	COMPASS: A Framework for Evaluating Organization-Specific Policy Alignment in LLMs	https://aclanthology.org/2026.acl-long.2139/	Bridge	title	Organization-Specific Polic
+2026.acl-long.27	How Memory Management Impacts LLM Agents: An Empirical Study of Experience-Following Behavior	https://aclanthology.org/2026.acl-long.27/	Rail	abstract	agent memory
+2026.acl-long.277	Structured Episodic Event Memory	https://aclanthology.org/2026.acl-long.277/	Rail	abstract	LongMemEval
+2026.acl-long.288	FS-Researcher: Test-Time Scaling for Long-Horizon Research Tasks with File-System-Based Agents	https://aclanthology.org/2026.acl-long.288/	Rail	abstract	token budgets for both evidence
+2026.acl-long.370	Mem2ActBench: A Benchmark for Evaluating Long-Term Memory Utilization in Task-Oriented Autonomous Agents	https://aclanthology.org/2026.acl-long.370/	Rail	title	Long-Term Memory
+2026.acl-long.373	"Taming ""Zombie"" Agents: A Markov State-Aware Framework for Resilient Multi-Agent Evolution"	https://aclanthology.org/2026.acl-long.373/	Rail	abstract	agent memory
+2026.acl-long.435	Tracing the Roots: A Multi-Agent Framework for Uncovering Data Lineage in Post-Training LLMs	https://aclanthology.org/2026.acl-long.435/	Bridge	title	Data Lineage
+2026.acl-long.474	OCR-Memory: Optical Context Retrieval for Long-Horizon Agent Memory	https://aclanthology.org/2026.acl-long.474/	Rail	title	Agent Memory
+2026.acl-long.534	Chain-of-Memory: Lightweight Memory Construction with Dynamic Evolution for LLM Agents	https://aclanthology.org/2026.acl-long.534/	Rail	abstract	LongMemEval
+2026.acl-long.583	Memory-R1: Enhancing Large Language Model Agents to Manage and Utilize Memories via Reinforcement Learning	https://aclanthology.org/2026.acl-long.583/	Rail	abstract	LongMemEval
+2026.acl-long.588	Lightweight LLM Agent Memory with Small Language Models	https://aclanthology.org/2026.acl-long.588/	Rail	title	Agent Memory
+2026.acl-long.625	HeLa-Mem: Hebbian Learning and Associative Memory for LLM Agents	https://aclanthology.org/2026.acl-long.625/	Rail	abstract	Long-term memory
+2026.acl-long.661	SARA: Selective and Adaptive Retrieval-augmented Generation with Context Compression	https://aclanthology.org/2026.acl-long.661/	Rail	title	Retrieval-augmented Generation with Context Compress
+2026.acl-long.682	Bridging the Memorization-Utilization Gap: Near-Lossless Context Compression via Reinforcement Learning	https://aclanthology.org/2026.acl-long.682/	Rail	title	Context Compression
+2026.acl-long.749	APEX-MEM: Agentic Semi-Structured Memory with Temporal Reasoning for Long-Term Conversational AI	https://aclanthology.org/2026.acl-long.749/	Rail	abstract	long-term conversational memory
+2026.acl-long.838	Branch-and-Browse: Efficient and Controllable Web Exploration with Tree-Structured Reasoning and Action Memory	https://aclanthology.org/2026.acl-long.838/	Rail	abstract	cross session
+2026.acl-long.900	Fine-Mem: Fine-Grained Feedback Alignment for Long-Horizon Memory Management	https://aclanthology.org/2026.acl-long.900/	Rail	abstract	MemoryAgentBench
+2026.acl-long.927	PaTaRM: Bridging Pairwise and Pointwise Signals via Preference-Aware Task-Adaptive Reward Modeling	https://aclanthology.org/2026.acl-long.927/	Bridge	abstract	policy alignment
+2026.acl-long.954	Visual Inception: Compromising Long-term Planning in Agentic Recommenders via Multimodal Memory Poisoning	https://aclanthology.org/2026.acl-long.954/	Rail	abstract	Long-term Memory
+2026.acl-long.966	Beyond the Context Window: Scaling Agentic RL via End-to-end Optimized Context Compression	https://aclanthology.org/2026.acl-long.966/	Rail	title	Context Compression
+2026.acl-long.981	Agentic Memory: Learning Unified Long-Term and Short-Term Memory Management for Large Language Model Agents	https://aclanthology.org/2026.acl-long.981/	Rail	title	Agentic Memory
+2026.acl-short.47	Defense Against Knowledge Poisoning Attack on GraphRAG	https://aclanthology.org/2026.acl-short.47/	Rail	abstract	context selection
+2026.eacl-long.15	H-MEM: Hierarchical Memory for High-Efficiency Long-Term Reasoning in LLM Agents	https://aclanthology.org/2026.eacl-long.15/	Rail	abstract	Long-term memory
+2026.eacl-long.183	Amory: Building Coherent Narrative-Driven Agent Memory through Agentic Reasoning	https://aclanthology.org/2026.eacl-long.183/	Rail	title	Agent Memory
+2026.eacl-long.284	Beyond Length: Context-Aware Expansion and Independence as Developmentally Sensitive Evaluation in Child Utterances	https://aclanthology.org/2026.eacl-long.284/	Rail	abstract	sufficient context
+2026.eacl-long.312	Continual Neural Topic Model	https://aclanthology.org/2026.eacl-long.312/	Rail	abstract	long-term memory
+2026.eacl-long.384	Navigating the Infinite Dynamic Web Space: Effective In-Context Exploration via Cognitive Multi-Agent Collaboration	https://aclanthology.org/2026.eacl-long.384/	Rail	abstract	memory consolidation
+2026.emnlp-main.1014	From Retrieval to Reconstruction: Constructing Evolvable Cognitive Memory for Long-term Dialogue	https://aclanthology.org/2026.emnlp-main.1014/	Rail	abstract	LongMemEval
+2026.emnlp-main.1018	DeltaMem: Towards Agentic Memory Management via Reinforcement Learning	https://aclanthology.org/2026.emnlp-main.1018/	Rail	title	Agentic Memory
+2026.emnlp-main.1023	WorldLines: Benchmarking and Modeling Long-Horizon Stateful Embodied Agents	https://aclanthology.org/2026.emnlp-main.1023/	Rail	abstract	long-term memory
+2026.emnlp-main.1034	TSHMem: A Temporal-Semantic Hierarchical Memory Graph for Long-Term Conversational Agents	https://aclanthology.org/2026.emnlp-main.1034/	Rail	abstract	LongMemEval
+2026.emnlp-main.1043	MemDefrag: Latent Memory Defragmentation for Large Language Models	https://aclanthology.org/2026.emnlp-main.1043/	Rail	abstract	long-term memory
+2026.emnlp-main.1082	Concise and Sufficient Sub-Sentence Citations for Retrieval-Augmented Generation	https://aclanthology.org/2026.emnlp-main.1082/	Rail	abstract	sufficient context
+2026.emnlp-main.1098	CoreMem: Riemannian Retrieval and Fisher-Guided Distillation for Long-Term Memory in Dialogue Agents	https://aclanthology.org/2026.emnlp-main.1098/	Rail	title	Long-Term Memory
+2026.emnlp-main.1159	Cognitive Chunking for Soft Prompts: Accelerating Compressor Learning via Block-wise Causal Masking	https://aclanthology.org/2026.emnlp-main.1159/	Rail	abstract	context compression
+2026.emnlp-main.1194	COLLABMEM: A Diagnostic Benchmark for Collaborative Memory Operations in Multi-Agent LLM Systems	https://aclanthology.org/2026.emnlp-main.1194/	Rail	abstract	agent memory
+2026.emnlp-main.1211	Where to Look and What to Use: Retrieve–Localize–Generate for Long-Term Conversational Memory Question Answering	https://aclanthology.org/2026.emnlp-main.1211/	Rail	title	Long-Term Conversational Memory
+2026.emnlp-main.124	MultiSessionCollab: Learning User Preferences with Memory to Improve Long-Term Collaboration	https://aclanthology.org/2026.emnlp-main.124/	Rail	abstract	cross session
+2026.emnlp-main.1364	MemPro: Agentic Memory Systems as Evolvable Programs	https://aclanthology.org/2026.emnlp-main.1364/	Rail	title	Agentic Memory
+2026.emnlp-main.1398	Messier: A High-Resolution Corpus for Cross-Benchmark Agent Evaluation	https://aclanthology.org/2026.emnlp-main.1398/	Bridge	abstract	enterprise workflow
+2026.emnlp-main.1431	AtomMem: Learnable Dynamic Agentic Memory with Atomic Memory Operation	https://aclanthology.org/2026.emnlp-main.1431/	Rail	title	Agentic Memory
+2026.emnlp-main.1439	Perceive Before Reasoning: A Pre-Reasoning Perception Framework for Efficient and Reliable Proactive Mobile Agents	https://aclanthology.org/2026.emnlp-main.1439/	Rail	abstract	context compression
+2026.emnlp-main.1505	Ask Now, Use Later: Benchmarking the Proactivity Gap in Long-Lived LLM Agents	https://aclanthology.org/2026.emnlp-main.1505/	Rail	abstract	cross session
+2026.emnlp-main.1544	Learning What to Share and What to Personalize: Hierarchical Strategy Co-Evolution for Agent Memory	https://aclanthology.org/2026.emnlp-main.1544/	Rail	title	Agent Memory
+2026.emnlp-main.1639	UTILMEM: Benchmarking Evidence Utilization in Long-Term Conversational Memory	https://aclanthology.org/2026.emnlp-main.1639/	Rail	title	Long-Term Conversational Memory
+2026.emnlp-main.1647	Counter with Evidence! A Multi-Agent Memory Efficient Reasoning Framework for Hate Category Informed Counterspeech Generation	https://aclanthology.org/2026.emnlp-main.1647/	Rail	title	Agent Memory
+2026.emnlp-main.1652	ProactiveEngine: Proactive Learning with Lifelong Memory via World Models	https://aclanthology.org/2026.emnlp-main.1652/	Rail	abstract	long-term memory
+2026.emnlp-main.1723	SALT: Salience-Aware Lexical Trie for Long-Context Compression	https://aclanthology.org/2026.emnlp-main.1723/	Rail	title	Context Compression
+2026.emnlp-main.1826	Diffusion Large Language Models for Visual Speech Recognition	https://aclanthology.org/2026.emnlp-main.1826/	Rail	abstract	sufficient context
+2026.emnlp-main.1886	What Makes Agent Memory Useful for Reliable Unanswerable Question Handling?	https://aclanthology.org/2026.emnlp-main.1886/	Rail	title	Agent Memory
+2026.emnlp-main.1891	PGMem: Tightly Coupled Persona–Memory Graph for Lifelong Personalized Agents	https://aclanthology.org/2026.emnlp-main.1891/	Rail	abstract	agentic memory
+2026.emnlp-main.1893	HarnessForge: Joint Harness and Policy Evolution for Adaptive Agent Systems	https://aclanthology.org/2026.emnlp-main.1893/	Bridge	abstract	policy alignment
+2026.emnlp-main.1910	Efficient Token-Level Policy Optimization for Masked Diffusion Models via Velocity Alignment	https://aclanthology.org/2026.emnlp-main.1910/	Bridge	abstract	policy alignment
+2026.emnlp-main.1917	X^3-OPD: Distilling Reasoning into Large Audio-Language Models via On-Policy Alignment	https://aclanthology.org/2026.emnlp-main.1917/	Bridge	title	Policy Alignment
+2026.emnlp-main.1957	No Training, No Architecture Change: Per-Cell Warm-Up Calibration for LLM Agent Memory	https://aclanthology.org/2026.emnlp-main.1957/	Rail	title	Agent Memory
+2026.emnlp-main.1986	Learning to Retrieve: Dual-Level Long-Term Memory for Text-to-SQL Agents	https://aclanthology.org/2026.emnlp-main.1986/	Rail	title	Long-Term Memory
+2026.emnlp-main.1996	After the Attacker Leaves: Benchmarking Carryover Attacks on LLM Agents	https://aclanthology.org/2026.emnlp-main.1996/	Rail	abstract	cross session
+2026.emnlp-main.2100	TAME: A Trustworthy Test-Time Evolution of Agent Memory with Systematic Benchmarking	https://aclanthology.org/2026.emnlp-main.2100/	Rail	title	Agent Memory
+2026.emnlp-main.2186	Opacity Is Not Privacy: Information-Constrained Latent Communication for Multi-Agent LLM Systems	https://aclanthology.org/2026.emnlp-main.2186/	Rail	abstract	agent memory
+2026.emnlp-main.2296	A Survey on Long-Term Memory Security in LLM Agents: Attacks, Defenses, and Governance Across the Memory Lifecycle	https://aclanthology.org/2026.emnlp-main.2296/	Rail	title	Long-Term Memory
+2026.emnlp-main.2387	AtomMem: Building Simple and Effective Memory System for LLM Agents via Atomic Facts	https://aclanthology.org/2026.emnlp-main.2387/	Rail	abstract	long-term memory
+2026.emnlp-main.2396	Context Compression for LLM Agents: A Survey of Methods, Failure Modes, and Evaluation	https://aclanthology.org/2026.emnlp-main.2396/	Rail	title	Context Compression
+2026.emnlp-main.2412	On the Design Fundamentals of Pixel Text Representation Learning	https://aclanthology.org/2026.emnlp-main.2412/	Rail	abstract	context compression
+2026.emnlp-main.2422	Oblivion: Self-Adaptive Agentic Memory Control through Decay-Driven Activation	https://aclanthology.org/2026.emnlp-main.2422/	Rail	title	Agentic Memory
+2026.emnlp-main.2473	Probing Stability–Plasticity Tradeoffs in Agent Memory through Cognitive Experimental Paradigms	https://aclanthology.org/2026.emnlp-main.2473/	Rail	title	Agent Memory
+2026.emnlp-main.2483	A Contextual Measure of Ambiguity in Prescriptive Texts	https://aclanthology.org/2026.emnlp-main.2483/	Bridge	abstract	organizational polic
+2026.emnlp-main.254	Beyond Single-Policy: Evaluating Composed Organization-Specific Policy Alignment in LLM Chatbots	https://aclanthology.org/2026.emnlp-main.254/	Bridge	title	Organization-Specific Polic
+2026.emnlp-main.2574	MemoryRewardBench: Benchmarking Reward Models for Long-Term Memory Management in Large Language Models	https://aclanthology.org/2026.emnlp-main.2574/	Rail	title	Long-Term Memory
+2026.emnlp-main.260	Validity Is Not Visibility: A Lifecycle FSM for Agent Memory	https://aclanthology.org/2026.emnlp-main.260/	Rail	title	Agent Memory
+2026.emnlp-main.2643	SeDeM: Selective Decompression of Hidden-State Memories for Long-Context Question Answering	https://aclanthology.org/2026.emnlp-main.2643/	Rail	abstract	Context compression
+2026.emnlp-main.2674	SimCRAFT: Distilling Remote Sensing Agents via Synthetic Trajectories and Contextual Retrieval-Augmented Fine-Tuning	https://aclanthology.org/2026.emnlp-main.2674/	Bridge	abstract	Standard Operating Procedures
+2026.emnlp-main.299	ContextPilot: Teaching Agents for Proactive Context Management via Fine-grained RL	https://aclanthology.org/2026.emnlp-main.299/	Rail	abstract	long-term memory
+2026.emnlp-main.329	Loong: A Human-Like Long Document Translation Agent with Observe-and-Act Adaptive Context Selection	https://aclanthology.org/2026.emnlp-main.329/	Rail	title	Context Selection
+2026.emnlp-main.373	Cross-Decoder Retargeting of Soft Compressor for Long-Context Compression	https://aclanthology.org/2026.emnlp-main.373/	Rail	title	Context Compression
+2026.emnlp-main.423	MemGuard: Persisting Verifier Signals for LLM-Agent Memory Governance	https://aclanthology.org/2026.emnlp-main.423/	Rail	title	Agent Memory
+2026.emnlp-main.427	T-Mem: Memory That Anticipates, Not Archives	https://aclanthology.org/2026.emnlp-main.427/	Rail	abstract	Long-term memory
+2026.emnlp-main.437	Time is Not a Label: Continuous Phase Rotation for Temporal Knowledge Graphs and Agentic Memory	https://aclanthology.org/2026.emnlp-main.437/	Rail	title	Agentic Memory
+2026.emnlp-main.457	LatentMem: Customizing Latent Memory for Multi-Agent Systems	https://aclanthology.org/2026.emnlp-main.457/	Rail	abstract	agent memory
+2026.emnlp-main.542	Axis-LoRA: Probing and Adapting Embedding Models for Personal-Memory Retrieval	https://aclanthology.org/2026.emnlp-main.542/	Rail	abstract	LongMemEval
+2026.emnlp-main.57	Retrieval-Augmented LLM Agents: Learning to Learn from Experience	https://aclanthology.org/2026.emnlp-main.57/	Rail	abstract	agent memory
+2026.emnlp-main.582	When Metadata Remembers: Ordered Provenance Enables Document-Level Embedding Inversion	https://aclanthology.org/2026.emnlp-main.582/	Rail	abstract	agent memories
+2026.emnlp-main.598	sEMG Typing Transcription with Conformer Encoding and Beam-Aware Large Language Model Correction	https://aclanthology.org/2026.emnlp-main.598/	Rail	abstract	cross-session
+2026.emnlp-main.664	The RAT: A Unified Bayesian Model for RAG Evaluation	https://aclanthology.org/2026.emnlp-main.664/	Bridge	abstract	policy adherence
+2026.emnlp-main.758	Trace2Skill: Distill Trajectory-Local Lessons into Transferable Agent Skills	https://aclanthology.org/2026.emnlp-main.758/	Bridge	abstract	standard operating procedures
+2026.emnlp-main.828	Beyond Semantic Organization: Memory as Execution State Management for Long-Horizon Agents	https://aclanthology.org/2026.emnlp-main.828/	Rail	abstract	agent memory
+2026.emnlp-main.838	UT-ACA: Uncertainty-Triggered Adaptive Context Allocation for Long-Context Inference	https://aclanthology.org/2026.emnlp-main.838/	Rail	abstract	Context selection
+2026.emnlp-main.936	SOPBench: Evaluating Language Agents at Following Standard Operating Procedures and Constraints	https://aclanthology.org/2026.emnlp-main.936/	Bridge	title	Standard Operating Procedures
+N19-1117	Knowledge-Augmented Language Model and Its Application to Unsupervised Named-Entity Recognition	https://aclanthology.org/N19-1117/	Rail	abstract	sufficient context
+N19-1243	Old is Gold: Linguistic Driven Approach for Entity and Relation Linking of Short Text	https://aclanthology.org/N19-1243/	Rail	abstract	sufficient context
+P19-1016	Reliability-aware Dynamic Feature Composition for Name Tagging	https://aclanthology.org/P19-1016/	Rail	abstract	sufficient context
+P19-1258	A Working Memory Model for Task-oriented Dialog Response Generation	https://aclanthology.org/P19-1258/	Rail	abstract	long-term memories
+P19-1377	A Spreading Activation Framework for Tracking Conceptual Complexity of Texts	https://aclanthology.org/P19-1377/	Rail	abstract	long-term memory
+P19-1541	Memory Consolidation for Contextual Spoken Language Understanding with Dialogue Logistic Inference	https://aclanthology.org/P19-1541/	Rail	title	Memory Consolidation

@@ -3,11 +3,14 @@ import argparse
 import json
 from pathlib import Path
 import sys
-from memory_runtime import runtime_from_config
-from memory_integration import hook_context
-from canonical import canonical_path
 
 def main():
+    if sys.argv[1:2] == ['org']:
+        from org_rules import cli
+        raise SystemExit(cli(sys.argv[2:]))
+    from memory_runtime import runtime_from_config
+    from memory_integration import hook_context
+    from canonical import canonical_path
     parser=argparse.ArgumentParser()
     parser.add_argument('action',choices=['recall','reflect','page','hook','backfill','retry-failed','import-document','import-git','checkpoint-plan','checkpoint-apply','checkpoint-purge','checkpoint-restore'])
     parser.add_argument('query',nargs='?')

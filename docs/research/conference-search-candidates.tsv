@@ -1,0 +1,245 @@
+catalog	track	title	publication	matched_title_terms
+2020.acl	Rail	Continual Relation Learning via Episodic Memory Activation and Reconsolidation	https://aclanthology.org/2020.acl-main.573/	Episodic Memory
+2020.emnlp	Rail	Dynamic Context Selection for Document-level Neural Machine Translation via Reinforcement Learning	https://aclanthology.org/2020.emnlp-main.175/	Context Selection
+2021.emnlp	Rail	Robust Retrieval Augmented Generation for Zero-shot Slot Filling	https://aclanthology.org/2021.emnlp-main.148/	Retrieval Augmented Generation
+2021.emnlp	Rail	Efficient Dialogue Complementary Policy Learning via Deep Q-network Policy and Episodic Memory Policy	https://aclanthology.org/2021.emnlp-main.354/	Episodic Memory
+2021.emnlp	Rail	Modeling Document-Level Context for Event Detection via Important Context Selection	https://aclanthology.org/2021.emnlp-main.439/	Context Selection
+2021.emnlp	Bridge	Cross-Policy Compliance Detection via Question Answering	https://aclanthology.org/2021.emnlp-main.678/	Policy Compliance
+2022.acl	Rail	Beyond Goldfish Memory: Long-Term Open-Domain Conversation	https://aclanthology.org/2022.acl-long.356/	Memory: Long-Term
+2023.acl	Rail	LI-RAGE: Late Interaction Retrieval Augmented Generation with Explicit Signals for Open-Domain Table Question Answering	https://aclanthology.org/2023.acl-short.133/	Retrieval Augmented Generation
+2023.emnlp	Rail	Active Retrieval Augmented Generation	https://aclanthology.org/2023.emnlp-main.495/	Retrieval Augmented Generation
+2023.emnlp	Rail	Context Compression for Auto-regressive Transformers with Sentinel Tokens	https://aclanthology.org/2023.emnlp-main.794/	Context Compression
+2024.acl	Rail	Unsupervised Information Refinement Training of Large Language Models for Retrieval-Augmented Generation	https://aclanthology.org/2024.acl-long.9/	Retrieval-Augmented Generation
+2024.acl	Rail	An Information Bottleneck Perspective for Effective Noise Filtering on Retrieval-Augmented Generation	https://aclanthology.org/2024.acl-long.59/	Retrieval-Augmented Generation
+2024.acl	Rail	LongLLMLingua: Accelerating and Enhancing LLMs in Long Context Scenarios via Prompt Compression	https://aclanthology.org/2024.acl-long.91/	Prompt Compression
+2024.acl	Rail	M-RAG: Reinforcing Large Language Model Performance through Retrieval-Augmented Generation with Multiple Partitions	https://aclanthology.org/2024.acl-long.108/	Retrieval-Augmented Generation
+2024.acl	Rail	Generate-then-Ground in Retrieval-Augmented Generation for Multi-hop Question Answering	https://aclanthology.org/2024.acl-long.397/	Retrieval-Augmented Generation
+2024.acl	Rail	DRAGIN: Dynamic Retrieval Augmented Generation based on the Real-time Information Needs of Large Language Models	https://aclanthology.org/2024.acl-long.702/	Retrieval Augmented Generation
+2024.acl	Rail	Evaluating Very Long-Term Conversational Memory of LLM Agents	https://aclanthology.org/2024.acl-long.747/	Conversational Memory
+2024.acl	Rail	\inftyBench: Extending Long Context Evaluation Beyond 100K Tokens	https://aclanthology.org/2024.acl-long.814/	Long Context Evaluation
+2024.acl	Rail	M4LE: A Multi-Ability Multi-Range Multi-Task Multi-Domain Long-Context Evaluation Benchmark for Large Language Models	https://aclanthology.org/2024.acl-long.832/	Long-Context Evaluation
+2024.emnlp	Rail	SEER: Self-Aligned Evidence Extraction for Retrieval-Augmented Generation	https://aclanthology.org/2024.emnlp-main.178/	Retrieval-Augmented Generation
+2024.emnlp	Rail	Crafting Personalized Agents through Retrieval-Augmented Generation on Editable Memory Graphs	https://aclanthology.org/2024.emnlp-main.281/	Retrieval-Augmented Generation
+2024.emnlp	Rail	Model Internals-based Answer Attribution for Trustworthy Retrieval-Augmented Generation	https://aclanthology.org/2024.emnlp-main.347/	Retrieval-Augmented Generation
+2024.emnlp	Rail	Do You Know What You Are Talking About? Characterizing Query-Knowledge Relevance For Reliable Retrieval Augmented Generation	https://aclanthology.org/2024.emnlp-main.353/	Retrieval Augmented Generation
+2024.emnlp	Rail	Synchronous Faithfulness Monitoring for Trustworthy Retrieval-Augmented Generation	https://aclanthology.org/2024.emnlp-main.527/	Retrieval-Augmented Generation
+2024.emnlp	Rail	Towards Cross-Cultural Machine Translation with Retrieval-Augmented Generation from Multilingual Knowledge Graphs	https://aclanthology.org/2024.emnlp-main.914/	Retrieval-Augmented Generation
+2024.emnlp	Rail	Multi-Level Information Retrieval Augmented Generation for Knowledge-based Visual Question Answering	https://aclanthology.org/2024.emnlp-main.922/	Retrieval Augmented Generation
+2024.emnlp	Rail	Searching for Best Practices in Retrieval-Augmented Generation	https://aclanthology.org/2024.emnlp-main.981/	Retrieval-Augmented Generation
+2024.emnlp	Rail	RE-RAG: Improving Open-Domain QA Performance and Interpretability with Relevance Estimator in Retrieval-Augmented Generation	https://aclanthology.org/2024.emnlp-main.1236/	Retrieval-Augmented Generation
+2024.emnlp	Rail	LongRAG: A Dual-Perspective Retrieval-Augmented Generation Paradigm for Long-Context Question Answering	https://aclanthology.org/2024.emnlp-main.1259/	Retrieval-Augmented Generation
+2025.acl	Rail	HybGRAG: Hybrid Retrieval-Augmented Generation on Textual and Relational Knowledge Bases	https://aclanthology.org/2025.acl-long.43/	Retrieval-Augmented Generation
+2025.acl	Rail	MAIN-RAG: Multi-Agent Filtering Retrieval-Augmented Generation	https://aclanthology.org/2025.acl-long.131/	Retrieval-Augmented Generation
+2025.acl	Rail	DioR: Adaptive Cognitive Detection and Contextual Retrieval Optimization for Dynamic Retrieval-Augmented Generation	https://aclanthology.org/2025.acl-long.148/	Retrieval-Augmented Generation
+2025.acl	Rail	Hierarchical Document Refinement for Long-context Retrieval-augmented Generation	https://aclanthology.org/2025.acl-long.176/	Retrieval-augmented Generation
+2025.acl	Rail	RAG-Critic: Leveraging Automated Critic-Guided Agentic Workflow for Retrieval Augmented Generation	https://aclanthology.org/2025.acl-long.179/	Retrieval Augmented Generation
+2025.acl	Rail	Sparse Latents Steer Retrieval-Augmented Generation	https://aclanthology.org/2025.acl-long.228/	Retrieval-Augmented Generation
+2025.acl	Rail	SafeRAG: Benchmarking Security in Retrieval-Augmented Generation of Large Language Model	https://aclanthology.org/2025.acl-long.230/	Retrieval-Augmented Generation
+2025.acl	Rail	A Silver Bullet or a Compromise for Full Attention? A Comprehensive Study of Gist Token-based Context Compression	https://aclanthology.org/2025.acl-long.241/	Context Compression
+2025.acl	Rail	MoC: Mixtures of Text Chunking Learners for Retrieval-Augmented Generation System	https://aclanthology.org/2025.acl-long.258/	Retrieval-Augmented Generation
+2025.acl	Rail	RPO: Retrieval Preference Optimization for Robust Retrieval-Augmented Generation	https://aclanthology.org/2025.acl-long.261/	Retrieval-Augmented Generation
+2025.acl	Rail	HoH: A Dynamic Benchmark for Evaluating the Impact of Outdated Information on Retrieval-Augmented Generation	https://aclanthology.org/2025.acl-long.301/	Retrieval-Augmented Generation
+2025.acl	Rail	In Prospect and Retrospect: Reflective Memory Management for Long-term Personalized Dialogue Agents	https://aclanthology.org/2025.acl-long.413/	Memory Management for Long-term
+2025.acl	Rail	Unanswerability Evaluation for Retrieval Augmented Generation	https://aclanthology.org/2025.acl-long.415/	Retrieval Augmented Generation
+2025.acl	Rail	GainRAG: Preference Alignment in Retrieval-Augmented Generation through Gain Signal Synthesis	https://aclanthology.org/2025.acl-long.527/	Retrieval-Augmented Generation
+2025.acl	Bridge	DTCRS: Dynamic Tree Construction for Recursive Summarization	https://aclanthology.org/2025.acl-long.536/	Recursive Summarization
+2025.acl	Rail	EpMAN: Episodic Memory AttentioN for Generalizing to Longer Contexts	https://aclanthology.org/2025.acl-long.574/	Episodic Memory
+2025.acl	Rail	WavRAG: Audio-Integrated Retrieval Augmented Generation for Spoken Dialogue Models	https://aclanthology.org/2025.acl-long.613/	Retrieval Augmented Generation
+2025.acl	Rail	RankCoT: Refining Knowledge for Retrieval-Augmented Generation through Ranking Chain-of-Thoughts	https://aclanthology.org/2025.acl-long.629/	Retrieval-Augmented Generation
+2025.acl	Rail	UniRAG: Unified Query Understanding Method for Retrieval Augmented Generation	https://aclanthology.org/2025.acl-long.693/	Retrieval Augmented Generation
+2025.acl	Rail	SHARE: Shared Memory-Aware Open-Domain Long-Term Dialogue Dataset Constructed from Movie Script	https://aclanthology.org/2025.acl-long.704/	Memory-Aware Open-Domain Long-Term
+2025.acl	Rail	Towards Omni-RAG: Comprehensive Retrieval-Augmented Generation for Large Language Models in Medical Applications	https://aclanthology.org/2025.acl-long.742/	Retrieval-Augmented Generation
+2025.acl	Rail	Shifting from Ranking to Set Selection for Retrieval Augmented Generation	https://aclanthology.org/2025.acl-long.861/	Retrieval Augmented Generation
+2025.acl	Rail	KiRAG: Knowledge-Driven Iterative Retriever for Enhancing Retrieval-Augmented Generation	https://aclanthology.org/2025.acl-long.929/	Retrieval-Augmented Generation
+2025.acl	Rail	DAC: A Dynamic Attention-aware Approach for Task-Agnostic Prompt Compression	https://aclanthology.org/2025.acl-long.952/	Prompt Compression
+2025.acl	Rail	A Reality Check on Context Utilisation for Retrieval-Augmented Generation	https://aclanthology.org/2025.acl-long.968/	Retrieval-Augmented Generation
+2025.acl	Rail	FaithfulRAG: Fact-Level Conflict Modeling for Context-Faithful Retrieval-Augmented Generation	https://aclanthology.org/2025.acl-long.1062/	Retrieval-Augmented Generation
+2025.acl	Rail	MEMERAG: A Multilingual End-to-End Meta-Evaluation Benchmark for Retrieval Augmented Generation	https://aclanthology.org/2025.acl-long.1101/	Retrieval Augmented Generation
+2025.acl	Rail	Graph of Records: Boosting Retrieval Augmented Generation for Long-context Summarization with Graphs	https://aclanthology.org/2025.acl-long.1159/	Retrieval Augmented Generation
+2025.acl	Rail	Enhancing Retrieval-Augmented Generation via Evidence Tree Search	https://aclanthology.org/2025.acl-long.1175/	Retrieval-Augmented Generation
+2025.acl	Rail	500xCompressor: Generalized Prompt Compression for Large Language Models	https://aclanthology.org/2025.acl-long.1219/	Prompt Compression
+2025.acl	Rail	Unveiling Privacy Risks in LLM Agent Memory	https://aclanthology.org/2025.acl-long.1227/	Agent Memory
+2025.acl	Rail	On Many-Shot In-Context Learning for Long-Context Evaluation	https://aclanthology.org/2025.acl-long.1245/	Long-Context Evaluation
+2025.acl	Rail	SeaKR: Self-aware Knowledge Retrieval for Adaptive Retrieval Augmented Generation	https://aclanthology.org/2025.acl-long.1312/	Retrieval Augmented Generation
+2025.acl	Rail	Knowledge Graph Retrieval-Augmented Generation for LLM-based Recommendation	https://aclanthology.org/2025.acl-long.1317/	Retrieval-Augmented Generation
+2025.acl	Rail	Lexical Diversity-aware Relevance Assessment for Retrieval-Augmented Generation	https://aclanthology.org/2025.acl-long.1346/	Retrieval-Augmented Generation
+2025.acl	Rail	Medical Graph RAG: Evidence-based Medical Large Language Model via Graph Retrieval-Augmented Generation	https://aclanthology.org/2025.acl-long.1381/	Retrieval-Augmented Generation
+2025.acl	Rail	LLMs Trust Humans More, That’s a Problem! Unveiling and Mitigating the Authority Bias in Retrieval-Augmented Generation	https://aclanthology.org/2025.acl-long.1400/	Retrieval-Augmented Generation
+2025.acl	Rail	VISA: Retrieval Augmented Generation with Visual Source Attribution	https://aclanthology.org/2025.acl-long.1456/	Retrieval Augmented Generation
+2025.acl	Bridge	The Esethu Framework: Reimagining Sustainable Dataset Governance and Curation for Low-Resource Languages	https://aclanthology.org/2025.acl-long.1487/	Governance
+2025.emnlp	Rail	Utility-Focused LLM Annotation for Retrieval and Retrieval-Augmented Generation	https://aclanthology.org/2025.emnlp-main.88/	Retrieval-Augmented Generation
+2025.emnlp	Rail	Single LLM, Multiple Roles: A Unified Retrieval-Augmented Generation Framework Using Role-Specific Token Optimization	https://aclanthology.org/2025.emnlp-main.243/	Retrieval-Augmented Generation
+2025.emnlp	Rail	KG-RAG: Enhancing GUI Agent Decision-Making via Knowledge Graph-Driven Retrieval-Augmented Generation	https://aclanthology.org/2025.emnlp-main.274/	Retrieval-Augmented Generation
+2025.emnlp	Rail	TurboRAG: Accelerating Retrieval-Augmented Generation with Precomputed KV Caches for Chunked Text	https://aclanthology.org/2025.emnlp-main.334/	Retrieval-Augmented Generation
+2025.emnlp	Rail	InfoGain-RAG: Boosting Retrieval-Augmented Generation through Document Information Gain-based Reranking and Filtering	https://aclanthology.org/2025.emnlp-main.365/	Retrieval-Augmented Generation
+2025.emnlp	Rail	RAGferee: Building Contextual Reward Models for Retrieval-Augmented Generation	https://aclanthology.org/2025.emnlp-main.414/	Retrieval-Augmented Generation
+2025.emnlp	Rail	ViDoRAG: Visual Document Retrieval-Augmented Generation via Dynamic Iterative Reasoning Agents	https://aclanthology.org/2025.emnlp-main.464/	Retrieval-Augmented Generation
+2025.emnlp	Bridge	Can LLMs Help You at Work? A Sandbox for Evaluating LLM Agents in Enterprise Environments	https://aclanthology.org/2025.emnlp-main.466/	Enterprise
+2025.emnlp	Rail	Separate the Wheat from the Chaff: Winnowing Down Divergent Views in Retrieval Augmented Generation	https://aclanthology.org/2025.emnlp-main.587/	Retrieval Augmented Generation
+2025.emnlp	Bridge	MoMoE: Mixture of Moderation Experts Framework for AI-Assisted Online Governance	https://aclanthology.org/2025.emnlp-main.638/	Governance
+2025.emnlp	Rail	Coarse-to-Fine Grounded Memory for LLM Agent Planning	https://aclanthology.org/2025.emnlp-main.659/	Memory for LLM Agent
+2025.emnlp	Rail	Investigating Pedagogical Teacher and Student LLM Agents: Genetic Adaptation Meets Retrieval-Augmented Generation Across Learning Styles	https://aclanthology.org/2025.emnlp-main.675/	Retrieval-Augmented Generation
+2025.emnlp	Rail	TableRAG: A Retrieval Augmented Generation Framework for Heterogeneous Document Reasoning	https://aclanthology.org/2025.emnlp-main.710/	Retrieval Augmented Generation
+2025.emnlp	Bridge	ESGenius: Benchmarking LLMs on Environmental, Social, and Governance (ESG) and Sustainability Knowledge	https://aclanthology.org/2025.emnlp-main.739/	Governance
+2025.emnlp	Rail	Who is in the Spotlight: The Hidden Bias Undermining Multimodal Retrieval-Augmented Generation	https://aclanthology.org/2025.emnlp-main.768/	Retrieval-Augmented Generation
+2025.emnlp	Rail	AIP: Subverting Retrieval-Augmented Generation via Adversarial Instructional Prompt	https://aclanthology.org/2025.emnlp-main.801/	Retrieval-Augmented Generation
+2025.emnlp	Rail	Your RAG is Unfair: Exposing Fairness Vulnerabilities in Retrieval-Augmented Generation via Backdoor Attacks	https://aclanthology.org/2025.emnlp-main.804/	Retrieval-Augmented Generation
+2025.emnlp	Bridge	Governance in Motion: Co-evolution of Constitutions and AI models for Scalable Safety	https://aclanthology.org/2025.emnlp-main.869/	Governance
+2025.emnlp	Rail	Thread: A Logic-Based Data Organization Paradigm for How-To Question Answering with Retrieval Augmented Generation	https://aclanthology.org/2025.emnlp-main.923/	Retrieval Augmented Generation
+2025.emnlp	Rail	Efficient Context Selection for Long-Context QA: No Tuning, No Iteration, Just Adaptive‐k	https://aclanthology.org/2025.emnlp-main.1017/	Context Selection
+2025.emnlp	Rail	Flexibly Utilize Memory for Long-Term Conversation via a Fragment-then-Compose Framework	https://aclanthology.org/2025.emnlp-main.1069/	Memory for Long-Term
+2025.emnlp	Rail	MS-RAG: Simple and Effective Multi-Semantic Retrieval-Augmented Generation	https://aclanthology.org/2025.emnlp-main.1151/	Retrieval-Augmented Generation
+2025.emnlp	Rail	Mitigating the Privacy Issues in Retrieval-Augmented Generation (RAG) via Pure Synthetic Data	https://aclanthology.org/2025.emnlp-main.1247/	Retrieval-Augmented Generation
+2025.emnlp	Rail	Beyond Text: Unveiling Privacy Vulnerabilities in Multi-modal Retrieval-Augmented Generation	https://aclanthology.org/2025.emnlp-main.1259/	Retrieval-Augmented Generation
+2025.emnlp	Rail	Memory OS of AI Agent	https://aclanthology.org/2025.emnlp-main.1318/	Memory OS of AI Agent
+2025.emnlp	Rail	Conflict-Aware Soft Prompting for Retrieval-Augmented Generation	https://aclanthology.org/2025.emnlp-main.1371/	Retrieval-Augmented Generation
+2025.emnlp	Rail	RAG+: Enhancing Retrieval-Augmented Generation with Application-Aware Reasoning	https://aclanthology.org/2025.emnlp-main.1630/	Retrieval-Augmented Generation
+2025.emnlp	Rail	Stronger Baselines for Retrieval-Augmented Generation with Long-Context Language Models	https://aclanthology.org/2025.emnlp-main.1656/	Retrieval-Augmented Generation
+2025.emnlp	Rail	OG-RAG: Ontology-grounded retrieval-augmented generation for large language models	https://aclanthology.org/2025.emnlp-main.1674/	retrieval-augmented generation
+2025.emnlp	Rail	Retrieval-Augmented Generation with Estimation of Source Reliability	https://aclanthology.org/2025.emnlp-main.1738/	Retrieval-Augmented Generation
+2025.emnlp	Rail	D-RAG: Differentiable Retrieval-Augmented Generation for Knowledge Graph Question Answering	https://aclanthology.org/2025.emnlp-main.1793/	Retrieval-Augmented Generation
+2026.acl	Rail	FastV-RAG: Towards Fast and Fine-Grained Video QA with Retrieval-Augmented Generation	https://aclanthology.org/2026.acl-long.38/	Retrieval-Augmented Generation
+2026.acl	Rail	MemSearch-o1: Empowering Large Language Models with Reasoning-Aligned Memory Growth in Agentic Search	https://aclanthology.org/2026.acl-long.41/	Memory Growth in Agent
+2026.acl	Rail	UniversalRAG: Retrieval-Augmented Generation over Corpora of Diverse Modalities and Granularities	https://aclanthology.org/2026.acl-long.177/	Retrieval-Augmented Generation
+2026.acl	Rail	Disco-RAG: Discourse-Aware Retrieval-Augmented Generation	https://aclanthology.org/2026.acl-long.189/	Retrieval-Augmented Generation
+2026.acl	Rail	Guaranteeing Knowledge Integration with Joint Decoding for Retrieval-Augmented Generation	https://aclanthology.org/2026.acl-long.192/	Retrieval-Augmented Generation
+2026.acl	Rail	Scaling Beyond Context: A Survey of Multimodal Retrieval-Augmented Generation for Document Understanding	https://aclanthology.org/2026.acl-long.204/	Retrieval-Augmented Generation
+2026.acl	Rail	Open Schrödinger’s Closed Box: Identifying Retrieval Augmented Generation in API-Accessible Large Language Model Services	https://aclanthology.org/2026.acl-long.208/	Retrieval Augmented Generation
+2026.acl	Rail	LogicPoison: Logical Attacks on Graph Retrieval-Augmented Generation	https://aclanthology.org/2026.acl-long.252/	Retrieval-Augmented Generation
+2026.acl	Rail	Compete to Complete: Co-opetition Adversarial Learning for Retrieval-Augmented Generation	https://aclanthology.org/2026.acl-long.258/	Retrieval-Augmented Generation
+2026.acl	Rail	Dual-Cluster Memory Agent: Resolving Multi-Paradigm Ambiguity in Optimization Problem Solving	https://aclanthology.org/2026.acl-long.266/	Memory Agent
+2026.acl	Rail	Don’t Be Misled by Style: A Style-Adaptive Reranker for Capturing Effective Knowledge in Retrieval-Augmented Generation	https://aclanthology.org/2026.acl-long.302/	Retrieval-Augmented Generation
+2026.acl	Rail	STEM: Structure-Tracing Evidence Mining for Knowledge Graphs-Driven Retrieval-Augmented Generation	https://aclanthology.org/2026.acl-long.329/	Retrieval-Augmented Generation
+2026.acl	Rail	Mem2ActBench: A Benchmark for Evaluating Long-Term Memory Utilization in Task-Oriented Autonomous Agents	https://aclanthology.org/2026.acl-long.370/	Long-Term Memory
+2026.acl	Bridge	Tracing the Roots: A Multi-Agent Framework for Uncovering Data Lineage in Post-Training LLMs	https://aclanthology.org/2026.acl-long.435/	Data Lineage
+2026.acl	Rail	OCR-Memory: Optical Context Retrieval for Long-Horizon Agent Memory	https://aclanthology.org/2026.acl-long.474/	Agent Memory
+2026.acl	Rail	Lightweight LLM Agent Memory with Small Language Models	https://aclanthology.org/2026.acl-long.588/	Agent Memory
+2026.acl	Rail	Reinforced Informativeness Optimization for Long-Form Retrieval-Augmented Generation	https://aclanthology.org/2026.acl-long.612/	Retrieval-Augmented Generation
+2026.acl	Rail	Inside Out: Evolving User-Centric Core Memory Trees for Long-Term Personalized Dialogue Systems	https://aclanthology.org/2026.acl-long.614/	Memory Trees for Long-Term
+2026.acl	Rail	HeLa-Mem: Hebbian Learning and Associative Memory for LLM Agents	https://aclanthology.org/2026.acl-long.625/	Memory for LLM Agents
+2026.acl	Rail	SARA: Selective and Adaptive Retrieval-augmented Generation with Context Compression	https://aclanthology.org/2026.acl-long.661/	Retrieval-augmented Generation | Context Compression
+2026.acl	Rail	Bridging the Memorization-Utilization Gap: Near-Lossless Context Compression via Reinforcement Learning	https://aclanthology.org/2026.acl-long.682/	Context Compression
+2026.acl	Rail	ViDoRe V3: A Comprehensive Evaluation of Retrieval Augmented Generation in Complex Real-World Scenarios	https://aclanthology.org/2026.acl-long.755/	Retrieval Augmented Generation
+2026.acl	Bridge	Analyzing and Internalizing Complex Policy Documents for LLM Agents	https://aclanthology.org/2026.acl-long.767/	Policy Documents
+2026.acl	Rail	LCR-RAG: Enhancing Logical Consistency in Retrieval-Augmented Generation via Neuro-symbolic Reinforcement Learning	https://aclanthology.org/2026.acl-long.814/	Retrieval-Augmented Generation
+2026.acl	Rail	Knowledge Poisoning Attacks on Medical Multi-Modal Retrieval-Augmented Generation	https://aclanthology.org/2026.acl-long.892/	Retrieval-Augmented Generation
+2026.acl	Rail	HiGoE: Hierarchical Graph of Evidence to Enhance Retrieval-Augmented Generation for Long-context Summarization	https://aclanthology.org/2026.acl-long.902/	Retrieval-Augmented Generation
+2026.acl	Rail	R^3AG: Retriever Routing for Retrieval-Augmented Generation	https://aclanthology.org/2026.acl-long.939/	Retrieval-Augmented Generation
+2026.acl	Rail	ClusterRAG: Cluster-Based Collaborative Filtering for Personalized Retrieval-Augmented Generation	https://aclanthology.org/2026.acl-long.940/	Retrieval-Augmented Generation
+2026.acl	Rail	Beyond the Context Window: Scaling Agentic RL via End-to-end Optimized Context Compression	https://aclanthology.org/2026.acl-long.966/	Context Compression
+2026.acl	Rail	Agentic Memory: Learning Unified Long-Term and Short-Term Memory Management for Large Language Model Agents	https://aclanthology.org/2026.acl-long.981/	Memory: Learning Unified Long-Term
+2026.acl	Bridge	AutoReproduce: Automatic AI Experiment Reproduction with Paper Lineage	https://aclanthology.org/2026.acl-long.1001/	Lineage
+2026.acl	Rail	Efficient Prior-Guided Reasoning for Robust Retrieval-Augmented Generation under Conflicts	https://aclanthology.org/2026.acl-long.1013/	Retrieval-Augmented Generation
+2026.acl	Rail	SEARL: Joint Optimization of Policy and Tool Graph Memory for Self-Evolving Agents	https://aclanthology.org/2026.acl-long.1125/	Memory for Self-Evolving Agents
+2026.acl	Rail	Chart-MRAG: Benchmarking Multimodal Retrieval Augmented Generation on Chart-based Documents	https://aclanthology.org/2026.acl-long.1164/	Retrieval Augmented Generation
+2026.acl	Rail	Stable-RAG: Mitigating Retrieval-Permutation-Induced Hallucinations in Retrieval-Augmented Generation	https://aclanthology.org/2026.acl-long.1188/	Retrieval-Augmented Generation
+2026.acl	Rail	Think Parallax: Solving Multi-Hop Problems via Multi-View Knowledge-Graph-Based Retrieval-Augmented Generation	https://aclanthology.org/2026.acl-long.1226/	Retrieval-Augmented Generation
+2026.acl	Rail	Attention Weights as an Indicator: Analyzing and Improving Document Utilization in Retrieval-Augmented Generation	https://aclanthology.org/2026.acl-long.1245/	Retrieval-Augmented Generation
+2026.acl	Rail	MemBuilder: Reinforcing LLMs for Long-Term Memory Construction via Attributed Dense Rewards	https://aclanthology.org/2026.acl-long.1284/	Long-Term Memory
+2026.acl	Rail	Conflict-Aware Memory for Embodied Agents: Enhancing Vector Data Quality via Detection Rules	https://aclanthology.org/2026.acl-long.1306/	Memory for Embodied Agents
+2026.acl	Rail	GMSA: Enhancing Context Compression via Group Merging and Layer Semantic Alignment	https://aclanthology.org/2026.acl-long.1324/	Context Compression
+2026.acl	Rail	HiChunk: Evaluating and Enhancing Retrieval Augmented Generation with Hierarchical Chunking	https://aclanthology.org/2026.acl-long.1372/	Retrieval Augmented Generation
+2026.acl	Rail	Beyond Explicit Refusals: Soft-Failure Attacks on Retrieval-Augmented Generation	https://aclanthology.org/2026.acl-long.1397/	Retrieval-Augmented Generation
+2026.acl	Rail	LLM-Generated Text May Harm Your Retrieval! A Robust Detection Strategy for Retrieval-Augmented Generation	https://aclanthology.org/2026.acl-long.1475/	Retrieval-Augmented Generation
+2026.acl	Rail	CloneMem: Benchmarking Long-Term Memory for AI Clones	https://aclanthology.org/2026.acl-long.1549/	Long-Term Memory
+2026.acl	Rail	IterCOMP: Reasoning-aware Adaptive Prompt Compression for Multi-hop Question Answering	https://aclanthology.org/2026.acl-long.1559/	Prompt Compression
+2026.acl	Rail	GAM: Hierarchical Graph-based Agentic Memory for LLM Agents	https://aclanthology.org/2026.acl-long.1600/	Memory for LLM Agents
+2026.acl	Rail	Utility-Oriented Visual Evidence Selection for Multimodal Retrieval-Augmented Generation	https://aclanthology.org/2026.acl-long.1620/	Retrieval-Augmented Generation
+2026.acl	Rail	HyperMem: Hypergraph Memory for Long-Term Conversations	https://aclanthology.org/2026.acl-long.1627/	Memory for Long-Term
+2026.acl	Rail	Attn-GS: Attention-Guided Context Compression for Efficient Personalized LLMs	https://aclanthology.org/2026.acl-long.1663/	Context Compression
+2026.acl	Rail	Beyond Markovian Forgetfulness: Episodic Memory for Reasoning-Intensive Retrieval	https://aclanthology.org/2026.acl-long.1728/	Episodic Memory
+2026.acl	Rail	LegalGraphRAG: Multi-Agent Graph Retrieval-Augmented Generation for Reliable Legal Reasoning	https://aclanthology.org/2026.acl-long.1738/	Retrieval-Augmented Generation
+2026.acl	Rail	Structure Guided Retrieval-Augmented Generation for Factual Queries	https://aclanthology.org/2026.acl-long.1873/	Retrieval-Augmented Generation
+2026.acl	Rail	Mem-Gallery: Benchmarking Multimodal Long-Term Conversational Memory for MLLM Agents	https://aclanthology.org/2026.acl-long.1892/	Conversational Memory
+2026.acl	Rail	MolMem: Memory-Augmented Agentic Reinforcement Learning for Sample-Efficient Molecular Optimization	https://aclanthology.org/2026.acl-long.2024/	Memory-Augmented Agent
+2026.acl	Rail	MemRec: Collaborative Memory-Augmented Agentic Recommender System	https://aclanthology.org/2026.acl-long.2061/	Memory-Augmented Agent
+2026.acl	Bridge	COMPASS: A Framework for Evaluating Organization-Specific Policy Alignment in LLMs	https://aclanthology.org/2026.acl-long.2139/	Organization-Specific | Policy Alignment
+2026.acl	Rail	MegaRAG: Multimodal Knowledge Graph-Based Retrieval Augmented Generation	https://aclanthology.org/2026.acl-long.2218/	Retrieval Augmented Generation
+2026.acl	Rail	Constructing coherent spatial memory in LLM agents through graph rectification	https://aclanthology.org/2026.acl-long.2222/	memory in LLM agents
+2026.acl	Rail	Improving Retrieval-Augmented Generation without Taxonomy-based Error Categorization	https://aclanthology.org/2026.acl-short.14/	Retrieval-Augmented Generation
+2026.emnlp	Rail	Retrieval-Augmented Generation with Retrieval-optimized TRA Structure	https://aclanthology.org/2026.emnlp-main.118/	Retrieval-Augmented Generation
+2026.emnlp	Rail	MultiSessionCollab: Learning User Preferences with Memory to Improve Long-Term Collaboration	https://aclanthology.org/2026.emnlp-main.124/	Memory to Improve Long-Term
+2026.emnlp	Bridge	DebugLM: Learning Traceable Training Data Provenance for LLMs	https://aclanthology.org/2026.emnlp-main.182/	Data Provenance
+2026.emnlp	Rail	HaluMem: Evaluating Hallucinations in Memory Systems of Agents	https://aclanthology.org/2026.emnlp-main.220/	Memory Systems of Agents
+2026.emnlp	Bridge	Beyond Single-Policy: Evaluating Composed Organization-Specific Policy Alignment in LLM Chatbots	https://aclanthology.org/2026.emnlp-main.254/	Organization-Specific | Policy Alignment
+2026.emnlp	Rail	Validity Is Not Visibility: A Lifecycle FSM for Agent Memory	https://aclanthology.org/2026.emnlp-main.260/	Agent Memory
+2026.emnlp	Bridge	SkillsVote: Lifecycle Governance of Agent Skills from Collection, Recommendation to Evolution	https://aclanthology.org/2026.emnlp-main.281/	Governance
+2026.emnlp	Rail	ContextPilot: Teaching Agents for Proactive Context Management via Fine-grained RL	https://aclanthology.org/2026.emnlp-main.299/	Context Management
+2026.emnlp	Rail	Loong: A Human-Like Long Document Translation Agent with Observe-and-Act Adaptive Context Selection	https://aclanthology.org/2026.emnlp-main.329/	Context Selection
+2026.emnlp	Rail	Not All or None: Dynamic Construction of Target-aware Memory Graph for Conversational Stance Detection	https://aclanthology.org/2026.emnlp-main.351/	Memory Graph for Conversational
+2026.emnlp	Rail	Cross-Decoder Retargeting of Soft Compressor for Long-Context Compression	https://aclanthology.org/2026.emnlp-main.373/	Context Compression
+2026.emnlp	Rail	Doc-REFRAG: Rethinking Multimodal Document Retrieval-Augmented Generation	https://aclanthology.org/2026.emnlp-main.377/	Retrieval-Augmented Generation
+2026.emnlp	Bridge	MemGuard: Persisting Verifier Signals for LLM-Agent Memory Governance	https://aclanthology.org/2026.emnlp-main.423/	Governance
+2026.emnlp	Rail	MemGuard: Persisting Verifier Signals for LLM-Agent Memory Governance	https://aclanthology.org/2026.emnlp-main.423/	Agent Memory
+2026.emnlp	Rail	LatentMem: Customizing Latent Memory for Multi-Agent Systems	https://aclanthology.org/2026.emnlp-main.457/	Memory for Multi-Agent
+2026.emnlp	Rail	RAGSentinel: Certifiable Geometric Consensus for Robust Retrieval-Augmented Generation	https://aclanthology.org/2026.emnlp-main.546/	Retrieval-Augmented Generation
+2026.emnlp	Rail	MemoryForge: Synthesize Lifelong Memory for Human-Like LLM Agents	https://aclanthology.org/2026.emnlp-main.565/	Lifelong Memory
+2026.emnlp	Bridge	HELM: Steering Long-Horizon Agents with Learned Hierarchical Memory and Epistemic Governance	https://aclanthology.org/2026.emnlp-main.721/	Governance
+2026.emnlp	Rail	CODE: A Contradiction-Based Overthinking Attack Framework for Prolonging Retrieval-Augmented Generation	https://aclanthology.org/2026.emnlp-main.917/	Retrieval-Augmented Generation
+2026.emnlp	Bridge	SOPBench: Evaluating Language Agents at Following Standard Operating Procedures and Constraints	https://aclanthology.org/2026.emnlp-main.936/	Standard Operating Procedure
+2026.emnlp	Rail	From Retrieval to Reconstruction: Constructing Evolvable Cognitive Memory for Long-term Dialogue	https://aclanthology.org/2026.emnlp-main.1014/	Memory for Long-term
+2026.emnlp	Rail	E2E-VisRAG: End-to-End Visual Retrieval-Augmented Generation with Differentiable Retrieval	https://aclanthology.org/2026.emnlp-main.1030/	Retrieval-Augmented Generation
+2026.emnlp	Rail	TSHMem: A Temporal-Semantic Hierarchical Memory Graph for Long-Term Conversational Agents	https://aclanthology.org/2026.emnlp-main.1034/	Memory Graph for Long-Term
+2026.emnlp	Rail	Concise and Sufficient Sub-Sentence Citations for Retrieval-Augmented Generation	https://aclanthology.org/2026.emnlp-main.1082/	Retrieval-Augmented Generation
+2026.emnlp	Rail	CoreMem: Riemannian Retrieval and Fisher-Guided Distillation for Long-Term Memory in Dialogue Agents	https://aclanthology.org/2026.emnlp-main.1098/	Long-Term Memory
+2026.emnlp	Rail	Where to Look and What to Use: Retrieve–Localize–Generate for Long-Term Conversational Memory Question Answering	https://aclanthology.org/2026.emnlp-main.1211/	Conversational Memory
+2026.emnlp	Bridge	Q-CAT: A Non-Parametric Query Filtering System for Prohibited Content in Dynamic Enterprise Environments	https://aclanthology.org/2026.emnlp-main.1221/	Enterprise
+2026.emnlp	Rail	Learning to Remember: End-to-End Training of Memory Agents for Long-Context Reasoning	https://aclanthology.org/2026.emnlp-main.1299/	Memory Agents
+2026.emnlp	Rail	Beyond Static Grounding: Behavioral Contracts for Trustworthy Retrieval-Augmented Generation	https://aclanthology.org/2026.emnlp-main.1494/	Retrieval-Augmented Generation
+2026.emnlp	Rail	Learning What to Share and What to Personalize: Hierarchical Strategy Co-Evolution for Agent Memory	https://aclanthology.org/2026.emnlp-main.1544/	Agent Memory
+2026.emnlp	Rail	Reconstructing the Right Episode: Evaluating Interleaved Conversational Memory Beyond Long Context	https://aclanthology.org/2026.emnlp-main.1550/	Conversational Memory
+2026.emnlp	Rail	Mindscape-Aware Retrieval Augmented Generation for Improved Long Context Understanding	https://aclanthology.org/2026.emnlp-main.1594/	Retrieval Augmented Generation
+2026.emnlp	Rail	UTILMEM: Benchmarking Evidence Utilization in Long-Term Conversational Memory	https://aclanthology.org/2026.emnlp-main.1639/	Conversational Memory
+2026.emnlp	Rail	Counter with Evidence! A Multi-Agent Memory Efficient Reasoning Framework for Hate Category Informed Counterspeech Generation	https://aclanthology.org/2026.emnlp-main.1647/	Agent Memory
+2026.emnlp	Rail	ProactiveEngine: Proactive Learning with Lifelong Memory via World Models	https://aclanthology.org/2026.emnlp-main.1652/	Lifelong Memory
+2026.emnlp	Rail	PRO-Step: Step-level Process Reward Optimization for Retrieval-Augmented Generation	https://aclanthology.org/2026.emnlp-main.1667/	Retrieval-Augmented Generation
+2026.emnlp	Rail	SALT: Salience-Aware Lexical Trie for Long-Context Compression	https://aclanthology.org/2026.emnlp-main.1723/	Context Compression
+2026.emnlp	Rail	Seeing Through the MiRAGE: Evaluating Multimodal Retrieval Augmented Generation	https://aclanthology.org/2026.emnlp-main.1765/	Retrieval Augmented Generation
+2026.emnlp	Rail	SPARC-RAG: Adaptive Sequential–Parallel Scaling with Context Management for Retrieval-Augmented Generation	https://aclanthology.org/2026.emnlp-main.1865/	Context Management | Retrieval-Augmented Generation
+2026.emnlp	Rail	What Makes Agent Memory Useful for Reliable Unanswerable Question Handling?	https://aclanthology.org/2026.emnlp-main.1886/	Agent Memory
+2026.emnlp	Bridge	X^3-OPD: Distilling Reasoning into Large Audio-Language Models via On-Policy Alignment	https://aclanthology.org/2026.emnlp-main.1917/	Policy Alignment
+2026.emnlp	Rail	No Training, No Architecture Change: Per-Cell Warm-Up Calibration for LLM Agent Memory	https://aclanthology.org/2026.emnlp-main.1957/	Agent Memory
+2026.emnlp	Rail	Learning to Retrieve: Dual-Level Long-Term Memory for Text-to-SQL Agents	https://aclanthology.org/2026.emnlp-main.1986/	Long-Term Memory
+2026.emnlp	Rail	TAME: A Trustworthy Test-Time Evolution of Agent Memory with Systematic Benchmarking	https://aclanthology.org/2026.emnlp-main.2100/	Agent Memory
+2026.emnlp	Rail	SCoNE : Selective Context-aware Neuron Editing for Robust Retrieval-Augmented Generation	https://aclanthology.org/2026.emnlp-main.2126/	Retrieval-Augmented Generation
+2026.emnlp	Rail	HEAR-RAG: A Hypergraph-Based Evidence-Aware Retrieval-Augmented Generation Framework for Multi-Hop Question Answering	https://aclanthology.org/2026.emnlp-main.2210/	Retrieval-Augmented Generation
+2026.emnlp	Bridge	A Survey on Long-Term Memory Security in LLM Agents: Attacks, Defenses, and Governance Across the Memory Lifecycle	https://aclanthology.org/2026.emnlp-main.2296/	Governance
+2026.emnlp	Rail	A Survey on Long-Term Memory Security in LLM Agents: Attacks, Defenses, and Governance Across the Memory Lifecycle	https://aclanthology.org/2026.emnlp-main.2296/	Long-Term Memory
+2026.emnlp	Bridge	TimelineAgent: An LLM-based Framework for Query-Centric Event Timeline Extraction Across Multiple Documents	https://aclanthology.org/2026.emnlp-main.2328/	lineAge
+2026.emnlp	Bridge	Discourse-Aware Policy Analysis with Argumentation: A Hybrid LLM–Symbolic Framework for Disaster Governance	https://aclanthology.org/2026.emnlp-main.2356/	Governance
+2026.emnlp	Rail	KidnapRAG: A Black-Box Attack for Hijacking Reasoning in Agentic Retrieval-Augmented Generation Systems	https://aclanthology.org/2026.emnlp-main.2359/	Retrieval-Augmented Generation
+2026.emnlp	Rail	AtomMem: Building Simple and Effective Memory System for LLM Agents via Atomic Facts	https://aclanthology.org/2026.emnlp-main.2387/	Memory System for LLM Agents
+2026.emnlp	Rail	Context Compression for LLM Agents: A Survey of Methods, Failure Modes, and Evaluation	https://aclanthology.org/2026.emnlp-main.2396/	Context Compression
+2026.emnlp	Rail	Beyond Epistemic Collapse: Disagreement-Aware Scientific Retrieval-Augmented Generation	https://aclanthology.org/2026.emnlp-main.2421/	Retrieval-Augmented Generation
+2026.emnlp	Rail	Probing Stability–Plasticity Tradeoffs in Agent Memory through Cognitive Experimental Paradigms	https://aclanthology.org/2026.emnlp-main.2473/	Agent Memory
+2026.emnlp	Rail	MemoryRewardBench: Benchmarking Reward Models for Long-Term Memory Management in Large Language Models	https://aclanthology.org/2026.emnlp-main.2574/	Long-Term Memory
+2026.emnlp	Rail	SciRerankBench: Benchmarking Rerankers Towards Scientific Retrieval-Augmented Generation with LLMs	https://aclanthology.org/2026.emnlp-main.2613/	Retrieval-Augmented Generation
+2026.emnlp	Rail	Membrane: A Self-Evolving Contrastive Safety Memory for LLM Agent Defense	https://aclanthology.org/2026.emnlp-main.2651/	Memory for LLM Agent
+PVLDB-v9	Bridge	Titian: Data Provenance Support in Spark	https://vldb.org/pvldb/vol9/p216-interlandi.pdf	Data Provenance
+PVLDB-v10	Bridge	Colt: Concept Lineage Tool for Data Flow Metadata Capture and Analysis	https://vldb.org/pvldb/vol10/p1790-aggour.pdf	Lineage
+PVLDB-v11	Bridge	Smoke: Fine-grained Lineage at Interactive Speed	https://vldb.org/pvldb/vol11/p719-psallidas.pdf	Lineage
+PVLDB-v11	Bridge	FusionInsight LibrA: Huawei's Enterprise Cloud Data Analytics Platform	https://vldb.org/pvldb/vol11/p1822-cai.pdf	Enterprise
+PVLDB-v12	Bridge	Fine-Grained, Secure and Efficient Data Provenance on Blockchain Systems	https://vldb.org/pvldb/vol12/p975-ruan.pdf	Data Provenance
+PVLDB-v12	Bridge	A Query System for Efficiently Investigating Complex Attack Behaviors for Enterprise Security	https://vldb.org/pvldb/vol12/p1802-gao.pdf	Enterprise
+PVLDB-v12	Bridge	SAP HANA goes private - From Privacy Research to Privacy Aware Enterprise Analytics	https://vldb.org/pvldb/vol12/p1998-kessler.pdf	Enterprise
+PVLDB-v13	Bridge	Table Extraction and Understanding for Scientific and Enterprise Applications	https://www.vldb.org/pvldb/vol13/p3433-burdick.pdf	Enterprise
+PVLDB-v14	Bridge	Fine-Grained Lineage for Safer Notebook Interactions	https://www.vldb.org/pvldb/vol14/p1093-macke.pdf	Lineage
+PVLDB-v14	Bridge	Software-Defined Data Protection: Low Overhead Policy Compliance at the Storage Layer is Within Reach!	https://www.vldb.org/pvldb/vol14/p1167-istvan.pdf	Policy Compliance
+PVLDB-v14	Bridge	A Demonstration of Relic: A System for REtrospective Lineage  InferenCe of Data Workflows	https://www.vldb.org/pvldb/vol14/p2795-rehman.pdf	Lineage
+PVLDB-v14	Bridge	Tanium Reveal: A Federated Search Engine for Querying Unstructured File Data on Large Enterprise Networks	https://www.vldb.org/pvldb/vol14/p3096-stoddard.pdf	Enterprise
+PVLDB-v15	Bridge	Qanaat: A Scalable Multi-Enterprise Permissioned Blockchain System with Confidentiality Guarantees	https://www.vldb.org/pvldb/vol15/p2839-amiri.pdf	Enterprise
+PVLDB-v15	Bridge	DPDS: Assisting Data Science with Data Provenance	https://www.vldb.org/pvldb/vol15/p3614-torlone.pdf	Data Provenance
+PVLDB-v16	Bridge	Explaining Dataset Changes for Semantic Data Versioning with Explain-Da-V	https://www.vldb.org/pvldb/vol16/p1587-shraga.pdf	Data Versioning
+PVLDB-v16	Bridge	Microsoft Purview: A System for Central Governance of Data	https://www.vldb.org/pvldb/vol16/p3624-kaushik.pdf	Governance
+PVLDB-v17	Bridge	Automating the Enterprise with Foundation Models	https://www.vldb.org/pvldb/vol17/p2805-wornow.pdf	Enterprise
+PVLDB-v17	Bridge	KGFabric: A Scalable Knowledge Graph Warehouse for Enterprise Data Interconnection	https://www.vldb.org/pvldb/vol17/p3841-yi.pdf	Enterprise
+PVLDB-v18	Rail	LEGO-GraphRAG: Modularizing Graph-based Retrieval-Augmented Generation for Design Space Exploration	https://www.vldb.org/pvldb/vol18/p3269-cao.pdf	Retrieval-Augmented Generation
+PVLDB-v18	Rail	SagaLLM: Context Management, Validation, and Transaction Guarantees for Multi-Agent LLM Planning	https://www.vldb.org/pvldb/vol18/p4874-chang.pdf	Context Management
+PVLDB-v19	Bridge	Unveiling Challenges for LLMs in Enterprise Data Engineering	https://www.vldb.org/pvldb/vol19/p196-bodensohn.pdf	Enterprise
+PVLDB-v19	Rail	QA-GraphRAG: Query-Adaptive Plug-and-Play Retrieval Integration for Graph-based Retrieval-Augmented Generation	https://www.vldb.org/pvldb/vol19/p2224-sheng.pdf	Retrieval-Augmented Generation
+PVLDB-v19	Rail	BookRAG: A Hierarchical Structure-aware Index-based Approach for Retrieval-Augmented Generation on Complex Documents	https://www.vldb.org/pvldb/vol19/p2358-wang.pdf	Retrieval-Augmented Generation
+PVLDB-v19	Rail	MGRAG: Semantic Subgraph Matching and Graph-Aware Caching for Multimodal Retrieval-Augmented Generation	https://www.vldb.org/pvldb/vol19/p2480-wang.pdf	Retrieval-Augmented Generation
+PVLDB-v19	Rail	RAGPerf: An End-to-End Benchmarking Framework for Retrieval-Augmented Generation Systems	https://www.vldb.org/pvldb/vol19/p3689-li.pdf	Retrieval-Augmented Generation
+PVLDB-v19	Bridge	IORM: Hierarchical I/O Governance for Thousands of Consolidated Databases on Oracle Exadata	https://www.vldb.org/pvldb/vol19/p4440-chowdhury.pdf	Governance
+PVLDB-v19	Bridge	ARGO: An Interactive Data Governance System for Machine Learning via Hierarchical Reinforcement Learning	https://www.vldb.org/pvldb/vol19/p4734-hao.pdf	Governance
+PVLDB-v19	Rail	Graph-Based Retrieval-Augmented Generation: Applications, Challenges, Solutions, and Opportunities	https://www.vldb.org/pvldb/vol19/p4900-zhou.pdf	Retrieval-Augmented Generation
