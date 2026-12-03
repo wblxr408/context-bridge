@@ -10,7 +10,7 @@ import sqlite3
 from org_rules import OrgRegistry, RegistryError
 
 
-ACTIONS = frozenset({"view", "propose", "publish", "withdraw", "use", "resolve"})
+ACTIONS = frozenset({"view", "propose", "publish", "withdraw", "use", "resolve", "result", "derive"})
 PAGE = Path(__file__).with_name("org_ui.html")
 
 

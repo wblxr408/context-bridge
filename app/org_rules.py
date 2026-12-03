@@ -3,6 +3,7 @@ import argparse
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
+import heapq
 import json
 import os
 from pathlib import Path
@@ -49,11 +50,39 @@ CREATE TABLE IF NOT EXISTS events (
   member TEXT NOT NULL, at TEXT NOT NULL, detail TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS team_events ON events(team,id);
+CREATE TABLE IF NOT EXISTS results (
+  team TEXT, scope TEXT, task TEXT, result TEXT, owner TEXT NOT NULL,
+  PRIMARY KEY(team,scope,task,result)
+);
+CREATE TABLE IF NOT EXISTS derivations (
+  team TEXT, scope TEXT, parent_task TEXT, parent_result TEXT, task TEXT, result TEXT, member TEXT NOT NULL,
+  PRIMARY KEY(team,scope,parent_task,parent_result,task,result),
+  FOREIGN KEY(team,scope,parent_task,parent_result) REFERENCES results(team,scope,task,result),
+  FOREIGN KEY(team,scope,task,result) REFERENCES results(team,scope,task,result)
+);
+CREATE TABLE IF NOT EXISTS review_cases (
+  id INTEGER PRIMARY KEY, team TEXT NOT NULL, rule TEXT NOT NULL, version INTEGER NOT NULL, scope TEXT NOT NULL,
+  task TEXT NOT NULL, result TEXT NOT NULL, status TEXT NOT NULL, disposition TEXT, note TEXT, resolved_against INTEGER,
+  impact TEXT NOT NULL, owner TEXT NOT NULL, path TEXT NOT NULL,
+  UNIQUE(team,rule,version,scope,task,result),
+  FOREIGN KEY(team,rule,version) REFERENCES rules(team,rule,version),
+  FOREIGN KEY(team,scope,task,result) REFERENCES results(team,scope,task,result)
+);
+CREATE TABLE IF NOT EXISTS impact_decisions (
+  event_id INTEGER PRIMARY KEY REFERENCES events(id), review_policy TEXT NOT NULL,
+  direct_count INTEGER NOT NULL, indirect_count INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS independent_results (
+  team TEXT, rule TEXT, scope TEXT, task TEXT, result TEXT, PRIMARY KEY(team,rule,scope,task,result)
+);
+CREATE TABLE IF NOT EXISTS lineage_upgrades (name TEXT PRIMARY KEY);
 """
 
 FIELDS = {'view': (), 'propose': ('rule','scope','text','source','base'),
           'publish': ('rule','version'), 'withdraw': ('rule','version','reason'),
           'use': ('rule','version','scope','task','result'),
+          'result': ('scope','task','result'),
+          'derive': ('scope','parent_task','parent_result','task','result'),
           'resolve': ('review_id','against','disposition','note')}
 
 
@@ -65,6 +94,9 @@ def clean(value, key, limit=240):
 
 def payload(action, data):
     fields = FIELDS.get(action)
+    if action in ('publish','withdraw') and isinstance(data,dict):
+        fields=(*fields,'review_policy')
+        data={'review_policy':'historical',**data}
     if fields is None or not isinstance(data, dict) or set(data) != set(fields):
         raise RegistryError(400, 'Unknown operation or unexpected/missing fields')
     out = {}
@@ -76,6 +108,8 @@ def payload(action, data):
             out[key] = v
         else:
             out[key] = clean(v, key, 4000 if key in ('text','source','reason','note') else 240)
+    if 'review_policy' in out and out['review_policy'] not in ('historical','future_only'):
+        raise RegistryError(400,'Unknown review policy')
     return out
 
 
@@ -84,8 +118,123 @@ def digest(token):
 
 
 def audit(db, team, member, kind, rule=None, version=None, detail=''):
-    db.execute('INSERT INTO events(team,member,kind,rule,version,at,detail) VALUES(?,?,?,?,?,?,?)',
-               (team,member,kind,rule,version,datetime.now(timezone.utc).isoformat(),detail))
+    return db.execute('INSERT INTO events(team,member,kind,rule,version,at,detail) VALUES(?,?,?,?,?,?,?)',
+                      (team,member,kind,rule,version,datetime.now(timezone.utc).isoformat(),detail)).lastrowid
+
+
+def encode_path(scope, coordinates):
+    return json.dumps([{'scope':scope,'task':t,'result':r} for t,r in coordinates],
+                      ensure_ascii=False,separators=(',',':'))
+
+
+def migrate_legacy(db):
+    """Copy direct-only cases once. Keep original tables and public case IDs intact."""
+    db.execute('BEGIN IMMEDIATE')
+    if not db.execute("SELECT 1 FROM lineage_upgrades WHERE name='direct-cases'").fetchone():
+        db.execute("""INSERT OR IGNORE INTO results SELECT team,scope,task,result,member FROM uses ORDER BY rowid""")
+        old=db.execute("""SELECT r.*,u.member AS owner FROM reviews r JOIN uses u
+                          USING(team,rule,version,scope,task,result)
+                          ORDER BY r.id""")
+        for r in old:
+            db.execute("""INSERT INTO review_cases VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                       (*[r[k] for k in ('id','team','rule','version','scope','task','result','status','disposition',
+                                          'note','resolved_against')],'direct',r['owner'],
+                        encode_path(r['scope'],[(r['task'],r['result'])])))
+        # Replay legacy business decisions in their audit order. A previously severed
+        # dependency must not reappear when the first new derivation is registered.
+        active={}
+        for e in db.execute("""SELECT id,team,kind,rule,version,detail FROM events
+                               WHERE kind IN ('use','resolve','publish','withdraw') ORDER BY id"""):
+            key=(e['team'],e['rule'])
+            if e['kind'] in ('publish','withdraw'):
+                previous=active.get(key)
+                closed=db.execute('SELECT COUNT(*) FROM reviews WHERE team=? AND rule=? AND version=?',
+                                  (*key,previous)).fetchone()[0] if previous is not None else 0
+                db.execute("INSERT INTO impact_decisions VALUES(?,'historical',?,0)",(e['id'],closed))
+                active[key]=e['version'] if e['kind']=='publish' else None
+                continue
+            detail=json.loads(e['detail'])
+            task,result=(detail[:2] if e['kind']=='use' else detail[1:3])
+            scope=db.execute('SELECT scope FROM rules WHERE team=? AND rule=? AND version=?',
+                             (*key,e['version'])).fetchone()[0]
+            params=(*key,scope,task,result)
+            if e['kind']=='resolve' and detail[4]=='independent':
+                db.execute('INSERT OR IGNORE INTO independent_results VALUES(?,?,?,?,?)',params)
+            else:
+                db.execute('DELETE FROM independent_results WHERE team=? AND rule=? AND scope=? AND task=? AND result=?',params)
+        db.execute("INSERT INTO lineage_upgrades VALUES('direct-cases')")
+    db.commit()
+
+
+def register_result(db,team,member,scope,task,result):
+    return bool(db.execute('INSERT OR IGNORE INTO results VALUES(?,?,?,?,?)',
+                           (team,scope,task,result,member)).rowcount)
+
+
+def register_edge(db,team,member,role,p):
+    scope=p['scope']
+    src=(p['parent_task'],p['parent_result'])
+    dst=(p['task'],p['result'])
+    def find(key):
+        return db.execute('SELECT owner FROM results WHERE team=? AND scope=? AND task=? AND result=?',
+                          (team,scope,*key)).fetchone()
+    owner=find(dst)
+    if not owner or not find(src):
+        raise RegistryError(404,'Both results must be registered in this team and scope')
+    if owner['owner']!=member and role!='reviewer':
+        raise RegistryError(403,'Only the downstream owner or a reviewer may record this dependency')
+    # UNION rather than UNION ALL bounds traversal by distinct (task,result) endpoints.
+    cycle=db.execute("""WITH RECURSIVE reachable(task,result) AS (
+        VALUES(?,?) UNION SELECT e.task,e.result FROM derivations e JOIN reachable r
+        ON e.parent_task=r.task AND e.parent_result=r.result WHERE e.team=? AND e.scope=?
+        ) SELECT 1 FROM reachable WHERE task=? AND result=? LIMIT 1""",(*dst,team,scope,*src)).fetchone()
+    if cycle:
+        raise RegistryError(409,'A result cannot depend on itself or introduce a cycle')
+    new=bool(db.execute('INSERT OR IGNORE INTO derivations VALUES(?,?,?,?,?,?,?)',
+                        (team,scope,*src,*dst,member)).rowcount)
+    if new:
+        audit(db,team,member,'derive',detail=json.dumps(p,ensure_ascii=False))
+    return {'recorded':True,'new':new}
+
+
+def open_impacts(db,team,rule,version):
+    scope=db.execute('SELECT scope FROM rules WHERE team=? AND rule=? AND version=?',(team,rule,version)).fetchone()[0]
+    direct={(x['task'],x['result']) for x in db.execute(
+        'SELECT task,result FROM uses WHERE team=? AND rule=? AND version=?',(team,rule,version))}
+    owners={(x['task'],x['result']):x['owner'] for x in db.execute(
+        'SELECT task,result,owner FROM results WHERE team=? AND scope=?',(team,scope))}
+    blocked={(x['task'],x['result']) for x in db.execute(
+        'SELECT task,result FROM independent_results WHERE team=? AND rule=? AND scope=?',(team,rule,scope))}
+    children={}
+    for r in db.execute('SELECT parent_task,parent_result,task,result FROM derivations WHERE team=? AND scope=?',
+                        (team,scope)):
+        children.setdefault((r['parent_task'],r['parent_result']),[]).append((r['task'],r['result']))
+    # Positive costs and deterministic path tie-breaking choose one short witness per result.
+    # Confirmed indirect evidence still seeds later reviews even when its upstream review is open.
+    queue=[(1,(d,)) for d in direct if d not in blocked]
+    for r in db.execute("""SELECT path FROM review_cases WHERE team=? AND rule=? AND scope=? AND impact='indirect'
+                        AND resolved_against=? AND disposition IN ('confirmed','corrected')""",(team,rule,scope,version)):
+        path=tuple((n['task'],n['result']) for n in json.loads(r['path']))
+        if path[-1] not in blocked:
+            queue.append((len(path),path))
+    heapq.heapify(queue)
+    picked=set()
+    counts={'direct':0,'indirect':0}
+    while queue:
+        _,path=heapq.heappop(queue)
+        dst=path[-1]
+        if dst in picked or dst in blocked:
+            continue
+        picked.add(dst)
+        kind='direct' if dst in direct else 'indirect'
+        db.execute("""INSERT INTO review_cases(team,rule,version,scope,task,result,status,impact,owner,path)
+                   VALUES(?,?,?,?,?,?,'open',?,?,?)""",
+                   (team,rule,version,scope,*dst,kind,owners[dst],encode_path(scope,path)))
+        counts[kind]+=1
+        for dest in children.get(dst,()):
+            if dest not in picked and dest not in blocked:
+                heapq.heappush(queue,(len(path)+1,(*path,dest)))
+    return counts['direct'],counts['indirect']
 
 
 class OrgRegistry:
@@ -95,8 +244,11 @@ class OrgRegistry:
         fd = os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600)
         os.close(fd)
         db = sqlite3.connect(self.path, timeout=10)
+        db.row_factory=sqlite3.Row
         try:
+            db.execute('PRAGMA foreign_keys=ON')
             db.executescript(SCHEMA)
+            migrate_legacy(db)
         finally:
             db.close()
 
@@ -168,19 +320,29 @@ class OrgRegistry:
         uses=db.execute("""SELECT rule,version,scope,task,result,member FROM uses
                         WHERE team=? AND scope=? AND member=? ORDER BY task,result""",(team,scope,member))
         return {'team':team,'member':member,'role':'agent','scope':scope,'sponsor':grant['sponsor'],
-                'rules':[dict(r) for r in rules],'uses':[dict(r) for r in uses],'events':[],'reviews':[]}
+                'rules':[dict(r) for r in rules],'uses':[dict(r) for r in uses],'events':[],'reviews':[],
+                'results':[],'derivations':[]}
 
     @staticmethod
     def _view(db, team, member, role):
         def rows(sql):
             return [dict(row) for row in db.execute(sql,(team,))]
+        reviews=rows("""SELECT r.id,r.rule,r.version,r.scope,r.task,r.result,r.status,r.disposition,r.note,
+                     r.resolved_against,r.impact,r.owner,r.path,COALESCE(a.version,0) AS against
+                     FROM review_cases r LEFT JOIN rules a ON a.team=r.team AND a.rule=r.rule AND a.status='active'
+                     WHERE r.team=? ORDER BY r.id DESC""")
+        for item in reviews:
+            item['path']=json.loads(item['path'])
         return {'team':team,'member':member,'role':role,
                 'rules':rows('SELECT rule,version,base,scope,text,source,author,status FROM rules WHERE team=? ORDER BY rule,version DESC'),
                 'uses':rows('SELECT rule,version,scope,task,result,member FROM uses WHERE team=? ORDER BY rule,version,task,result'),
-                'reviews':rows("""SELECT r.id,r.rule,r.version,r.scope,r.task,r.result,r.status,r.disposition,r.note,r.resolved_against,
-                           COALESCE(a.version,0) AS against FROM reviews r LEFT JOIN rules a ON a.team=r.team AND a.rule=r.rule
-                           AND a.status='active' WHERE r.team=? ORDER BY r.id DESC"""),
-                'events':rows('SELECT id,kind,rule,version,member,at,detail FROM events WHERE team=? ORDER BY id DESC')}
+                'reviews':reviews,
+                'results':rows('SELECT scope,task,result,owner FROM results WHERE team=? ORDER BY scope,task,result'),
+                'derivations':rows("""SELECT scope,parent_task,parent_result,task,result,member FROM derivations
+                                    WHERE team=? ORDER BY scope,parent_task,parent_result,task,result"""),
+                'events':rows("""SELECT e.id,e.kind,e.rule,e.version,e.member,e.at,e.detail,d.review_policy,
+                              d.direct_count,d.indirect_count FROM events e LEFT JOIN impact_decisions d
+                              ON d.event_id=e.id WHERE e.team=? ORDER BY e.id DESC""")}
 
     def execute(self, token, action, data):
         if not isinstance(token,str) or not (1 <= len(token) <= 256):
@@ -203,6 +365,13 @@ class OrgRegistry:
                     raise RegistryError(403,'Agent grant only permits use within its assigned scope')
             if action=='view':
                 return self._view(db,team,member,role)
+            if action=='result':
+                added=register_result(db,team,member,p['scope'],p['task'],p['result'])
+                if added:
+                    audit(db,team,member,'result',detail=json.dumps(p,ensure_ascii=False))
+                return {'recorded':True,'new':added}
+            if action=='derive':
+                return register_edge(db,team,member,role,p)
             if action=='resolve':
                 return self._resolve(db,team,member,role,p)
             rule=p['rule']
@@ -230,9 +399,17 @@ class OrgRegistry:
             if action=='use':
                 if row['status']!='active' or p['scope']!=row['scope']:
                     raise RegistryError(409,'Only the active rule in its declared scope can be used')
+                result_key=(team,p['scope'],p['task'],p['result'])
+                register_result(db,team,member,*result_key[1:])
+                owner=db.execute('SELECT owner FROM results WHERE team=? AND scope=? AND task=? AND result=?',
+                                 result_key).fetchone()[0]
+                if owner!=member and role!='reviewer':
+                    raise RegistryError(403,'Only the result owner or a reviewer may register its use')
                 added=db.execute('INSERT OR IGNORE INTO uses VALUES(?,?,?,?,?,?,?)',
                                  (*vk,p['scope'],p['task'],p['result'],member)).rowcount
                 if added:
+                    db.execute('DELETE FROM independent_results WHERE team=? AND rule=? AND scope=? AND task=? AND result=?',
+                               (team,rule,*result_key[1:]))
                     audit(db,team,member,action,rule,version,json.dumps([p['task'],p['result']],ensure_ascii=False))
                 return {'recorded':True,'new':bool(added)}
             if role!='reviewer':
@@ -243,27 +420,28 @@ class OrgRegistry:
             old=active[0] if active else None
             if (action=='publish' and row['status']!='proposed') or (action=='withdraw' and old!=version):
                 raise RegistryError(409,'Version is no longer eligible')
+            policy=p['review_policy']
+            direct_count=indirect_count=0
             if old is not None:
                 db.execute("UPDATE rules SET status=? WHERE team=? AND rule=? AND version=?",
                            ('withdrawn' if action=='withdraw' else 'superseded',*key,old))
-                db.execute("""INSERT INTO reviews(team,rule,version,scope,task,result,status)
-                           SELECT team,rule,version,scope,task,result,'open' FROM uses
-                           WHERE team=? AND rule=? AND version=?""",(*key,old))
+                if policy=='historical':
+                    direct_count,indirect_count=open_impacts(db,team,rule,old)
             if action=='publish':
                 db.execute("UPDATE rules SET status='active' WHERE team=? AND rule=? AND version=?",vk)
             db.execute("UPDATE rules SET status='obsolete' WHERE team=? AND rule=? AND status='proposed'",key)
-            audit(db,team,member,action,rule,version,p.get('reason',''))
-            return {'rule':rule,'version':version,'status':'active' if action=='publish' else 'withdrawn'}
+            eid=audit(db,team,member,action,rule,version,p.get('reason',''))
+            db.execute('INSERT INTO impact_decisions VALUES(?,?,?,?)',(eid,policy,direct_count,indirect_count))
+            return {'rule':rule,'version':version,'status':'active' if action=='publish' else 'withdrawn',
+                    'review_policy':policy,'direct_count':direct_count,'indirect_count':indirect_count}
 
     @staticmethod
     def _resolve(db, team, member, role, p):
-        item=db.execute('SELECT * FROM reviews WHERE team=? AND id=?',(team,p['review_id'])).fetchone()
+        item=db.execute('SELECT * FROM review_cases WHERE team=? AND id=?',(team,p['review_id'])).fetchone()
         if not item:
             raise RegistryError(404,'Unknown review')
         key=(team,item['rule'])
-        usage=db.execute('SELECT member FROM uses WHERE team=? AND rule=? AND version=? AND task=? AND result=?',
-                         (*key,item['version'],item['task'],item['result'])).fetchone()
-        if role!='reviewer' and usage['member']!=member:
+        if role!='reviewer' and item['owner']!=member:
             raise RegistryError(403,'Only the result recorder or a reviewer may close a review')
         active=db.execute("SELECT version,scope FROM rules WHERE team=? AND rule=? AND status='active'",key).fetchone()
         now=active['version'] if active else 0
@@ -272,12 +450,18 @@ class OrgRegistry:
         disp=p['disposition']
         if disp not in ('corrected','confirmed','independent'):
             raise RegistryError(400,'Unknown disposition')
+        dependency_key=(*key,item['scope'],item['task'],item['result'])
         if disp!='independent':
             if not active or active['scope']!=item['scope']:
                 raise RegistryError(409,'A same-scope active rule is required to confirm this dependency')
-            db.execute('INSERT OR IGNORE INTO uses VALUES(?,?,?,?,?,?,?)',
-                       (*key,now,item['scope'],item['task'],item['result'],usage['member']))
-        db.execute("UPDATE reviews SET status='closed',disposition=?,note=?,resolved_against=? WHERE id=? AND team=?",
+            db.execute('DELETE FROM independent_results WHERE team=? AND rule=? AND scope=? AND task=? AND result=?',
+                       dependency_key)
+            if item['impact']=='direct':
+                db.execute('INSERT OR IGNORE INTO uses VALUES(?,?,?,?,?,?,?)',
+                           (*key,now,item['scope'],item['task'],item['result'],item['owner']))
+        else:
+            db.execute('INSERT OR IGNORE INTO independent_results VALUES(?,?,?,?,?)',dependency_key)
+        db.execute("UPDATE review_cases SET status='closed',disposition=?,note=?,resolved_against=? WHERE id=? AND team=?",
                    (disp,p['note'],now,item['id'],team))
         audit(db,team,member,'resolve',item['rule'],item['version'],
               json.dumps([item['id'],item['task'],item['result'],now,disp,p['note']],ensure_ascii=False))
