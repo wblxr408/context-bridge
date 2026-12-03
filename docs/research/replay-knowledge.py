@@ -41,7 +41,7 @@ def run():
                 called[engine]=api('author','knowledge_evaluate',dict(rule=r,version=2,engine=engine,facts={'operation':'private','exception':'approved'}))
             # The public registry owns publication and historical review, including references declared below.
             for name in ('S','T'):
-                api('author','propose',dict(rule=name,scope=scope,text='补充凭据。',source='登记人',base=0))
+                api('author','knowledge_propose',{**proposal,'rule':name,'text':'补充凭据。'})
                 api('reviewer','publish',dict(rule=name,version=1))
             groups={'alternative':[[{'rule':'S','version':1}],[{'rule':'T','version':1}]],
                     'joint':[[{'rule':'S','version':1},{'rule':'T','version':1}]],'interpretation':[[{'rule':'S','version':1,'kind':'human'}]]}

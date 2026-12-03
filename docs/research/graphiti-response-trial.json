@@ -1,0 +1,67 @@
+{
+  "upstream_model": "graph_service.dto.retrieve.SearchResults",
+  "source_commit": "736cc2a1bf96a375242c94d2642b5ecb1b1fe1e2",
+  "upstream_server_contacted": false,
+  "materials": "two synthetic Chinese originals",
+  "reads": [
+    {
+      "new_observations": 1,
+      "candidate_ids": [],
+      "group_id": "purchase-records"
+    },
+    {
+      "new_observations": 1,
+      "candidate_ids": [
+        1
+      ],
+      "group_id": "purchase-records"
+    }
+  ],
+  "repeat": {
+    "new_observations": 0,
+    "candidate_ids": [
+      1
+    ],
+    "group_id": "purchase-records"
+  },
+  "conflict": {
+    "id": 1,
+    "scope": "purchase",
+    "topic": "采购报销 · max · CNY",
+    "first_source": "purchase-1",
+    "second_source": "purchase-2",
+    "noticed_at": "2026-12-03T05:57:06.878922+00:00",
+    "status": "open",
+    "resolver": null,
+    "note": null,
+    "resolved_at": null,
+    "linked_rule": null,
+    "linked_version": null,
+    "effective_at": null,
+    "originals": [
+      {
+        "source_id": "purchase-1",
+        "quote": "采购报销上限为 500 元。",
+        "value": "500",
+        "kind": "quantity",
+        "unit": "CNY",
+        "fact_at": "2026-01-01T00:00:00+00:00",
+        "recorded_at": "2026-12-03T05:57:06.865765+00:00"
+      },
+      {
+        "source_id": "purchase-2",
+        "quote": "采购报销上限为 800 元。",
+        "value": "800",
+        "kind": "quantity",
+        "unit": "CNY",
+        "fact_at": "2026-02-01T00:00:00+00:00",
+        "recorded_at": "2026-12-03T05:57:06.878922+00:00"
+      }
+    ],
+    "graphiti_edges": [
+      "00000000-0000-0000-0000-000000000003",
+      "00000000-0000-0000-0000-000000000004"
+    ]
+  },
+  "authoritative_rules_created": 0
+}

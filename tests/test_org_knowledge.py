@@ -55,8 +55,9 @@ class KnowledgeFlows(unittest.TestCase):
             self.act('knowledge_evaluate',dict(rule='R',version=1,facts={'operation':'submit','email':'not-retained'}))
         self.assertNotIn('facts',self.act('knowledge_view',{'scope':'ops'})['decisions'][0])
     def test_withdraw_one_alternative_joint_or_uncertain_support(self):
+        self.source()
         for rule in ('A','B'):
-            self.act('propose',dict(rule=rule,scope='ops',text='Evidence.',source='team',base=0));self.pub(rule,1)
+            self.draft(rule=rule);self.pub(rule,1)
         for name,groups in [('alternative',[[{'rule':'A','version':1}],[{'rule':'B','version':1}]]),
                             ('joint',[[{'rule':'A','version':1},{'rule':'B','version':1}]]),
                             ('ambiguous',[[{'rule':'A','version':1,'kind':'human'}]])]:
@@ -68,7 +69,8 @@ class KnowledgeFlows(unittest.TestCase):
         self.assertEqual({r['result']:r['state'] for r in self.act('knowledge_view',{'scope':'ops'}).get('support_statuses',[])},
                          {'alternative':'supported','joint':'unsupported','ambiguous':'human_review'})
     def test_hidden_project_history_is_not_exposed_to_a_writer_in_another_scope(self):
-        self.act('propose',dict(rule='R',scope='secret-review',text='Secret transport plan.',source='private',base=0));self.pub('R',1)
+        self.act('knowledge_sources',dict(scope='secret-review',source_id='guide',text='Members may submit reports.',fact_at='2026-01-01T00:00:00Z'))
+        self.draft(scope='secret-review');self.pub('R',1)
         self.r.access_admin('project',team='T',scope='secret-review')
         self.source()
         with self.assertRaises(RegistryError) as denied:self.draft()
@@ -106,3 +108,25 @@ class KnowledgeFlows(unittest.TestCase):
             self.draft(evidence=[dict(id='e',source='guide',quote='All approvals are automatic.',stance='support')])
         view=self.act('knowledge_view',{'scope':'ops'})
         self.assertEqual(([r['source_id'] for r in view['sources']],view['conflicts'],view['bundles']),(['guide'],[],[]))
+    def test_replacing_a_basis_keeps_the_receipt_and_requires_project_review_for_delegated_edits(self):
+        self.source()
+        for rule in ('A','B'):
+            self.draft(rule=rule);self.pub(rule,1)
+        self.act('result',dict(scope='ops',task='deliver',result='v1'))
+        self.r.access_admin('project',team='T',scope='ops')
+        for member,level in [('writer','write'),('reader','write')]:
+            self.r.access_admin('grant',team='T',scope='ops',subject_type='member',subject=member,level=level)
+        basis=dict(scope='ops',task='deliver',result='v1',base=0,groups=[[{'rule':'A','version':1}]])
+        with self.assertRaises(RegistryError):self.act('knowledge_support',basis,self.b)
+        self.act('knowledge_support',basis)
+        self.act('knowledge_support',{**basis,'base':1,'groups':[[{'rule':'B','version':1}]]})
+        self.r.access_admin('grant',team='T',scope='ops',subject_type='member',subject='reader',level='review')
+        changed=self.act('withdraw',dict(rule='A',version=1,reason='Retired.'),self.b)
+        self.assertEqual(changed['direct_count'],0)
+        self.assertTrue(any(u['rule']=='A' and u['result']=='v1' for u in self.act('view',{})['uses']))
+        self.assertEqual(self.act('knowledge_support_status',dict(scope='ops',task='deliver',result='v1'))['state'],'supported')
+    def test_denied_and_outside_examples_do_not_replace_an_explicit_in_scope_case(self):
+        self.source()
+        with self.assertRaises(RegistryError):self.draft(cases=[
+            dict(id='denied',category='denied',facts={'operation':'private'},expect='deny',evidence='e'),
+            dict(id='out',category='out_of_scope',facts={'operation':'irrelevant'},expect='out_of_scope',evidence='e')])

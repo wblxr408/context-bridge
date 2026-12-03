@@ -29,6 +29,8 @@ window.mountOrgKnowledge = function mountOrgKnowledge(container, act) {
     policy_diff:["比较两版政策的案例判定",[rule,field("old","旧版","1","number"),field("new","新版","2","number"),field("cases","可选：独立留出案例 JSON 数组","","area")]],
     evaluate:["按当前版本判定并登记决定",[rule,ver,field("facts","业务属性 JSON（不填个人资料）",'{"operation":"submit"}',"area"),field("engine","判定器（builtin / opa，后者需主机已配置）","builtin")]],
     policy_export:["导出冻结策略的 OPA Rego、数据和入口",[rule,ver]],
+    graphiti_bind:["将已核对的 Graphiti episode 绑定到项目原文",[source,field("episode","上游 episode 的 JSON（uuid、group_id、content、valid_at、created_at）","","area")]],
+    graphiti_read:["读取现有 Graphiti 检索结果并核对引文",[field("response","上游 /search 的 JSON（含 facts 数组）","","area"),field("citations","每条边的原文引证 JSON 数组（edge、episode、quote）","","area")]],
     support:["登记成果的替代或联合依据",[task,result,base,field("groups","每行是一个替代方案，同行用 + 连接必要依据；? 表示需人审的推理","A@1 + B@1\nC@1?","area")]],
     support_status:["查看依据变动后还能否支持成果",[task,result]]
   };
@@ -59,7 +61,9 @@ window.mountOrgKnowledge = function mountOrgKnowledge(container, act) {
   send.addEventListener("click",async()=>{send.disabled=true;
     try {const op=pick.value,s=scope.value.trim();let p={};
       for(const [k,[ctrl,kind]] of Object.entries(current)){const val=ctrl.value.trim();if(val==="")continue;p[k]=kind==="number"?Number(val):val;}
-      if(["view","sources","propose","support","support_status"].includes(op))p.scope=s;
+      if(["view","sources","propose","support","support_status","graphiti_bind","graphiti_read"].includes(op))p.scope=s;
+      if(op==="graphiti_bind")p.episode=JSON.parse(p.episode);
+      if(op==="graphiti_read"){p.response=JSON.parse(p.response);p.citations=JSON.parse(p.citations);}
       if(op==="propose"){
         const x={...p};p={scope:s,rule:x.rule,base:x.base,text:x.text,source:x.source,
           evidence:[{id:"e",source:x.source,quote:x.quote,stance:"support"}],

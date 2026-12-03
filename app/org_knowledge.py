@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 import json
 import uuid
 from org_knowledge_engines import claim_lines, clashes, package, call_opa
+import org_graphiti_read
 
 SCHEMA="""
 CREATE TABLE IF NOT EXISTS kn_sources(
@@ -37,8 +38,8 @@ CREATE TABLE IF NOT EXISTS kn_support(
  owner TEXT,at TEXT,PRIMARY KEY(team,scope,task,result,revision),
  FOREIGN KEY(team,scope,task,result) REFERENCES results);
 CREATE TABLE IF NOT EXISTS kn_engines(decision_id TEXT PRIMARY KEY REFERENCES kn_decisions,engine TEXT NOT NULL);
-"""
-ACTIONS=frozenset('knowledge_propose knowledge_object knowledge_decide knowledge_sources knowledge_conflict knowledge_policy_diff knowledge_policy_export knowledge_evaluate knowledge_support knowledge_support_status knowledge_view'.split())
+"""+org_graphiti_read.SCHEMA
+ACTIONS=frozenset('knowledge_graphiti_bind knowledge_graphiti_read knowledge_propose knowledge_object knowledge_decide knowledge_sources knowledge_conflict knowledge_policy_diff knowledge_policy_export knowledge_evaluate knowledge_support knowledge_support_status knowledge_view'.split())
 OUTCOMES={'allow','deny','out_of_scope','review'}
 FACTS={'operation','kind','region','channel','clearance','exception','unit','classification','urgency','category'}
 def fail(code,msg):
@@ -180,7 +181,7 @@ def new_proposal(db,t,m,p):
         caseids.add(cid);expect=enum(c['expect'],OUTCOMES)
         if cat=='out_of_scope' and expect!='out_of_scope':fail(400,'An outside case must be expected outside scope')
         cases.append(dict(id=cid,category=cat,facts=facts(c['facts']),expect=expect,evidence=c['evidence']))
-    if not any(c['category']=='out_of_scope' for c in cases) or not any(c['category']!='out_of_scope' for c in cases):
+    if not any(c['category']=='out_of_scope' for c in cases) or not any(c['category']=='in_scope' for c in cases):
         fail(400,'Provide both an applicable case and an outside case')
     policy=policy_doc(p['policy']);amends=None;reason=None
     if ('amends' in p)!=('reason' in p):fail(400,'Amendments need the frozen parent version and reason')
@@ -277,7 +278,9 @@ def support(db,t,m,role,p,write):
     owner=row(db,'SELECT owner FROM results WHERE team=? AND scope=? AND task=? AND result=?',(t,s,task,result))['owner']
     prior=db.execute('SELECT * FROM kn_support WHERE team=? AND scope=? AND task=? AND result=? ORDER BY revision DESC LIMIT 1',(t,s,task,result)).fetchone()
     if write:
-        if owner!=m and role!='reviewer':fail(403,'Only a result owner or reviewer may declare its grounds')
+        if owner!=m:
+            if role!='reviewer':fail(403,'Only the owner or a project reviewer may declare these grounds')
+            scope_access(db,t,m,s,'review')
         cur=prior['revision'] if prior else 0
         if num(p['base'],0)!=cur:fail(409,'The support declaration has changed')
         groups=[];seen_groups=set()
@@ -300,6 +303,10 @@ def support(db,t,m,role,p,write):
             if key in seen_groups:fail(400,'Duplicate alternative')
             seen_groups.add(key);groups.append(refs)
         revision=cur+1
+        if prior:
+            removed={a['rule'] for g in json.loads(prior['groups_json']) for a in g}-{a['rule'] for g in groups for a in g}
+            for r in removed:
+                db.execute('INSERT OR IGNORE INTO independent_results VALUES(?,?,?,?,?)',(t,r,s,task,result))
         db.execute('INSERT INTO kn_support VALUES(?,?,?,?,?,?,?,?)',(t,s,task,result,revision,enc(groups),m,now()))
         ev=audit(db,t,m,'knowledge_support',detail=enc({'scope':s,'task':task,'result':result,'revision':revision}))
         db.execute('INSERT INTO org_event_scopes VALUES(?,?)',(ev,s))
@@ -333,6 +340,7 @@ def view(db,t,m,p):
     conflicts=many("SELECT id,scope,topic,first_source,second_source,noticed_at,status,resolver,note,resolved_at,linked_rule,linked_version,effective_at FROM kn_conflicts WHERE team=? AND scope=? ORDER BY id")
     for c in conflicts:
         c['originals']=[]
+        c['graphiti_edges']=org_graphiti_read.backed(db,t,s,c)
         for k in ('first_source','second_source'):
             sid=c[k];src=source_at(db,t,m,s,sid)
             claim=row(db,'SELECT quote,value,COALESCE(d.kind,\'field\') kind,d.unit FROM kn_claims LEFT JOIN kn_claim_details d USING(team,scope,source_id,topic) WHERE team=? AND scope=? AND source_id=? AND topic=?',(t,s,sid,c['topic']))
@@ -342,12 +350,15 @@ def view(db,t,m,p):
     coordinates=many('SELECT DISTINCT task,result FROM kn_support WHERE team=? AND scope=? ORDER BY task,result')
     states=[support(db,t,m,'member',dict(scope=s,**a),False) for a in coordinates]
     return {'scope':s,'bundles':bundles,'conflicts':conflicts,'support_statuses':states,
+      'graphiti_observations':many('SELECT edge,episode,source,topic,valid_at,created_at AS upstream_created_at,invalid_at,expired_at,recorded_at FROM kn_graph_observations WHERE team=? AND scope=? ORDER BY recorded_at'),
       'sources':many('SELECT source_id,body AS text,fact_at,recorded_at,recorder FROM kn_sources WHERE team=? AND scope=? ORDER BY recorded_at'),
       'objections':many('SELECT id,rule,version,member,source,quote,note,status,decider,decision_note FROM kn_objections WHERE team=? AND scope=? ORDER BY id'),
       'decisions':many("SELECT decision_id,rule,version,outcome,clause_no,at,member,COALESCE(engine,'builtin') engine FROM kn_decisions LEFT JOIN kn_engines USING(decision_id) WHERE team=? AND scope=? ORDER BY at DESC LIMIT 100"),
       'support_history':many('SELECT task,result,revision,owner,at FROM kn_support WHERE team=? AND scope=? ORDER BY task,result,revision')}
 def execute(db,team,member,role,action,data):
     if role not in ('member','reviewer'):fail(403,'Knowledge governance requires an authenticated human member')
+    if action=='knowledge_graphiti_bind':return org_graphiti_read.bind(db,team,member,role,data)
+    if action=='knowledge_graphiti_read':return org_graphiti_read.consume(db,team,member,data)
     if action=='knowledge_view':return view(db,team,member,data)
     if action=='knowledge_sources':return add_source(db,team,member,data)
     if action=='knowledge_conflict':return dispose_conflict(db,team,member,role,data)

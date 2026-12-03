@@ -1,0 +1,42 @@
+{
+  "client": "Playwright Chromium 156.0.8078.4",
+  "scope": "采购研究",
+  "task": "源自页面的原文登记及双案例提案",
+  "proposal": {
+    "rule": "采购凭证",
+    "version": 1,
+    "status": "proposed",
+    "author": "提案成员",
+    "source": "采购会议原件",
+    "evidence": [
+      {
+        "id": "e",
+        "quote": "采购人员可以提交报销凭证。",
+        "source": "采购会议原件",
+        "stance": "support"
+      }
+    ],
+    "cases": [
+      {
+        "category": "in_scope",
+        "evidence": "e",
+        "expect": "allow",
+        "facts": {
+          "operation": "submit_reimbursement"
+        },
+        "id": "normal"
+      },
+      {
+        "category": "out_of_scope",
+        "evidence": "e",
+        "expect": "out_of_scope",
+        "facts": {
+          "operation": "request_leave"
+        },
+        "id": "outside"
+      }
+    ]
+  },
+  "actors": "synthetic member; no real users",
+  "authoritative_publication_performed": false
+}
