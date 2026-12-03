@@ -1,0 +1,176 @@
+{
+  "setting": "temporary loopback HTTP; synthetic software members; no human trial",
+  "source_registration": [
+    {
+      "source_id": "minutes-A",
+      "new": true,
+      "claims": 1,
+      "conflicts_created": 0
+    },
+    {
+      "source_id": "minutes-B",
+      "new": true,
+      "claims": 1,
+      "conflicts_created": 1
+    }
+  ],
+  "proposals": [
+    {
+      "rule": "reimbursement",
+      "version": 1,
+      "status": "proposed",
+      "amends": null
+    },
+    {
+      "rule": "reimbursement",
+      "version": 2,
+      "status": "proposed",
+      "amends": 1
+    }
+  ],
+  "objection": {
+    "id": 1,
+    "status": "open"
+  },
+  "disposition": {
+    "id": 1,
+    "disposition": "incorporate"
+  },
+  "published": {
+    "rule": "reimbursement",
+    "version": 2,
+    "status": "active",
+    "review_policy": "historical",
+    "direct_count": 0,
+    "indirect_count": 0
+  },
+  "case_diff": {
+    "rule": "reimbursement",
+    "from": 1,
+    "to": 2,
+    "old": {
+      "false_allow": 0,
+      "false_deny": 1,
+      "outside_as_allowed": 0,
+      "total": 4,
+      "correct": 3
+    },
+    "new": {
+      "false_allow": 0,
+      "false_deny": 0,
+      "outside_as_allowed": 0,
+      "total": 4,
+      "correct": 4
+    },
+    "cases": [
+      {
+        "case": "purchase",
+        "expected": "allow",
+        "before": "allow",
+        "after": "allow",
+        "changed": false
+      },
+      {
+        "case": "loan",
+        "expected": "out_of_scope",
+        "before": "out_of_scope",
+        "after": "out_of_scope",
+        "changed": false
+      },
+      {
+        "case": "private",
+        "expected": "deny",
+        "before": "deny",
+        "after": "deny",
+        "changed": false
+      },
+      {
+        "case": "exception",
+        "expected": "allow",
+        "before": "deny",
+        "after": "allow",
+        "changed": true
+      }
+    ]
+  },
+  "resolved_conflict": {
+    "id": 1,
+    "disposition": "different_period",
+    "effective_at": "2026-12-03T05:39:15.775680+00:00",
+    "review_elapsed_seconds": 0.143933
+  },
+  "candidate_originals": [
+    {
+      "source_id": "minutes-A",
+      "quote": "采购报销上限为 500 元。",
+      "value": "500",
+      "kind": "quantity",
+      "unit": "CNY",
+      "fact_at": "2026-01-01T01:00:00+00:00",
+      "recorded_at": "2026-12-03T05:39:15.652988+00:00"
+    },
+    {
+      "source_id": "minutes-B",
+      "quote": "采购报销上限为 800 元。",
+      "value": "800",
+      "kind": "quantity",
+      "unit": "CNY",
+      "fact_at": "2026-02-01T01:00:00+00:00",
+      "recorded_at": "2026-12-03T05:39:15.661397+00:00"
+    }
+  ],
+  "exported_entrypoint": "data.bridge.policy.decision",
+  "decisions": {
+    "builtin": {
+      "decision_id": "07c779c8c6844360825a1d60c07f063f",
+      "rule": "reimbursement",
+      "version": 2,
+      "outcome": "allow",
+      "clause_no": 1,
+      "engine": "builtin"
+    },
+    "opa": {
+      "decision_id": "97d8fa214bc24c3b848865ea7c7e091c",
+      "rule": "reimbursement",
+      "version": 2,
+      "outcome": "allow",
+      "clause_no": 1,
+      "engine": "opa"
+    }
+  },
+  "recorded_decisions_without_input_facts": [
+    {
+      "decision_id": "97d8fa214bc24c3b848865ea7c7e091c",
+      "rule": "reimbursement",
+      "version": 2,
+      "outcome": "allow",
+      "clause_no": 1,
+      "at": "2026-12-03T05:39:16.148340+00:00",
+      "member": "author",
+      "engine": "opa"
+    },
+    {
+      "decision_id": "07c779c8c6844360825a1d60c07f063f",
+      "rule": "reimbursement",
+      "version": 2,
+      "outcome": "allow",
+      "clause_no": 1,
+      "at": "2026-12-03T05:39:15.854149+00:00",
+      "member": "author",
+      "engine": "builtin"
+    }
+  ],
+  "withdrawal": {
+    "rule": "S",
+    "version": 1,
+    "status": "withdrawn",
+    "review_policy": "historical",
+    "direct_count": 3,
+    "indirect_count": 0
+  },
+  "support_after_withdrawal": {
+    "alternative": "supported",
+    "interpretation": "human_review",
+    "joint": "unsupported"
+  }
+}
