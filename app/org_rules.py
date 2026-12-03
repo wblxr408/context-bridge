@@ -72,6 +72,9 @@ CREATE TABLE IF NOT EXISTS impact_decisions (
   event_id INTEGER PRIMARY KEY REFERENCES events(id), review_policy TEXT NOT NULL,
   direct_count INTEGER NOT NULL, indirect_count INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS review_evidence (
+  case_id INTEGER PRIMARY KEY REFERENCES review_cases(id), basis_review_id INTEGER NOT NULL REFERENCES review_cases(id)
+);
 CREATE TABLE IF NOT EXISTS independent_results (
   team TEXT, rule TEXT, scope TEXT, task TEXT, result TEXT, PRIMARY KEY(team,rule,scope,task,result)
 );
@@ -209,31 +212,33 @@ def open_impacts(db,team,rule,version):
     for r in db.execute('SELECT parent_task,parent_result,task,result FROM derivations WHERE team=? AND scope=?',
                         (team,scope)):
         children.setdefault((r['parent_task'],r['parent_result']),[]).append((r['task'],r['result']))
-    # Positive costs and deterministic path tie-breaking choose one short witness per result.
-    # Confirmed indirect evidence still seeds later reviews even when its upstream review is open.
-    queue=[(1,(d,)) for d in direct if d not in blocked]
-    for r in db.execute("""SELECT path FROM review_cases WHERE team=? AND rule=? AND scope=? AND impact='indirect'
+    # Exhaust current version's direct roots before using separately attested continuations.
+    # A past review certifies the reviewed result; it does not recertify every upstream edge.
+    queue=[(0,1,(d,),0) for d in direct if d not in blocked]
+    for r in db.execute("""SELECT id,task,result FROM review_cases WHERE team=? AND rule=? AND scope=? AND impact='indirect'
                         AND resolved_against=? AND disposition IN ('confirmed','corrected')""",(team,rule,scope,version)):
-        path=tuple((n['task'],n['result']) for n in json.loads(r['path']))
-        if path[-1] not in blocked:
-            queue.append((len(path),path))
+        dst=(r['task'],r['result'])
+        if dst not in blocked:
+            queue.append((1,1,(dst,),r['id']))
     heapq.heapify(queue)
     picked=set()
     counts={'direct':0,'indirect':0}
     while queue:
-        _,path=heapq.heappop(queue)
+        phase,_,path,basis=heapq.heappop(queue)
         dst=path[-1]
         if dst in picked or dst in blocked:
             continue
         picked.add(dst)
         kind='direct' if dst in direct else 'indirect'
-        db.execute("""INSERT INTO review_cases(team,rule,version,scope,task,result,status,impact,owner,path)
+        case_id=db.execute("""INSERT INTO review_cases(team,rule,version,scope,task,result,status,impact,owner,path)
                    VALUES(?,?,?,?,?,?,'open',?,?,?)""",
-                   (team,rule,version,scope,*dst,kind,owners[dst],encode_path(scope,path)))
+                   (team,rule,version,scope,*dst,kind,owners[dst],encode_path(scope,path))).lastrowid
+        if basis:
+            db.execute('INSERT INTO review_evidence VALUES(?,?)',(case_id,basis))
         counts[kind]+=1
         for dest in children.get(dst,()):
             if dest not in picked and dest not in blocked:
-                heapq.heappush(queue,(len(path)+1,(*path,dest)))
+                heapq.heappush(queue,(phase,len(path)+1,(*path,dest),basis))
     return counts['direct'],counts['indirect']
 
 
@@ -328,8 +333,9 @@ class OrgRegistry:
         def rows(sql):
             return [dict(row) for row in db.execute(sql,(team,))]
         reviews=rows("""SELECT r.id,r.rule,r.version,r.scope,r.task,r.result,r.status,r.disposition,r.note,
-                     r.resolved_against,r.impact,r.owner,r.path,COALESCE(a.version,0) AS against
+                     r.resolved_against,r.impact,r.owner,r.path,b.basis_review_id,COALESCE(a.version,0) AS against
                      FROM review_cases r LEFT JOIN rules a ON a.team=r.team AND a.rule=r.rule AND a.status='active'
+                     LEFT JOIN review_evidence b ON b.case_id=r.id
                      WHERE r.team=? ORDER BY r.id DESC""")
         for item in reviews:
             item['path']=json.loads(item['path'])

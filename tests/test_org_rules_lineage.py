@@ -113,3 +113,31 @@ class ResultImpact(unittest.TestCase):
         self.reject(403,self.edge,"a","b",agent)
         self.assertEqual(self.act(agent,"view",{})["derivations"],[])
         self.assertEqual(len(self.view()["derivations"]),1)
+
+    def test_next_revision_uses_live_alternative_after_shortest_parent_was_severed(self):
+        self.use("origin")
+        for name in ("a","b","out"):
+            self.result(name)
+        for parent,child in (("origin","a"),("origin","b"),("a","out"),("b","out")):
+            self.edge(parent,child)
+        self.revise(1)
+        before=self.view()["reviews"]
+        for r in before:
+            disp="independent" if r["task"]=="a" else "confirmed"
+            self.act(self.alice,"resolve",dict(review_id=r["id"],against=2,disposition=disp,note="checked original"))
+        self.revise(2)
+        cases={r["task"]:r for r in self.view()["reviews"] if r["version"]==2}
+        self.assertEqual(set(cases),{"origin","b","out"})
+        self.assertEqual([n["task"] for n in cases["out"]["path"]],["origin","b","out"])
+
+    def test_confirmed_child_without_current_root_identifies_previous_review_as_evidence(self):
+        self.use("origin")
+        self.result("child")
+        self.edge("origin","child")
+        self.revise(1)
+        original=next(r for r in self.view()["reviews"] if r["task"]=="child")
+        self.act(self.alice,"resolve",dict(review_id=original["id"],against=2,disposition="corrected",note="child checked against v2"))
+        self.revise(2)
+        current=[r for r in self.view()["reviews"] if r["version"]==2]
+        self.assertEqual([(r["task"],r["impact"],[n["task"] for n in r["path"]],r.get("basis_review_id"))
+                          for r in current],[("child","indirect",["child"],original["id"])])
