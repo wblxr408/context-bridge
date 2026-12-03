@@ -10,6 +10,11 @@ from pathlib import Path
 import secrets
 import sqlite3
 import sys
+import org_access
+import org_proposal_guard
+import org_proposal_form
+import org_exchange
+import org_workflow
 
 
 class RegistryError(ValueError):
@@ -89,6 +94,7 @@ FIELDS = {'view': (), 'propose': ('rule','scope','text','source','base'),
           'resolve': ('review_id','against','disposition','note')}
 
 
+
 def clean(value, key, limit=240):
     if not isinstance(value, str) or not value.strip() or len(value) > limit or '\x00' in value:
         raise RegistryError(400, f'{key} needs nonempty text up to {limit} characters')
@@ -124,6 +130,9 @@ def audit(db, team, member, kind, rule=None, version=None, detail=''):
     return db.execute('INSERT INTO events(team,member,kind,rule,version,at,detail) VALUES(?,?,?,?,?,?,?)',
                       (team,member,kind,rule,version,datetime.now(timezone.utc).isoformat(),detail)).lastrowid
 
+
+import org_knowledge
+ALL_ACTIONS=org_proposal_form.ACTIONS|set(FIELDS)|org_exchange.ACTIONS|org_knowledge.ACTIONS|org_workflow.ACTIONS
 
 def encode_path(scope, coordinates):
     return json.dumps([{'scope':scope,'task':t,'result':r} for t,r in coordinates],
@@ -166,6 +175,21 @@ def migrate_legacy(db):
             else:
                 db.execute('DELETE FROM independent_results WHERE team=? AND rule=? AND scope=? AND task=? AND result=?',params)
         db.execute("INSERT INTO lineage_upgrades VALUES('direct-cases')")
+    if not db.execute("SELECT 1 FROM lineage_upgrades WHERE name='scope-of-derivations-v1'").fetchone():
+        for e in db.execute("""SELECT id,team,detail FROM events e WHERE kind='derive' AND
+                                 NOT EXISTS(SELECT 1 FROM org_event_scopes s WHERE s.id=e.id)"""):
+            try:
+                p=json.loads(e['detail'])
+                if not isinstance(p,dict) or not all(isinstance(p.get(k),str) for k in ('scope','parent_task','parent_result','task','result')):
+                    continue
+            except (TypeError,ValueError):
+                continue
+            bound=db.execute("""SELECT 1 FROM derivations WHERE team=? AND scope=? AND
+                   parent_task=? AND parent_result=? AND task=? AND result=?""",
+                   (e['team'],*(p[k] for k in ('scope','parent_task','parent_result','task','result')))).fetchone()
+            if bound:db.execute('INSERT INTO org_event_scopes VALUES(?,?)',(e['id'],p['scope']))
+        db.execute("INSERT INTO lineage_upgrades VALUES('scope-of-derivations-v1')")
+    org_proposal_guard.snapshot(db)
     db.commit()
 
 
@@ -196,7 +220,8 @@ def register_edge(db,team,member,role,p):
     new=bool(db.execute('INSERT OR IGNORE INTO derivations VALUES(?,?,?,?,?,?,?)',
                         (team,scope,*src,*dst,member)).rowcount)
     if new:
-        audit(db,team,member,'derive',detail=json.dumps(p,ensure_ascii=False))
+        eid=audit(db,team,member,'derive',detail=json.dumps(p,ensure_ascii=False))
+        db.execute('INSERT INTO org_event_scopes VALUES(?,?)',(eid,scope))
     return {'recorded':True,'new':new}
 
 
@@ -242,6 +267,24 @@ def open_impacts(db,team,rule,version):
     return counts['direct'],counts['indirect']
 
 
+def propose_legacy(db,team,member,p):
+    p=payload('propose',p)
+    rule=p['rule']; key=(team,rule); action='propose'
+    org_access.require_scope(db,team,member,p['scope'],'write')
+    org_access.require_rule_scopes(db,team,member,rule,'write')
+    org_proposal_guard.require_simple_scope(db,team,p['scope'],rule)
+    head, tip=db.execute("""SELECT COALESCE(MAX(CASE WHEN status IN
+        ('active','superseded','withdrawn') THEN version END),0),COALESCE(MAX(version),0)
+        FROM rules WHERE team=? AND rule=?""",key).fetchone()
+    if p['base']!=head:
+        raise RegistryError(409,'Proposal base is no longer current')
+    version=tip+1
+    db.execute('INSERT INTO rules VALUES(?,?,?,?,?,?,?,?,?)',
+               (*key,version,head,p['scope'],p['text'],p['source'],member,'proposed'))
+    audit(db,team,member,action,rule,version,p['source'])
+    return {'rule':rule,'version':version,'status':'proposed'}
+
+
 class OrgRegistry:
     def __init__(self, db_path):
         self.path = Path(db_path)
@@ -252,7 +295,7 @@ class OrgRegistry:
         db.row_factory=sqlite3.Row
         try:
             db.execute('PRAGMA foreign_keys=ON')
-            db.executescript(SCHEMA)
+            db.executescript(SCHEMA+org_access.SCHEMA+org_knowledge.SCHEMA+org_workflow.SCHEMA+org_proposal_guard.SCHEMA)
             migrate_legacy(db)
         finally:
             db.close()
@@ -292,6 +335,14 @@ class OrgRegistry:
             audit(db,team,'[host]','rotate' if rotate else 'enroll',detail=json.dumps([member,role],ensure_ascii=False))
         return {'team':team,'member':member,'role':role,'token':token}
 
+    def enable_rehearsal_scope(self,team,scope,*,reason):
+        with self.transaction() as db:
+            return org_proposal_guard.configure_rehearsal(db,team,scope,reason)
+
+    def access_admin(self,command,**fields):
+        with self.transaction() as db:
+            return org_access.admin(db,command,fields)
+
     def revoke(self, team, member):
         with self.transaction() as db:
             changed=db.execute('UPDATE members SET token=NULL WHERE team=? AND member=? AND token IS NOT NULL',(team,member))
@@ -330,34 +381,57 @@ class OrgRegistry:
 
     @staticmethod
     def _view(db, team, member, role):
+        denied={scope for scope, in db.execute('SELECT scope FROM org_projects WHERE team=?',(team,))
+                if not org_access.allowed(db,team,member,scope,'read')}
+        db.create_function('project_visible',1,lambda scope: int(scope not in denied))
+        db.create_function('team_audit_visible',0,lambda: int(not denied))
         def rows(sql):
             return [dict(row) for row in db.execute(sql,(team,))]
         reviews=rows("""SELECT r.id,r.rule,r.version,r.scope,r.task,r.result,r.status,r.disposition,r.note,
                      r.resolved_against,r.impact,r.owner,r.path,b.basis_review_id,COALESCE(a.version,0) AS against
-                     FROM review_cases r LEFT JOIN rules a ON a.team=r.team AND a.rule=r.rule AND a.status='active'
+                     FROM review_cases r LEFT JOIN rules a ON a.team=r.team AND a.rule=r.rule AND a.status='active' AND a.scope=r.scope
                      LEFT JOIN review_evidence b ON b.case_id=r.id
-                     WHERE r.team=? ORDER BY r.id DESC""")
+                     WHERE r.team=? AND project_visible(r.scope) ORDER BY r.id DESC""")
         for item in reviews:
             item['path']=json.loads(item['path'])
         return {'team':team,'member':member,'role':role,
-                'rules':rows('SELECT rule,version,base,scope,text,source,author,status FROM rules WHERE team=? ORDER BY rule,version DESC'),
-                'uses':rows('SELECT rule,version,scope,task,result,member FROM uses WHERE team=? ORDER BY rule,version,task,result'),
+                'rules':rows('SELECT rule,version,base,scope,text,source,author,status FROM rules WHERE team=? AND project_visible(scope) ORDER BY rule,version DESC'),
+                'uses':rows('SELECT rule,version,scope,task,result,member FROM uses WHERE team=? AND project_visible(scope) ORDER BY rule,version,task,result'),
                 'reviews':reviews,
-                'results':rows('SELECT scope,task,result,owner FROM results WHERE team=? ORDER BY scope,task,result'),
+                'results':rows('SELECT scope,task,result,owner FROM results WHERE team=? AND project_visible(scope) ORDER BY scope,task,result'),
                 'derivations':rows("""SELECT scope,parent_task,parent_result,task,result,member FROM derivations
-                                    WHERE team=? ORDER BY scope,parent_task,parent_result,task,result"""),
+                                    WHERE team=? AND project_visible(scope) ORDER BY scope,parent_task,parent_result,task,result"""),
                 'events':rows("""SELECT e.id,e.kind,e.rule,e.version,e.member,e.at,e.detail,d.review_policy,
                               d.direct_count,d.indirect_count FROM events e LEFT JOIN impact_decisions d
-                              ON d.event_id=e.id WHERE e.team=? ORDER BY e.id DESC""")}
+                              ON d.event_id=e.id WHERE e.team=? AND (team_audit_visible() OR
+                               (EXISTS (SELECT 1 FROM org_event_scopes x WHERE x.id=e.id)
+                                AND NOT EXISTS (SELECT 1 FROM org_event_scopes x WHERE x.id=e.id AND NOT project_visible(x.scope))) OR
+                               (NOT EXISTS (SELECT 1 FROM org_event_scopes x WHERE x.id=e.id) AND
+                                EXISTS (SELECT 1 FROM rules rr WHERE rr.team=e.team AND rr.rule=e.rule AND rr.version=e.version)
+                                AND NOT EXISTS (SELECT 1 FROM rules rr WHERE rr.team=e.team AND rr.rule=e.rule AND NOT project_visible(rr.scope))))
+                              ORDER BY e.id DESC""")}
 
     def execute(self, token, action, data):
-        if not isinstance(token,str) or not (1 <= len(token) <= 256):
+        if not isinstance(token,str) or not 1<=len(token)<=(16384 if token.startswith('oidc:') else 256):
             raise RegistryError(401,'Invalid or revoked member token')
-        with self.transaction(write=action!='view') as db:
-            ident=db.execute('SELECT team,member,role FROM members WHERE token=?',(digest(token),)).fetchone()
+        external=org_access.introspect(token[5:]) if token.startswith('oidc:') else None
+        with self.transaction(write=action not in ('view','rule-read','lineage-export')) as db:
+            ident=(db.execute('''SELECT m.team,m.member,m.role FROM members m JOIN org_identities i USING(team,member)
+                  WHERE i.issuer=? AND i.subject=? AND m.token IS NOT NULL''',external).fetchone() if external else db.execute('SELECT team,member,role FROM members WHERE token=?',(digest(token),)).fetchone())
             if not ident:
                 raise RegistryError(401,'Invalid or revoked member token')
             team,member,role = ident
+            if external and action=='workflow-enqueue':
+                raise RegistryError(403,'Offline delivery requires a revocable local member credential')
+            if action in org_proposal_form.ACTIONS:
+                if role=='agent':raise RegistryError(403,'Human team member required')
+                return org_proposal_form.execute(db,team,member,role,action,data)
+            if action in org_knowledge.ACTIONS or action in org_workflow.ACTIONS:
+                if role=='agent':raise RegistryError(403,'Human team member required')
+                module=org_knowledge if action in org_knowledge.ACTIONS else org_workflow
+                return module.execute(db,team,member,role,action,data)
+            if action in org_exchange.ACTIONS:
+                return org_exchange.execute(db,team,member,role,action,data)
             p=payload(action,data)
             if role=='agent':
                 grant=db.execute("""SELECT g.scope,g.sponsor FROM agent_grants g JOIN members s ON
@@ -366,33 +440,33 @@ class OrgRegistry:
                 if not grant:
                     raise RegistryError(401,'Agent grant is inactive')
                 if action=='view':
+                    org_access.require_scope(db,team,member,grant['scope'],'read')
                     return self._agent_view(db,team,member,grant)
                 if action!='use' or p['scope']!=grant['scope']:
                     raise RegistryError(403,'Agent grant only permits use within its assigned scope')
             if action=='view':
-                return self._view(db,team,member,role)
+                return {**self._view(db,team,member,role),**org_workflow.view(db,team,member,role)}
+            if 'scope' in p:
+                org_access.require_scope(db,team,member,p['scope'],'write')
             if action=='result':
                 added=register_result(db,team,member,p['scope'],p['task'],p['result'])
                 if added:
-                    audit(db,team,member,'result',detail=json.dumps(p,ensure_ascii=False))
+                    eid=audit(db,team,member,'result',detail=json.dumps(p,ensure_ascii=False))
+                    db.execute('INSERT INTO org_event_scopes VALUES(?,?)',(eid,p['scope']))
                 return {'recorded':True,'new':added}
             if action=='derive':
-                return register_edge(db,team,member,role,p)
+                return register_edge(db,team,member,role if org_access.allowed(db,team,member,p['scope'],'review') else 'member',p)
             if action=='resolve':
+                case=db.execute('SELECT scope,rule FROM review_cases WHERE team=? AND id=?',(team,p['review_id'])).fetchone()
+                if case:
+                    org_access.require_scope(db,team,member,case['scope'],'write')
+                    if role=='reviewer' and not org_access.allowed(db,team,member,case['scope'],'review'):
+                        role='member'
                 return self._resolve(db,team,member,role,p)
             rule=p['rule']
             key=(team,rule)
             if action=='propose':
-                head, tip=db.execute("""SELECT COALESCE(MAX(CASE WHEN status IN
-                    ('active','superseded','withdrawn') THEN version END),0),COALESCE(MAX(version),0)
-                    FROM rules WHERE team=? AND rule=?""",key).fetchone()
-                if p['base']!=head:
-                    raise RegistryError(409,'Proposal base is no longer current')
-                version=tip+1
-                db.execute('INSERT INTO rules VALUES(?,?,?,?,?,?,?,?,?)',
-                           (*key,version,head,p['scope'],p['text'],p['source'],member,'proposed'))
-                audit(db,team,member,action,rule,version,p['source'])
-                return {'rule':rule,'version':version,'status':'proposed'}
+                return propose_legacy(db,team,member,p)
             version=p['version']
             vk=(*key,version)
             if role=='agent':
@@ -402,6 +476,9 @@ class OrgRegistry:
                 row=db.execute('SELECT * FROM rules WHERE team=? AND rule=? AND version=?',vk).fetchone()
             if not row:
                 raise RegistryError(404,'Unknown rule version')
+            org_access.require_scope(db,team,member,row['scope'],'write' if action=='use' else 'review')
+            if action in ('publish','withdraw'):
+                org_access.require_rule_scopes(db,team,member,rule,'review')
             if action=='use':
                 if row['status']!='active' or p['scope']!=row['scope']:
                     raise RegistryError(409,'Only the active rule in its declared scope can be used')
@@ -409,7 +486,7 @@ class OrgRegistry:
                 register_result(db,team,member,*result_key[1:])
                 owner=db.execute('SELECT owner FROM results WHERE team=? AND scope=? AND task=? AND result=?',
                                  result_key).fetchone()[0]
-                if owner!=member and role!='reviewer':
+                if owner!=member and not org_access.allowed(db,team,member,p['scope'],'review'):
                     raise RegistryError(403,'Only the result owner or a reviewer may register its use')
                 added=db.execute('INSERT OR IGNORE INTO uses VALUES(?,?,?,?,?,?,?)',
                                  (*vk,p['scope'],p['task'],p['result'],member)).rowcount
@@ -426,6 +503,9 @@ class OrgRegistry:
             old=active[0] if active else None
             if (action=='publish' and row['status']!='proposed') or (action=='withdraw' and old!=version):
                 raise RegistryError(409,'Version is no longer eligible')
+            if action=='publish':
+                org_workflow.before_publish(db,team,member,rule,version)
+                org_proposal_guard.before_publish(db,team,member,rule,version,row['scope'])
             policy=p['review_policy']
             direct_count=indirect_count=0
             if old is not None:
@@ -437,6 +517,9 @@ class OrgRegistry:
                 db.execute("UPDATE rules SET status='active' WHERE team=? AND rule=? AND version=?",vk)
             db.execute("UPDATE rules SET status='obsolete' WHERE team=? AND rule=? AND status='proposed'",key)
             eid=audit(db,team,member,action,rule,version,p.get('reason',''))
+            db.execute('INSERT INTO org_event_scopes VALUES(?,?)',(eid,row['scope']))
+            if old is not None:
+                db.execute('INSERT OR IGNORE INTO org_event_scopes SELECT ?,scope FROM rules WHERE team=? AND rule=? AND version=?',(eid,*key,old))
             db.execute('INSERT INTO impact_decisions VALUES(?,?,?,?)',(eid,policy,direct_count,indirect_count))
             return {'rule':rule,'version':version,'status':'active' if action=='publish' else 'withdrawn',
                     'review_policy':policy,'direct_count':direct_count,'indirect_count':indirect_count}
@@ -449,7 +532,7 @@ class OrgRegistry:
         key=(team,item['rule'])
         if role!='reviewer' and item['owner']!=member:
             raise RegistryError(403,'Only the result recorder or a reviewer may close a review')
-        active=db.execute("SELECT version,scope FROM rules WHERE team=? AND rule=? AND status='active'",key).fetchone()
+        active=db.execute("SELECT version,scope FROM rules WHERE team=? AND rule=? AND status='active' AND scope=?",(*key,item['scope'])).fetchone()
         now=active['version'] if active else 0
         if p['against']!=now or item['status']!='open':
             raise RegistryError(409,'Review is closed or the target version changed')
@@ -489,11 +572,14 @@ def cli(argv):
     agent.add_argument('member')
     agent.add_argument('--sponsor',required=True)
     agent.add_argument('--scope',required=True)
-    sub.add_parser('act').add_argument('action',choices=tuple(FIELDS))
+    sub.add_parser('act').add_argument('action',choices=sorted(ALL_ACTIONS))
+    sub.add_parser('access').add_argument('operation',choices=['project','grant','department-member','identity','unbind-identity','export-relations'])
+    practice=sub.add_parser('rehearsal-scope',help='Designate a named scope in an isolated practice-only database')
+    practice.add_argument('team');practice.add_argument('scope');practice.add_argument('--reason',required=True)
     arg=ap.parse_args(argv)
     try:
         registry=OrgRegistry(arg.db)
-        if arg.command=='act':
+        if arg.command in ('act','access'):
             raw=sys.stdin.buffer.read(65537)
             if len(raw)>65536:
                 raise RegistryError(400,'Command body too large')
@@ -501,7 +587,9 @@ def cli(argv):
                 data=json.loads(raw.decode('utf-8-sig') or '{}')
             except (ValueError,UnicodeError) as exc:
                 raise RegistryError(400,'Expected a UTF-8 JSON object on stdin') from exc
-            out=registry.execute(os.environ.get('BRIDGE_MEMBER_TOKEN'),arg.action,data)
+            out=registry.access_admin(arg.operation,**data) if arg.command=='access' else registry.execute(os.environ.get('BRIDGE_MEMBER_TOKEN'),arg.action,data)
+        elif arg.command=='rehearsal-scope':
+            out=registry.enable_rehearsal_scope(arg.team,arg.scope,reason=arg.reason)
         elif arg.command=='assign-agent':
             out=registry.assign_agent(arg.team,arg.member,arg.sponsor,arg.scope)
         elif arg.command=='revoke':

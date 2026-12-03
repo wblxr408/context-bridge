@@ -45,6 +45,7 @@ class OrganizationWeb(unittest.TestCase):
 
     def test_two_members_can_trace_one_affected_result_and_close_its_review(self):
         registry = OrgRegistry(self.db)
+        registry.enable_rehearsal_scope("研制","发布",reason="隔离的历史版 HTTP 合约复演")
         a = registry.enroll("研制", "甲", "member")["token"]
         b = registry.enroll("研制", "乙", "reviewer")["token"]
         p = {"rule": "交付核对", "scope": "发布", "base": 0, "text": "保留原件", "source": "工单 A §2"}

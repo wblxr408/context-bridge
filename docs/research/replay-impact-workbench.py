@@ -1,5 +1,6 @@
 """Browser acceptance for traceable indirect impact and prospective-only changes."""
 import argparse
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -18,8 +19,10 @@ def run(screenshot=None):
         a=reg.enroll('归档组','甲','member')['token']
         b=reg.enroll('归档组','乙','reviewer')['token']
         def propose(rule,base):
-            return reg.execute(a,'propose',dict(rule=rule,scope='资料归档',text='注明依据和位置 '+str(base+1),
-                               source='归档手册 §2',base=base))['version']
+            text='注明依据和位置 '+str(base+1)
+            return reg.execute(a,'propose-reviewed',dict(rule=rule,scope='资料归档',text=text,
+                   source=f'归档手册 §2 / {rule}@{base+1}',base=base,source_text=text,quote=text,
+                   fact_at='2026-12-01T09:00:00+08:00',operation='归档核验',outside_operation='预订会议室',outcome='review'))['version']
         for rule in ['审核要求','下期要求']:
             reg.execute(b,'publish',dict(rule=rule,version=propose(rule,0)))
             reg.execute(a,'use',dict(rule=rule,version=1,scope='资料归档',task='核验',result='证据清单@1'))
@@ -28,7 +31,7 @@ def run(screenshot=None):
         thread=threading.Thread(target=server.serve_forever,daemon=True)
         thread.start()
         try:
-            with pw.chromium.launch(headless=True) as browser:
+            with pw.chromium.launch(headless=True,channel=os.getenv("BRIDGE_BROWSER_CHANNEL")) as browser:
                 page=browser.new_page(viewport={'width':1260,'height':860},locale='zh-CN')
                 page.set_default_timeout(7000)
                 page.goto(f'http://127.0.0.1:{server.server_port}/')

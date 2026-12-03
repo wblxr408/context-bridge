@@ -13,6 +13,7 @@ class ResultImpact(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.db = OrgRegistry(Path(tmp.name) / "team.db")
+        self.db.enable_rehearsal_scope("team","docs",reason="Isolated historical impact replay")
         self.alice = self.db.enroll("team", "alice")["token"]
         self.bob = self.db.enroll("team", "bob", "reviewer")["token"]
         self.outside = self.db.enroll("other", "alice", "reviewer")["token"]

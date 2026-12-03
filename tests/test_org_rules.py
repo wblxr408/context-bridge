@@ -16,6 +16,8 @@ class OrganizationFlow(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.db = str(Path(temp.name) / 'team.sqlite3')
+        for scope in ('release','docs','payroll'):
+            self.run_cli(['rehearsal-scope','design',scope,'--reason','Isolated legacy CLI regression'])
         self.author = self.enroll('design', 'Mei', 'member')
         self.editor = self.enroll('design', 'Li', 'reviewer')
 

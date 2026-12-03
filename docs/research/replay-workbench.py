@@ -1,5 +1,6 @@
 """Exercise the two-member browser journey with temporary accounts and example materials."""
 import argparse
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -23,7 +24,7 @@ with tempfile.TemporaryDirectory() as td, sync_playwright() as p:
     thread = threading.Thread(target=srv.serve_forever, daemon=True)
     thread.start()
     try:
-        browser = p.chromium.launch(headless=True)
+        browser = p.chromium.launch(headless=True,channel=os.getenv("BRIDGE_BROWSER_CHANNEL"))
         ctx = browser.new_context(viewport={"width": 1200, "height": 820}, locale="zh-CN")
         ctx.set_default_timeout(6000)
         a, b = ctx.new_page(), ctx.new_page()
@@ -44,10 +45,15 @@ with tempfile.TemporaryDirectory() as td, sync_playwright() as p:
             click(page, "刷新")
             expect(page.get_by_role("status")).to_have_text("已读取最新团队记录。")
 
+        def evidence(text):
+            for key,value in [('quote',text),('source_text',text),('operation','采购核验'),('outside_operation','办理考勤'),('fact_at','2026-12-01T09:00:00+08:00')]:
+                a.locator(f'[name="{key}"]').fill(value)
+            a.locator('[name="outcome"]').select_option('review')
         click(a, "新建提案")
         for label, value in (("规则名称 / 编号", "采购凭证核验"), ("适用范围", "设备报销"),
                              ("规则正文", "将原始凭证附在采购单后。"), ("来源及位置", "采购手册 §4.2（练习资料）")):
             a.get_by_label(label, exact=True).fill(value)
+        evidence("将原始凭证附在采购单后。")
         save(a, "提交提案")
         refresh(b)
         click(b, "审核发布")
@@ -59,6 +65,8 @@ with tempfile.TemporaryDirectory() as td, sync_playwright() as p:
         save(a, "保存使用记录")
         click(a, "基于此版修订")
         a.get_by_label("规则正文").fill("原始凭证须附签署日期。")
+        a.get_by_label("来源及位置").fill("采购手册 §4.2 勘误版")
+        evidence("原始凭证须附签署日期。")
         save(a, "提交提案")
         refresh(b)
         click(b, "审核发布")

@@ -36,6 +36,7 @@ def create(target):
         for case,scope,old,new,results in EXAMPLES:
             group='练习-'+case
             db=OrgRegistry(root/(case+'.sqlite'))
+            db.enable_rehearsal_scope(group,scope,reason="独立练习账本，用于历史成果影响的计时对照")
             author=db.enroll(group,'资料编制','member')['token']
             editor=db.enroll(group,'独立审核','reviewer')['token']
             participant='P2' if case=='release' else 'P1'
