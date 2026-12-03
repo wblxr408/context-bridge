@@ -7,10 +7,10 @@ from pathlib import Path
 import secrets
 import sqlite3
 
-from org_rules import OrgRegistry, RegistryError
+from org_rules import OrgRegistry, RegistryError, ALL_ACTIONS
 
 
-ACTIONS = frozenset({"view", "propose", "publish", "withdraw", "use", "resolve", "result", "derive"})
+ACTIONS = ALL_ACTIONS
 PAGE = Path(__file__).with_name("org_ui.html")
 
 
@@ -45,7 +45,10 @@ class Workbench(BaseHTTPRequestHandler):
         if self.path != "/":
             return self.reply(404, {"error": "未知页面"})
         nonce = secrets.token_urlsafe(24)
-        self.reply(200, PAGE.read_text(encoding="utf-8").replace("{{NONCE}}", nonce), True, nonce)
+        page=PAGE.read_text(encoding="utf-8")
+        for marker,source in (("{{KNOWLEDGE_JS}}","org_knowledge_ui.js"),("{{WORKFLOW_JS}}","org_workflow_ui.js")):
+            page=page.replace(marker,PAGE.with_name(source).read_text(encoding="utf-8"))
+        self.reply(200,page.replace("{{NONCE}}",nonce),True,nonce)
 
     def do_POST(self):
         if not self.valid_host():

@@ -1,5 +1,7 @@
 # Context Bridge
 
+组织管理工作台的最新功能见[实现清单](docs/ORGANIZATION_TODO.md)。[规则提案与依据](docs/KNOWLEDGE.md)、[跨部门权限和外部身份](docs/PROJECT_ACCESS.md)、[协作编辑与跨系统作业](docs/WORKFLOW.md)均附运行入口。
+
 [组织功能 TODO 与验收](docs/ORGANIZATION_TODO.md) · [双人试用包和评分说明](docs/study/README.md) · [比较直接与间接影响的界面](docs/research/indirect-impact-workbench.png)
 
 **组织知识管理分支。** [团队规则工作台](docs/ORGANIZATION.md)可在本机为两个成员建立独立身份，审核、发布和撤回有出处的规则，按版本追到受影响的结果，并由责任人关闭复核。代理可在指定范围内登记任务使用。参见[调研总览](docs/research/README.md)。
