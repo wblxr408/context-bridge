@@ -225,7 +225,7 @@ def register_edge(db,team,member,role,p):
     return {'recorded':True,'new':new}
 
 
-def open_impacts(db,team,rule,version):
+def iter_impacts(db,team,rule,version):
     scope=db.execute('SELECT scope FROM rules WHERE team=? AND rule=? AND version=?',(team,rule,version)).fetchone()[0]
     direct={(x['task'],x['result']) for x in db.execute(
         'SELECT task,result FROM uses WHERE team=? AND rule=? AND version=?',(team,rule,version))}
@@ -247,7 +247,6 @@ def open_impacts(db,team,rule,version):
             queue.append((1,1,(dst,),r['id']))
     heapq.heapify(queue)
     picked=set()
-    counts={'direct':0,'indirect':0}
     while queue:
         phase,_,path,basis=heapq.heappop(queue)
         dst=path[-1]
@@ -255,15 +254,21 @@ def open_impacts(db,team,rule,version):
             continue
         picked.add(dst)
         kind='direct' if dst in direct else 'indirect'
-        case_id=db.execute("""INSERT INTO review_cases(team,rule,version,scope,task,result,status,impact,owner,path)
-                   VALUES(?,?,?,?,?,?,'open',?,?,?)""",
-                   (team,rule,version,scope,*dst,kind,owners[dst],encode_path(scope,path))).lastrowid
-        if basis:
-            db.execute('INSERT INTO review_evidence VALUES(?,?)',(case_id,basis))
-        counts[kind]+=1
+        yield kind,path,basis,owners[dst]
         for dest in children.get(dst,()):
             if dest not in picked and dest not in blocked:
                 heapq.heappush(queue,(phase,len(path)+1,(*path,dest),basis))
+
+def open_impacts(db,team,rule,version):
+    scope=db.execute('SELECT scope FROM rules WHERE team=? AND rule=? AND version=?',(team,rule,version)).fetchone()[0]
+    counts={'direct':0,'indirect':0}
+    for kind,path,basis,owner in iter_impacts(db,team,rule,version):
+        case_id=db.execute("""INSERT INTO review_cases(team,rule,version,scope,task,result,status,impact,owner,path)
+                   VALUES(?,?,?,?,?,?,'open',?,?,?)""",
+                   (team,rule,version,scope,*path[-1],kind,owner,encode_path(scope,path))).lastrowid
+        if basis:
+            db.execute('INSERT INTO review_evidence VALUES(?,?)',(case_id,basis))
+        counts[kind]+=1
     return counts['direct'],counts['indirect']
 
 
@@ -415,7 +420,7 @@ class OrgRegistry:
         if not isinstance(token,str) or not 1<=len(token)<=(16384 if token.startswith('oidc:') else 256):
             raise RegistryError(401,'Invalid or revoked member token')
         external=org_access.introspect(token[5:]) if token.startswith('oidc:') else None
-        with self.transaction(write=action not in ('view','rule-read','lineage-export')) as db:
+        with self.transaction(write=action not in ('view','rule-read','lineage-export','knowledge_maintenance')) as db:
             ident=(db.execute('''SELECT m.team,m.member,m.role FROM members m JOIN org_identities i USING(team,member)
                   WHERE i.issuer=? AND i.subject=? AND m.token IS NOT NULL''',external).fetchone() if external else db.execute('SELECT team,member,role FROM members WHERE token=?',(digest(token),)).fetchone())
             if not ident:
@@ -572,6 +577,12 @@ def cli(argv):
     agent.add_argument('member')
     agent.add_argument('--sponsor',required=True)
     agent.add_argument('--scope',required=True)
+    imp=sub.add_parser('import-wikitrace',help='Bind one local WikiTrace compilation and original trajectory line')
+    for field in ('corpus','step','rule','evidence'):
+        imp.add_argument('--'+field,required=True)
+    for field in ('line','version'):
+        imp.add_argument('--'+field,required=True,type=int)
+    imp.add_argument('--raw-file',default='solver.full.jsonl')
     sub.add_parser('act').add_argument('action',choices=sorted(ALL_ACTIONS))
     sub.add_parser('access').add_argument('operation',choices=['project','grant','department-member','identity','unbind-identity','export-relations'])
     practice=sub.add_parser('rehearsal-scope',help='Designate a named scope in an isolated practice-only database')
@@ -579,7 +590,10 @@ def cli(argv):
     arg=ap.parse_args(argv)
     try:
         registry=OrgRegistry(arg.db)
-        if arg.command in ('act','access'):
+        if arg.command=='import-wikitrace':
+            from org_wikitrace import load
+            out=registry.execute(os.environ.get('BRIDGE_MEMBER_TOKEN'),'knowledge_trace_bind',load(arg))
+        elif arg.command in ('act','access'):
             raw=sys.stdin.buffer.read(65537)
             if len(raw)>65536:
                 raise RegistryError(400,'Command body too large')

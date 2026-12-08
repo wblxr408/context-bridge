@@ -6,6 +6,7 @@ import json
 import uuid
 from org_knowledge_engines import claim_lines, clashes, package, call_opa
 import org_graphiti_read
+import org_memory_review
 
 SCHEMA="""
 CREATE TABLE IF NOT EXISTS kn_sources(
@@ -38,8 +39,9 @@ CREATE TABLE IF NOT EXISTS kn_support(
  owner TEXT,at TEXT,PRIMARY KEY(team,scope,task,result,revision),
  FOREIGN KEY(team,scope,task,result) REFERENCES results);
 CREATE TABLE IF NOT EXISTS kn_engines(decision_id TEXT PRIMARY KEY REFERENCES kn_decisions,engine TEXT NOT NULL);
-"""+org_graphiti_read.SCHEMA
+"""+org_graphiti_read.SCHEMA+org_memory_review.SCHEMA
 ACTIONS=frozenset('knowledge_graphiti_bind knowledge_graphiti_read knowledge_propose knowledge_object knowledge_decide knowledge_sources knowledge_conflict knowledge_policy_diff knowledge_policy_export knowledge_evaluate knowledge_support knowledge_support_status knowledge_view'.split())
+ACTIONS = ACTIONS | {'knowledge_trace_bind','knowledge_maintenance'}
 OUTCOMES={'allow','deny','out_of_scope','review'}
 FACTS={'operation','kind','region','channel','clearance','exception','unit','classification','urgency','category'}
 def fail(code,msg):
@@ -359,6 +361,8 @@ def execute(db,team,member,role,action,data):
     if role not in ('member','reviewer'):fail(403,'Knowledge governance requires an authenticated human member')
     if action=='knowledge_graphiti_bind':return org_graphiti_read.bind(db,team,member,role,data)
     if action=='knowledge_graphiti_read':return org_graphiti_read.consume(db,team,member,data)
+    if action=='knowledge_trace_bind':return org_memory_review.bind(db,team,member,data)
+    if action=='knowledge_maintenance':return org_memory_review.maintenance(db,team,member,data)
     if action=='knowledge_view':return view(db,team,member,data)
     if action=='knowledge_sources':return add_source(db,team,member,data)
     if action=='knowledge_conflict':return dispose_conflict(db,team,member,role,data)

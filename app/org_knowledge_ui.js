@@ -17,6 +17,8 @@ window.mountOrgKnowledge = function mountOrgKnowledge(container, act) {
     task=field("task","任务"),result=field("result","成果版本标识");
   const definitions={
     view:["查阅项目现有记录",[]],
+    trace_bind:["为草案依据关联 WikiTrace 运行记录",[rule,ver,field("evidence","草案中的依据 ID","e"),field("record","compilations.jsonl 中的一条编译记录","","area")]],
+    maintenance:["查看规则原文、依赖与维护建议",[rule,ver,field("limit","可保留的依据条数","2","number"),field("holdout","可选：独立案例 JSON 数组，每项含 id、evidence","","area"),field("memevolve","可选：分析原文 source 和任务到依据的 mapping（JSON）","","area")]],
     sources:["登记不可改写的原文",[field("source_id","原文标识","guide"),field("fact_at","事实时间（带时区）","2026-01-01T10:00:00+08:00"),field("text","原文；可识别部分中英文限额、义务和逐行字段","采购报销上限为 500 元。\nMembers may submit reports.","area")]],
     propose:["提交有依据的规则",[rule,base,field("text","条款正文","Members may submit reports.","area"),source,quote,
       field("op","适用案例的操作","submit"),field("outside","范围外案例的操作","unrelated"),
@@ -48,7 +50,16 @@ window.mountOrgKnowledge = function mountOrgKnowledge(container, act) {
   }
   function explain(v){
     summary.replaceChildren();if(!v||typeof v!=="object")return;
-    if(v.support_statuses){
+    if(v.strategies && v.dependents){
+      const strategyNames={registration:"按登记顺序",case_coverage:"优先覆盖冻结案例",observed_failures:"优先复核历史错误"};
+      summary.append(el("p","规则 "+v.rule+"@"+v.version+"。按本次案例覆盖数建议："+strategyNames[v.recommended]+"。"));
+      table("规则依据",["依据","引文","原文","运行结果"],v.evidence.map(e=>[e.id,e.quote,e.original,e.trace?.outcome]));
+      table("经验及适用条件",["运行","经验","适用条件","原始轨迹"],v.evidence.flatMap(e=>(e.trace?.insight_items||[]).map(i=>[e.trace.step_id,i.guideline,i.applicability,e.trace.raw_locator?e.trace.raw_locator.path+" · "+e.trace.raw_locator.line:"成员关联"])));
+      if(v.analysis)table("维护依据",["分析来源","曾给出错误答案的任务"],[[v.analysis.source,v.analysis.failed_tasks.join("、")]]);
+      table("成果复核",["任务","成果","状态","结论"],v.reviews.map(r=>[r.task,r.result,r.status,r.note]));
+      table("依赖此版本的成果",["任务","成果","关系"],v.dependents.map(d=>[d.task,d.result,d.impact]));
+      table("相同案例下的维护策略",["策略","纳入依据","覆盖案例","遗漏案例"],Object.entries(v.strategies).map(([name,s])=>[strategyNames[name],s.evidence.join("、"),s.covered.join("、"),s.missed.join("、")]));
+    }else if(v.support_statuses){
       table("每份成果当前的依据",["任务 / 成果","判断","支持路径"],v.support_statuses.map(z=>[z.task+" / "+z.result,labels[z.state],z.any_of.map(g=>g.all_of.map(a=>a.rule+"@"+a.version+" ("+a.status+")").join(" 且 ")).join(" 或 ")]));
       table("冻结提案",["规则","版本","状态","证据 / 案例","发布人"],v.bundles.map(b=>[b.rule,b.version,b.status,b.evidence.length+" / "+b.cases.length,b.published_by]));
       table("来源冲突",["编号","字段","两份原文及事实时间","处置"],v.conflicts.map(c=>[c.id,c.topic,c.originals.map(o=>o.quote+" · "+o.fact_at).join(" / "),c.status]));
@@ -62,6 +73,10 @@ window.mountOrgKnowledge = function mountOrgKnowledge(container, act) {
     try {const op=pick.value,s=scope.value.trim();let p={};
       for(const [k,[ctrl,kind]] of Object.entries(current)){const val=ctrl.value.trim();if(val==="")continue;p[k]=kind==="number"?Number(val):val;}
       if(["view","sources","propose","support","support_status","graphiti_bind","graphiti_read"].includes(op))p.scope=s;
+      if(op==="trace_bind")p.record=JSON.parse(p.record);
+      if(op==="maintenance"){
+        for(const key of ["holdout","memevolve"])if(p[key])p[key]=JSON.parse(p[key]);
+      }
       if(op==="graphiti_bind")p.episode=JSON.parse(p.episode);
       if(op==="graphiti_read"){p.response=JSON.parse(p.response);p.citations=JSON.parse(p.citations);}
       if(op==="propose"){

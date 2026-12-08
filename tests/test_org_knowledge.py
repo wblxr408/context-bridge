@@ -24,6 +24,81 @@ class KnowledgeFlows(unittest.TestCase):
                   policy={'clauses':[{'when':{'operation':'submit'},'outcome':outcome}],'default':'out_of_scope'})
         return self.act('knowledge_propose',{**data,**changes})
     def pub(self,r,v):return self.act('publish',{'rule':r,'version':v},self.b)
+    def test_memevolve_failures_can_change_the_maintenance_recommendation(self):
+        import json
+        self.source()
+        self.source('exception','Capture the fee waiver.')
+        self.draft(evidence=[dict(id='e',source='guide',quote='Members may submit reports.',stance='support'),
+                             dict(id='waiver',source='exception',quote='fee waiver',stance='support')])
+        stats=dict(task_summaries=[dict(task_id='trial-1',is_correct=False,success=True)])
+        self.source('analysis',json.dumps(dict(success=True,stats=stats)))
+        params=dict(rule='R',version=1,limit=1,holdout=[dict(id='unseen-waiver',evidence='waiver')],
+                    memevolve=dict(source='analysis',mapping={'trial-1':'waiver'}))
+        try:
+            result=self.act('knowledge_maintenance',params)
+        except RegistryError as exc:
+            self.fail(f'The reviewer cannot compare an experience-informed candidate: {exc}')
+        self.assertEqual(result['recommended'],'observed_failures')
+        self.assertEqual(result['strategies']['observed_failures']['covered'],['unseen-waiver'])
+        self.assertEqual(result['analysis']['failed_tasks'],['trial-1'])
+        self.assertEqual(result['status'],'proposed')
+
+    def test_native_wikitrace_files_must_point_to_the_cited_turn(self):
+        import json, os, subprocess
+        from unittest.mock import patch
+        self.source('guide','Members may submit reports.')
+        self.draft()
+        with tempfile.TemporaryDirectory() as folder:
+            root=Path(folder)
+            (root/'compilation').mkdir()
+            step=root/'raw'/'step-0004'
+            step.mkdir(parents=True)
+            record=dict(step_id='step-0004',outcome='failure',body='The scope was missed.',
+                        insight_items=[dict(title='Scope',guideline='Read scope.',applicability='')])
+            (root/'compilation'/'compilations.jsonl').write_text(json.dumps(record)+'\n',encoding='utf8')
+            (step/'solver.full.jsonl').write_text('{"text":"Unrelated."}\n{"text":"Members may submit reports."}\n',encoding='utf8')
+            args=[sys.executable,str(Path(__file__).resolve().parents[1]/'app'/'memory_cli.py'),'org','--db',str(self.r.path),
+                  'import-wikitrace','--corpus',folder,'--step','step-0004','--rule','R','--version','1','--evidence','e','--line']
+            with patch.dict(os.environ,BRIDGE_MEMBER_TOKEN=self.a):
+                bad=subprocess.run(args+['1'],capture_output=True,text=True)
+                self.assertEqual(bad.returncode,1,bad.stderr)
+                self.assertIn('registered original',json.loads(bad.stderr)['error'])
+                good=subprocess.run(args+['2'],capture_output=True,text=True)
+            self.assertEqual(good.returncode,0,good.stderr)
+            report=self.act('knowledge_maintenance',dict(rule='R',version=1,limit=1))
+            self.assertEqual(report['evidence'][0]['trace']['raw_locator'],dict(path='raw/step-0004/solver.full.jsonl',line=2))
+
+    def test_wikitrace_evidence_and_case_based_maintenance(self):
+        self.source('log', 'attempt 1 stopped at signoff')
+        self.source()
+        self.draft(evidence=[dict(id='log', source='log', quote='stopped at signoff', stance='oppose'),
+                             dict(id='e', source='guide', quote='Members may submit reports.', stance='support')])
+        record = dict(step_id='step-0004', outcome='failure', body='Run stopped.',
+                      insight_items=[dict(title='Check signoff', guideline='Confirm approval.',
+                                          applicability='Requests requiring signoff')])
+        binding = dict(rule='R', version=1, evidence='log', record=record)
+        self.assertTrue(self.act('knowledge_trace_bind', binding)['recorded'])
+        self.assertFalse(self.act('knowledge_trace_bind', binding)['recorded'])
+        with self.assertRaises(RegistryError):
+            self.act('knowledge_trace_bind', {**binding, 'record': {**record, 'body':'Changed.'}})
+        self.pub('R', 1)
+        self.act('use', dict(rule='R', version=1, scope='ops', task='release', result='report'))
+        self.act('result', dict(scope='ops',task='publish',result='manual'))
+        self.act('derive',dict(scope='ops',parent_task='release',parent_result='report',task='publish',result='manual'))
+        report = self.act('knowledge_maintenance',dict(rule='R',version=1,limit=1,
+            holdout=[dict(id='review-example', evidence='e')]))
+        self.assertEqual(report['evidence'][0]['original'], 'attempt 1 stopped at signoff')
+        self.assertEqual(report['evidence'][0]['trace']['outcome'], 'failure')
+        self.assertEqual(report['evidence'][0]['trace']['insight_items'][0]['guideline'], 'Confirm approval.')
+        self.assertEqual([(x['task'], x['impact']) for x in report['dependents']],
+                         [('release', 'direct'), ('publish','indirect')])
+        self.assertEqual(report['recommended'], 'case_coverage')
+        self.assertEqual(report['strategies']['case_coverage']['covered'], ['review-example'])
+        self.assertEqual(report['status'], 'active')
+        self.r.access_admin('project',team='T',scope='ops')
+        with self.assertRaises(RegistryError):
+            self.act('knowledge_maintenance',dict(rule='R',version=1,limit=1))
+
     def test_unresolved_objection_requires_independent_decision_and_addressed_new_version(self):
         self.source();self.draft()
         o=self.act('knowledge_object',dict(rule='R',version=1,source='guide',quote='fee.max = 60',note='Fee condition is absent.'),self.b)

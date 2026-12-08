@@ -1,5 +1,21 @@
 # 组织规则的案例、来源与支持关系
 
+## 把一次真实运行连到规则版本
+
+在“提案与依据”登记选定轨迹中的原文，再提交带该依据和适用、范围外案例的草案。作者在发布前可将 WikiTrace 编译记录与一项依据绑定。若已有作者工具生成的 corpus，在持有成员凭据的本机调用：
+
+```powershell
+python app/memory_cli.py org --db rules.sqlite import-wikitrace --corpus D:/runs/trial-01 --step step-0004 --line 12 --rule R --version 1 --evidence original
+```
+
+该命令读取 `compilation/compilations.jsonl` 和同一步的 `raw/step-0004/solver.full.jsonl`。行号从 1 开始。其他 JSONL 轨迹可指定 `--raw-file`。选定行的某个文本值须包含该依据的已登记原文。单条 JSONL 记录上限为 1 MiB，Bridge 原文上限为 16,000 字符。成员可登记相关原文片段。绑定保存成功或失败、总结、经验、适用条件和相对行位置。引用同一步只表示经验来自该运行，成员仍需判断它是否支持条款。工作台也可粘贴编译记录手动关联；这种方式显示“成员关联”。
+
+选择“查看规则原文、依赖与维护建议”，填写规则版本和能保留的依据条数。报告列出使用该版的直接及间接成果、复核记录、每种策略保留的依据与遗漏的案例。缺少使用记录时，空列表仅表示尚无登记。维护策略比较不提交或发布规则。
+
+若已用 MemEvolve 的 `PhaseAnalyzer.run_analysis` 分析任务，把返回 JSON 作为项目原文登记。假设该来源名为 `analysis-1`，任务 `trial-1` 的人工归因指向草案证据 `waiver`，在“分析原文”填写 `{"source":"analysis-1","mapping":{"trial-1":"waiver"}}`。可另传 `[{"id":"new-waiver","evidence":"waiver"}]` 作为评估案例。系统根据已判断错误的任务生成维护方案，并在同一组评估案例上比较。指标衡量证据覆盖；案例独立性和归因质量由提交成员负责。
+
+WikiTrace 采用作者的编译与轨迹格式，MemEvolve 采用作者的分析结果格式及候选评估方法。原论文和固定源码见[变更设计](../openspec/changes/paper-evidence-maintenance/design.md)。
+
 这个工作区回答两件事。审核人能看见一项规则为何以当前措辞发布，成果负责人能看见一项依据变化后，自己的结果还有哪些支持。打开工作台的“提案与依据”页签，填写已获授权的项目范围，先用“查阅项目现有记录”查看当前提案、异议、来源冲突、决策和成果支持关系。未被授予此项目访问权的成员不能读取；受托代理不能行使这些成员审议操作。
 
 ## 从原始记录到正式条款
