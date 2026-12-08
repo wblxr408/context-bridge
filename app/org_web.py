@@ -52,7 +52,7 @@ class Workbench(BaseHTTPRequestHandler):
             return self.reply(404, {"error": "未知页面"})
         nonce = secrets.token_urlsafe(24)
         page=PAGE.read_text(encoding="utf-8")
-        for marker,source in (("{{KNOWLEDGE_JS}}","org_knowledge_ui.js"),("{{WORKFLOW_JS}}","org_workflow_ui.js")):
+        for marker,source in (("{{KNOWLEDGE_JS}}","org_knowledge_ui.js"),("{{WORKFLOW_JS}}","org_workflow_ui.js"),("{{ENTERPRISE_JS}}","org_enterprise_ui.js")):
             page=page.replace(marker,PAGE.with_name(source).read_text(encoding="utf-8"))
         self.reply(200,page.replace("{{NONCE}}",nonce),True,nonce)
 

@@ -40,6 +40,7 @@ def run(screenshot=None):
                 def saved(name):
                     button(name).click()
                     expect(page.get_by_role('status')).to_contain_text('已保存')
+                page.get_by_label('企业标识').fill('归档组');page.get_by_label('组织内账号').fill('乙')
                 page.get_by_label('成员口令').fill(b)
                 button('进入工作台').click()
                 expect(page.get_by_role('heading',name='规则版本',exact=True)).to_be_visible()

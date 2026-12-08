@@ -11,6 +11,7 @@ import secrets
 import sqlite3
 import sys
 import org_access
+import org_enterprise
 import org_proposal_guard
 import org_proposal_form
 import org_exchange
@@ -136,7 +137,7 @@ import org_intelligence
 import org_leases
 import org_lifecycle
 import org_federation
-ALL_ACTIONS=org_federation.ACTIONS|org_intelligence.ACTIONS|org_proposal_form.ACTIONS|set(FIELDS)|org_exchange.ACTIONS|org_knowledge.ACTIONS|org_workflow.ACTIONS
+ALL_ACTIONS=org_enterprise.ACTIONS|org_federation.ACTIONS|org_intelligence.ACTIONS|org_proposal_form.ACTIONS|set(FIELDS)|org_exchange.ACTIONS|org_knowledge.ACTIONS|org_workflow.ACTIONS
 
 def encode_path(scope, coordinates):
     return json.dumps([{'scope':scope,'task':t,'result':r} for t,r in coordinates],
@@ -304,7 +305,7 @@ class OrgRegistry:
         db.row_factory=sqlite3.Row
         try:
             db.execute('PRAGMA foreign_keys=ON')
-            db.executescript(SCHEMA+org_access.SCHEMA+org_knowledge.SCHEMA+org_workflow.SCHEMA+org_proposal_guard.SCHEMA+org_intelligence.SCHEMA+org_federation.SCHEMA)
+            db.executescript(SCHEMA+org_enterprise.SCHEMA+org_access.SCHEMA+org_knowledge.SCHEMA+org_workflow.SCHEMA+org_proposal_guard.SCHEMA+org_intelligence.SCHEMA+org_federation.SCHEMA)
             db.execute("INSERT OR IGNORE INTO org_signing VALUES(1,randomblob(32))")
             db.commit()
             migrate_legacy(db)
@@ -341,6 +342,7 @@ class OrgRegistry:
                     s.team=g.team AND s.member=g.sponsor WHERE g.team=? AND g.member=? AND s.token IS NOT NULL
                     AND s.role IN ('member','reviewer')""",(team,member)).fetchone():
                     raise RegistryError(403,'Restore the sponsor before issuing a new agent credential')
+                db.execute('UPDATE enterprise_credentials SET credential=? WHERE team=? AND member=?',(digest(token),team,member))
                 db.execute('UPDATE members SET token=? WHERE team=? AND member=?',(digest(token),team,member))
             elif current:
                 raise RegistryError(409,'Member already enrolled')
@@ -355,6 +357,8 @@ class OrgRegistry:
 
     def access_admin(self,command,**fields):
         with self.transaction() as db:
+            if command == 'enterprise-create':
+                return org_enterprise.create(db,fields)
             return org_access.admin(db,command,fields)
 
     def revoke(self, team, member):
@@ -388,6 +392,8 @@ class OrgRegistry:
             if not db.execute("SELECT 1 FROM members WHERE team=? AND member=? AND role IN ('member','reviewer') AND token IS NOT NULL",
                               (team,sponsor)).fetchone():
                 raise RegistryError(403,'An active team member must sponsor the agent')
+            if org_enterprise.managed(db,team):
+                org_access.require_scope(db,team,sponsor,scope,'read')
             if db.execute('SELECT 1 FROM members WHERE team=? AND member=?',(team,member)).fetchone():
                 raise RegistryError(409,'Identity already enrolled')
             db.execute("INSERT INTO members VALUES(?,?,'agent',?)",(team,member,digest(token)))
@@ -409,11 +415,16 @@ class OrgRegistry:
                 'results':[],'derivations':[]}
 
     @staticmethod
-    def _view(db, team, member, role):
-        denied={scope for scope, in db.execute('SELECT scope FROM org_projects WHERE team=?',(team,))
-                if not org_access.allowed(db,team,member,scope,'read')}
-        db.create_function('project_visible',1,lambda scope: int(scope not in denied))
-        db.create_function('team_audit_visible',0,lambda: int(not denied))
+    def _view(db, team, member, role, profile):
+        if profile:
+            visible = {s for s, modes in profile["permissions"].items() if "read" in modes}
+            db.create_function('project_visible',1,visible.__contains__)
+            db.create_function('team_audit_visible',0,lambda: 0)
+        else:
+            denied={scope for scope, in db.execute('SELECT scope FROM org_projects WHERE team=?',(team,))
+                    if not org_access.allowed(db,team,member,scope,'read')}
+            db.create_function('project_visible',1,lambda scope: scope not in denied)
+            db.create_function('team_audit_visible',0,lambda: not denied)
         def rows(sql):
             return [dict(row) for row in db.execute(sql,(team,))]
         reviews=rows("""SELECT r.id,r.rule,r.version,r.scope,r.task,r.result,r.status,r.disposition,r.note,
@@ -441,12 +452,15 @@ class OrgRegistry:
                               ORDER BY e.id DESC""")}
 
     def identity(self,db,token,external):
+        if token.startswith(("session.", "sso.")):
+            return org_enterprise.resolve_session(db,token)
         if token.startswith("lease."):
             grant=org_leases.lookup(db,token)
             return grant["team"],grant["actor"],"agent"
         ident=(db.execute('''SELECT m.team,m.member,m.role FROM members m JOIN org_identities i USING(team,member)
               WHERE i.issuer=? AND i.subject=? AND m.token IS NOT NULL''',external).fetchone() if external else db.execute('SELECT team,member,role FROM members WHERE token=?',(digest(token),)).fetchone())
-        if not ident:raise RegistryError(401,'Invalid or revoked member token')
+        if not ident or (ident['role'] != 'agent' and org_enterprise.managed(db,ident['team'])):
+            raise RegistryError(401,'Invalid or revoked member token')
         return tuple(ident)
 
     def expose_memory(self,token,data):
@@ -475,7 +489,7 @@ class OrgRegistry:
         return result
 
     def execute(self, token, action, data):
-        if not isinstance(token,str) or not 1<=len(token)<=(16384 if token.startswith('oidc:') else 256):
+        if not isinstance(token,str) or not 1<=len(token)<=(16500 if token.startswith('sso.') else 16384 if token.startswith('oidc:') else 256):
             raise RegistryError(401,'Invalid or revoked member token')
         if not isinstance(data,dict): raise RegistryError(400,"Expected operation object")
         if action=="generation-review" and data.get("transition") in ("validate","shadow"):
@@ -483,6 +497,9 @@ class OrgRegistry:
         if action=="expose-memory":
             return self.expose_memory(token,data)
         external=org_access.introspect(token[5:]) if token.startswith('oidc:') else None
+        if action == 'enterprise-login':
+            with self.transaction() as db:
+                return org_enterprise.login(db,token,data,external)
         if action=='knowledge_memory' and isinstance(data,dict) and data.get("op") not in ("bind","cite","feedback"):
             import org_memory_runtime
             return org_memory_runtime.run_scoped(self,token,external,data)
@@ -493,12 +510,16 @@ class OrgRegistry:
             lease=None
             if token.startswith("lease."):
                 lease=org_leases.authorize(db,token,action,data,True)
+            if action in org_enterprise.ACTIONS:
+                if role == 'agent': raise RegistryError(403,'Human appointment required')
+                if action == 'enterprise-logout': return org_enterprise.logout(db,token,data)
+                return org_enterprise.manage(db,team,member,action,data)
             if action in org_federation.ACTIONS:
                 if role=="agent" and not lease: raise RegistryError(403,"Task credential required")
                 return org_federation.execute(db,team,member,role,action,data)
             if action in org_intelligence.ACTIONS:
                 return org_intelligence.execute(db,team,member,role,action,data,lease)
-            if external and action=='workflow-enqueue':
+            if (external or token.startswith('sso.')) and action=='workflow-enqueue':
                 raise RegistryError(403,'Offline delivery requires a revocable local member credential')
             if action in org_proposal_form.ACTIONS:
                 if role=='agent':raise RegistryError(403,'Human team member required')
@@ -528,7 +549,8 @@ class OrgRegistry:
                 if action!='use' or p['scope']!=grant['scope']:
                     raise RegistryError(403,'Agent grant only permits use within its assigned scope')
             if action=='view':
-                return {**self._view(db,team,member,role),**org_workflow.view(db,team,member,role)}
+                profile = org_enterprise.profile(db,team,member)
+                return {**profile,**self._view(db,team,member,role,profile),**org_workflow.view(db,team,member,role)}
             if 'scope' in p:
                 org_access.require_scope(db,team,member,p['scope'],'write')
             if action=='result':
@@ -675,7 +697,7 @@ def cli(argv):
         imp.add_argument('--'+field,required=True,type=int)
     imp.add_argument('--raw-file',default='solver.full.jsonl')
     sub.add_parser('act').add_argument('action',choices=sorted(ALL_ACTIONS))
-    sub.add_parser('access').add_argument('operation',choices=['project','grant','department-member','identity','unbind-identity','export-relations'])
+    sub.add_parser('access').add_argument('operation',choices=['enterprise-create','project','grant','department-member','identity','unbind-identity','export-relations'])
     practice=sub.add_parser('rehearsal-scope',help='Designate a named scope in an isolated practice-only database')
     practice.add_argument('team');practice.add_argument('scope');practice.add_argument('--reason',required=True)
     arg=ap.parse_args(argv)

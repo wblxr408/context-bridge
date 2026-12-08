@@ -28,8 +28,9 @@ with tempfile.TemporaryDirectory() as td, sync_playwright() as p:
         ctx = browser.new_context(viewport={"width": 1200, "height": 820}, locale="zh-CN")
         ctx.set_default_timeout(6000)
         a, b = ctx.new_page(), ctx.new_page()
-        for page, token in zip((a, b), keys):
+        for page, account, token in zip((a, b), ("林青", "周立"), keys):
             page.goto("http://127.0.0.1:%s/" % srv.server_port)
+            page.get_by_label("企业标识").fill("采购协作演示组");page.get_by_label("组织内账号").fill(account)
             page.get_by_label("成员口令").fill(token)
             page.get_by_role("button", name="进入工作台").click()
             expect(page.get_by_role("heading", name="规则版本", exact=True)).to_be_visible()

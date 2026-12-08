@@ -11,12 +11,13 @@ with tempfile.TemporaryDirectory() as tmp:
     with make_server(reg.path,0) as server,sync_playwright() as p:
         threading.Thread(target=server.serve_forever,daemon=True).start()
         browser=p.chromium.launch(channel='msedge',headless=True)
-        def login(token):
+        def login(account,token):
             pg=browser.new_page();pg.set_default_timeout(5000);pg.goto('http://127.0.0.1:'+str(server.server_port))
+            pg.get_by_label('企业标识').fill('work');pg.get_by_label('组织内账号').fill(account)
             pg.locator('#credential').fill(token);pg.get_by_role('button',name='进入工作台').click()
             pg.get_by_role('button',name='协作与同步').click();return pg
         try:
-            a=login(author)
+            a=login('writer',author)
             a.get_by_role('button',name='规则版本',exact=True).click();a.get_by_role('button',name='新建提案').click()
             for key,value in {'rule':'training-rule','scope':'production','text':'Follow the signoff record.','source':'manual §1','quote':'Approval is required.',
                               'operation':'submit release','outside_operation':'book meeting','source_text':'Approval is required.','fact_at':'2026-12-01T00:00:00Z'}.items():
@@ -35,7 +36,7 @@ with tempfile.TemporaryDirectory() as tmp:
                 'policy':{'clauses':[{'when':{'operation':'ship'},'outcome':'review'}],'default':'out_of_scope'}}))
             a.get_by_role('button',name='创建草稿').click()
             expect(a.get_by_text('shipping · r1',exact=True)).to_be_visible()
-            b=login(other);b.get_by_role('button',name='打开编辑').click();a.get_by_role('button',name='打开编辑').click()
+            b=login('editor',other);b.get_by_role('button',name='打开编辑').click();a.get_by_role('button',name='打开编辑').click()
             b.get_by_label('草稿正文').fill('approval required');b.get_by_role('button',name='保存改动').click()
             expect(b.get_by_text('shipping · r2',exact=True)).to_be_visible()
             a.get_by_label('草稿正文').fill('original proposal');a.get_by_role('button',name='保存改动').click()

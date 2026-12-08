@@ -12,6 +12,7 @@ def run():
             with pw.chromium.launch(headless=True,executable_path=os.getenv('BRIDGE_BROWSER_BINARY')) as browser:
                 page=browser.new_page(viewport={'width':1450,'height':1100},locale='zh-CN')
                 page.set_default_timeout(10000);page.goto(f'http://127.0.0.1:{server.server_port}/')
+                page.get_by_label('企业标识').fill('采购研究小组');page.get_by_label('组织内账号').fill('提案成员')
                 page.get_by_label('成员口令').fill(member);page.get_by_role('button',name='进入工作台',exact=True).click()
                 page.get_by_role('button',name='提案与依据',exact=True).click()
                 expect(page.get_by_role('heading',name='案例、依据与规则判定')).to_be_visible()

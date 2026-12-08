@@ -2,6 +2,7 @@
 import base64
 import json
 import os
+import sqlite3
 import time
 from urllib import parse, request, error
 
@@ -26,14 +27,19 @@ def allowed(db,team,member,scope,mode):
     if actor[0]=='agent':
         sponsor=db.execute('SELECT sponsor FROM agent_grants WHERE team=? AND member=? AND scope=?',(team,member,scope)).fetchone()
         return bool(sponsor and mode!='review' and allowed(db,team,sponsor[0],scope,mode))
+    import org_enterprise
+    if org_enterprise.managed(db,team) and not org_enterprise.scope_allowed(db,team,member,scope,mode):return False
     if mode=='review' and actor[0]!='reviewer':return False
     if not db.execute('SELECT 1 FROM org_projects WHERE team=? AND scope=?',(team,scope)).fetchone():return True
+    from org_relations import remote_check
+    return project_level(db,team,member,scope)>=LEVELS[mode] and remote_check(team,member,scope,mode)
+
+def project_level(db,team,member,scope):
     levels=db.execute("""SELECT level FROM org_grants AS g WHERE team=? AND scope=? AND
         ((subject_type='member' AND subject=?) OR (subject_type='department' AND EXISTS
           (SELECT 1 FROM org_departments WHERE team=g.team AND department=g.subject AND member=?)))""",
         (team,scope,member,member))
-    from org_relations import remote_check
-    return any(LEVELS[row[0]]>=LEVELS[mode] for row in levels) and remote_check(team,member,scope,mode)
+    return max((LEVELS[row[0]] for row in levels), default=0)
 
 def require_scope(db,team,member,scope,mode):
     if not allowed(db,team,member,scope,mode):fail(403,'No current project permission')
@@ -72,11 +78,16 @@ def admin(db,cmd,p):
         u=parse.urlsplit(p['issuer'])
         if u.scheme!='https' or not u.hostname or u.username or u.password or u.query or u.fragment:fail(400,'Issuer must be a trusted HTTPS realm')
         v=(p['issuer'],p['subject'],team,p['member'])
-        if cmd=='unbind-identity':db.execute('DELETE FROM org_identities WHERE issuer=? AND subject=? AND team=? AND member=?',v)
+        import org_enterprise
+        table = org_enterprise.identity_table(db,team)
+        if cmd=='unbind-identity':
+            db.execute(f'DELETE FROM {table} WHERE issuer=? AND subject=? AND team=? AND member=?',v)
         else:
-            current=db.execute('SELECT team,member FROM org_identities WHERE issuer=? AND subject=?',v[:2]).fetchone()
-            if current and tuple(current)!=v[2:]:fail(409,'Identity already bound')
-            db.execute('INSERT OR IGNORE INTO org_identities VALUES(?,?,?,?)',v)
+            try:
+                db.execute(f'INSERT INTO {table} VALUES(?,?,?,?)',v)
+            except sqlite3.IntegrityError:
+                if not db.execute(f'SELECT 1 FROM {table} WHERE issuer=? AND subject=? AND team=? AND member=?',v).fetchone():
+                    fail(409,'Identity already bound')
     ev=audit(db,team,'[host]',cmd,detail=json.dumps({k:v for k,v in p.items() if k not in ('issuer','subject') or cmd=='grant'},ensure_ascii=False))
     if 'scope' in p:db.execute('INSERT INTO org_event_scopes VALUES(?,?)',(ev,p['scope']))
     return {'updated':True,'operation':cmd}

@@ -114,11 +114,9 @@ def request(cfg,method,suffix,payload=None):
 def pull(path,token,scope,issue):
     issue=wf.canonical_id(issue);reg=OrgRegistry(path)
     with reg.transaction() as db:
-        from org_rules import digest
-        ident=db.execute('SELECT team,member,role FROM members WHERE token=?',(digest(token or ''),)).fetchone()
-        if not ident:wf.fail(401,'Invalid or revoked member token')
-        if ident['role']=='agent':wf.fail(403,'Agent may not import external issues')
-        team,member=ident['team'],ident['member'];wf.scope_access(db,team,member,scope,'write')
+        team,member,role=reg.identity(db,token or '',None)
+        if role=='agent':wf.fail(403,'Agent may not import external issues')
+        wf.scope_access(db,team,member,scope,'write')
         cfg=wf.binding(db,team,scope,'paperclip')
         code,record=request(cfg,'GET','/api/issues/'+issue)
         if code==404:
@@ -149,7 +147,7 @@ def make_receiver(path,team,scope,port=8766):
                 self.headers.get_all('Origin') not in (None,['http://'+host])) or self.headers.get('Sec-Fetch-Site')=='cross-site':
                 return self.reply(403,{'error':'Local producer required'})
             auth=self.headers.get_all('Authorization',[])
-            if len(auth)!=1 or not auth[0].startswith('Bearer ') or len(auth[0])>264:return self.reply(401,{'error':'Member token required'})
+            if len(auth)!=1 or not auth[0].startswith('Bearer ') or len(auth[0])>(16507 if auth[0].startswith('Bearer sso.') else 264):return self.reply(401,{'error':'Member token required'})
             lengths=self.headers.get_all('Content-Length',[])
             if self.headers.get('Transfer-Encoding') or len(lengths)!=1 or not lengths[0].isascii() or not lengths[0].isdigit() or len(lengths[0])>8:
                 return self.reply(400,{'error':'A content length is required'})
@@ -157,14 +155,12 @@ def make_receiver(path,team,scope,port=8766):
             n=int(lengths[0])
             if n>512000:return self.reply(413,{'error':'RunEvent exceeds size limit'})
             try:
-                from org_rules import digest
                 record=json.loads(self.rfile.read(n).decode('utf-8'))
                 with reg.transaction() as db:
-                    ident=db.execute('SELECT team,member,role FROM members WHERE token=?',(digest(auth[0][7:]),)).fetchone()
-                    if not ident:wf.fail(401,'Invalid or revoked member token')
-                    if ident['team']!=team or ident['role']=='agent':wf.fail(403,'Unauthorized producer for this binding')
-                    wf.scope_access(db,team,ident['member'],scope,'write');cfg=wf.binding(db,team,scope,'openlineage')
-                    r=wf.ingest(db,team,ident['member'],cfg,record,'authenticated_push')
+                    enterprise,member,role=reg.identity(db,auth[0][7:],None)
+                    if enterprise!=team or role=='agent':wf.fail(403,'Unauthorized producer for this binding')
+                    wf.scope_access(db,team,member,scope,'write');cfg=wf.binding(db,team,scope,'openlineage')
+                    r=wf.ingest(db,team,member,cfg,record,'authenticated_push')
                 return self.reply(201 if r['new'] else 200,r)
             except RegistryError as exc:return self.reply(exc.status,{'error':str(exc)})
             except (ValueError,UnicodeError,RecursionError):return self.reply(400,{'error':'Invalid RunEvent JSON'})

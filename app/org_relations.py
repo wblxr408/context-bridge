@@ -27,6 +27,22 @@ def export(db,team):
          'departments':{d:oid('department',team,d) for d in sorted(depts)}}
     tuples=[]
     def link(u,r,o):tuples.append(dict(user=u,relation=r,object=o))
+    import org_enterprise
+    if org_enterprise.managed(db,team):
+        from org_access import LEVELS, project_level
+        # Department grants are upper bounds. Export the effective appointment of each human.
+        for scope in projects:
+            for member in people:
+                level = project_level(db,team,member,scope)
+                for mode in ('review','write','read'):
+                    if level >= LEVELS[mode] and org_enterprise.scope_allowed(db,team,member,scope,mode):
+                        person, project = ids['members'][member], ids['projects'][scope]
+                        link(person,'active_member',project)
+                        link(person,mode+'_grant',project)
+                        if mode == 'review':
+                            link(person,'qualified_reviewer',project)
+                        break
+        return {'schema':'context-bridge.managed-human-projects.v1','team':team,'authorization_model':model,'tuples':tuples,'ids':ids}
     for d,m in db.execute('SELECT department,member FROM org_departments WHERE team=? ORDER BY department,member',(team,)):
         if m in people:link(ids['members'][m],'member',ids['departments'][d])
     for s in projects:

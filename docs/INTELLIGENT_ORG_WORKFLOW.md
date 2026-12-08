@@ -1,6 +1,24 @@
 # 智能组织工作流
 
-组织账本沿用 SQLite。成员使用 `python app/org_rules.py --db ORG.db act 操作名`，通过标准输入传 JSON，宿主用环境变量 `BRIDGE_MEMBER_TOKEN` 提供凭据。工作台 `/api` 和 `/api/memory` 使用同一个注册表。以下命令从仓库根目录运行。
+组织账本沿用 SQLite。成员使用 `python app/memory_cli.py org --db ORG.db act 操作名`，通过标准输入传 JSON，宿主用环境变量 `BRIDGE_MEMBER_TOKEN` 提供凭据。工作台 `/api` 和 `/api/memory` 使用同一个注册表。以下命令从仓库根目录运行。
+
+## 企业登录与团队管理
+
+宿主为每个人发放独立账号和口令。以下 PowerShell 示例为 `acme` 开通董事长、董事和总经理三个账号。将每个 `enroll` 返回的口令单独交给对应人员。接入已有账本时使用现有 team 标识和已开通账号。
+
+```powershell
+python app/memory_cli.py org --db ORG.db enroll acme chen
+python app/memory_cli.py org --db ORG.db enroll acme lin
+python app/memory_cli.py org --db ORG.db enroll acme zhou
+'{"team":"acme","chair":"chen"}' | python app/memory_cli.py org --db ORG.db access enterprise-create
+python app/org_web.py --db ORG.db
+```
+
+在工作台输入企业标识、组织内账号和成员口令。董事长在“组织管理”任命个人董事和总经理。总经理创建团队、任命负责人并分配业务范围。每个团队创建后即有一个同名范围，负责人可任免本团队成员。规则提案选择 `@enterprise` 进入企业治理范围，在任董事一人即可批准其他人提出的版本。各团队可查阅企业治理范围，团队间的读写按任命及项目授权核定。身份级别从董事长的 5 到团队成员的 1，具体操作由职责和范围共同确定。
+
+命令行登录时，在 `BRIDGE_MEMBER_TOKEN` 提供个人口令或已绑定的 `oidc:` 凭证，向 `act enterprise-login` 传入 `{"enterprise":"acme","account":"chen"}`。随后用返回的会话 token 调用 `act`；`act enterprise-logout` 接收空对象并结束该会话。会话最长八小时，调岗、撤权和口令轮换立即使旧会话失效。OIDC 会话在使用时复查上游身份，后台离线交付使用本地账号授权。
+
+**接入旧账本**时，`enterprise-create` 立即启用企业边界。原有数据和每个人的登录凭证保留，员工取得任命、历史范围分配到团队后才能按权限访问。启用前已登记的外部身份随企业迁入。已有项目授权继续限制员工可执行的操作。
 
 ## 发起团队任务
 
@@ -64,5 +82,7 @@ python app/org_federation.py --db DEST.db pull review origin manual 1
 发送方成员先通过注册表 `artifact-offer` 提交 scope、peer、artifact、generation 和 base64 的 content。单个版本最多 16 MiB，每块 32 KiB。接收端持久化完整清单与已收块，断线后重复 pull 即可补收缺块；`artifact-read` 只返回完整交付的内容。宿主可用 `revoke-export TEAM SCOPE PEER` 取消后续读取。已经交付到另一组织的数据由该组织管理。
 
 ## 验收范围
+
+企业治理在 Windows 本机通过 32 个行为测试，覆盖企业身份、旧账本接入、董事独立审批、调岗撤权、项目授权和原有组织工作流。另用 Playwright 驱动 Edge，实际完成董事长任命总经理、切换账号和总经理创建团队。企业 SSO 用例使用模拟上游主体，OpenFGA 用例核对导出关系；真实企业身份源和远程关系服务属于部署验收。
 
 2026-12-08 在 Windows 本机验证了本次新增的 18 个行为用例。OpenSpec 严格校验与 Ruff 的 F/E9 检查通过。行为用例在 `tests/test_intelligent_org.py` 和 `tests/test_org_node_exchange.py`。验收使用临时 SQLite 账本、实际 MCP stdio、OPA v1.23.0、本机两个独立 HTTP 节点、固定版本的 CoEvo 和本机 EvolveLab 镜像。原生快照用例固定模型返回，验证容器写入、撤回后的快照状态和下一次读取。进化治理用例在可执行检索程序上验证独立审核、新反馈影子比较与父代回滚。真实组织间 TLS、真实模型生成的下一代 provider，以及各客户端安装后的 Hook 属于部署验收。
