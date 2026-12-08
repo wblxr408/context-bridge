@@ -26,6 +26,8 @@
 
 原生比较也支持任务结果。给 `feedback` 提交 `expected_answers` 和可选 `context`，候选会用自身取回的记忆回答任务。宿主在回答之后与成员接受的答案比较，将成败、回答和模型消耗计入选代。
 
+当生成的 provider 在实际轨迹上执行失败时，系统可以按错误修复其代码，并在原来的案例上重试一次，保存修复前后的编号和结果。可用 `repair: false` 关闭本轮修复。
+
 ## CoEvo-Mem
 
 Bridge 和 Rail 共用同一个检索、图更新和路由学习内核。Bridge 的节点直接引用不可改写的 `step`。用 `coevo_begin` 以事件 ID 和查询取得这次实际曝光的记忆，结束后用 `coevo_finish` 登记该事件的 `step`、数值奖励及终局成功标记。`coevo_advance` 交替训练路由和更新记忆，`coevo_recall` 用确定性策略只读检索。`coevo_history` 可用按时间排列的步骤初始化历史图，并可选 `fixed` 固定图。`coevo_cancel` 释放未完成事件。该内核按作者附录 A 实现。[论文与算法](https://arxiv.org/html/2608.01739v2) · [Rail 调用说明](https://github.com/wblxr408/ContextRail/blob/2b604157dc2240bce110bb5b7ac5824303f7f34a/COEVO_MEMORY.md)

@@ -62,6 +62,51 @@ class MemoryLifecycle(unittest.TestCase):
             "amount confirmed",
         )
 
+    def test_broken_descendant_can_be_repaired_and_selected_without_changing_parent(
+        self,
+    ):
+        from unittest.mock import patch
+        import memory_evolution as programs
+
+        for i in range(2):
+            self.call(
+                "feedback", event=str(i), query="invoice", expected_answers=["refund"]
+            )
+        broken = {
+            "provider": "learner",
+            "configuration": {
+                "provider_code": {
+                    "class_name": "Learner",
+                    "module_name": "learner",
+                    "code": "broken",
+                }
+            },
+        }
+
+        def compare(candidate, rows, cases):
+            if candidate == broken:
+                raise RegistryError(422, "Provider rejected a stored trajectory")
+            return {
+                "id": programs.ident(candidate),
+                "quality": float(candidate["provider"] == "learner"),
+                "tokens": 1,
+                "elapsed": 1,
+            }
+
+        with (
+            patch("org_native_evolution.diagnose", return_value={}),
+            patch("org_native_evolution.generate", return_value=[broken]),
+            patch("org_native_evolution.score", side_effect=compare),
+            patch(
+                "org_memory_runtime.chat",
+                return_value={"source": "class Learner: pass"},
+            ),
+        ):
+            result = self.call("native_evolve", generation=0, candidates=1)
+        self.assertEqual(result["program"]["provider"], "learner")
+        self.assertEqual(result["failures"][0]["repaired_as"], result["winner"])
+        self.assertEqual(broken["configuration"]["provider_code"]["code"], "broken")
+
     def test_team_can_use_failed_trajectory_in_next_task_and_freeze_graph(self):
         self.call(
             "record",

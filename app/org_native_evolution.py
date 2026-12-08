@@ -418,13 +418,43 @@ def execute(c, op, d):
     failures = []
     from org_rules import RegistryError
 
-    for i, p in programs.items():
+    for i, p in list(programs.items()):
         try:
             scores.append(score(p, rows, cases[:split]))
         except RegistryError as exc:
             if exc.status != 422 or i == evo.ident(parent):
                 raise
-            failures.append({"id": i, "error": str(exc)})
+            failure = {"id": i, "error": str(exc)}
+            failures.append(failure)
+            if d.get("repair", True) is False:
+                continue
+            from org_memory_runtime import chat
+
+            cfg = p["configuration"]
+            original = cfg["provider_code"]
+            fix = chat(
+                "Repair the memory provider after this task failure. Keep its registered class and EvolveLab interfaces. Return the complete corrected Python module in the JSON string source.",
+                {"provider": original, "error": str(exc), "diagnosis": diagnosis},
+            )
+            source = fix.get("source") if isinstance(fix, dict) else None
+            if not isinstance(source, str) or not 0 < len(source) <= SOURCE_LIMIT:
+                continue
+            repaired = {
+                **p,
+                "configuration": {**cfg, "provider_code": {**original, "code": source}},
+            }
+            identity = evo.ident(repaired)
+            if identity in programs:
+                continue
+            programs[identity] = repaired
+            try:
+                scores.append(score(repaired, rows, cases[:split]))
+            except RegistryError as repair_error:
+                if repair_error.status != 422:
+                    raise
+                failure["repair_error"] = str(repair_error)
+            else:
+                failure["repaired_as"] = identity
     if not any(s["id"] != evo.ident(parent) for s in scores):
         k.fail(422, "No descendant processed the recorded tasks")
     shortlisted = list(
