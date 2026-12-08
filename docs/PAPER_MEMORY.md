@@ -14,9 +14,9 @@
 
 ## MemEvolve 与递归自我改进
 
-`native_catalog` 列出作者 EvolveLab 的 13 个 provider 和活动代。`native_write` 将新轨迹通过 `take_in_memory` 写入所选 provider，保存它的存储快照。`native_read` 通过 `provide_memory` 支持任务开始时的 `begin` 与执行中的 `in`。`native_tool` 可按已检索的 API 记忆编号在同一类隔离环境内调用它。`provider` 选择原生系统，`generation` 选择已保存的胜出代。默认选择最近一代。
+`native_catalog` 列出作者 EvolveLab 的 13 个 provider 和活动代。`native_write` 将新轨迹通过 `take_in_memory` 写入所选 provider，保存它的存储快照。`native_read` 通过 `provide_memory` 支持任务开始时的 `begin` 与执行中的 `in`。`native_tool` 可按已检索的 API 记忆编号在同一类隔离环境内调用它。`provider` 选择原生系统，`generation` 选择已激活的代。新增候选需要独立验证、影子比较和人工激活，默认读取当前活动代。[组织工作流与运行示例](INTELLIGENT_ORG_WORKFLOW.md)
 
-用 `feedback` 登记后续检索实际有用的来源，包含独立的 `event`、`query` 和 `relevant` 步骤列表。`native_evolve` 使用记录的轨迹、作者的反馈聚合器以及成员反馈诊断当前 provider。作者的 `PhaseGenerator` 和 `MemorySystemCreator` 生成并注册新的 Python provider。Bridge 让候选实际写入轨迹、返回记忆，以成员记录的相关来源、模型 token 和耗时进行两轮筛选，保存选中代码、竞争候选、比较记录和父代。下一代在选中代码的基础上生成。独立的 `evolve` 操作让不调用模型的宿主也能演进字段写入、索引、保留和排序程序，读取时选用 `mode: provider`。它可以通过 `model_generate: true` 追加模型设计的程序。
+用 `feedback` 登记后续检索实际有用的来源，包含独立的 `event`、`query` 和 `relevant` 步骤列表。`native_evolve` 使用记录的轨迹、作者的反馈聚合器以及成员反馈诊断当前 provider。作者的 `PhaseGenerator` 和 `MemorySystemCreator` 生成并注册新的 Python provider。Bridge 让候选实际写入轨迹、返回记忆，以成员记录的相关来源、模型 token 和耗时进行两轮筛选，保存选中代码、竞争候选、比较记录和父代。新候选从当前活动代派生。独立的 `evolve` 操作让不调用模型的宿主也能演进字段写入、索引、保留和排序程序，读取时选用 `mode: provider`。它可以通过 `model_generate: true` 追加模型设计的程序。
 
 ```json
 {"scope":"ops","op":"native_evolve","generation":0,"rounds":2,"run":"invoice-maintenance","candidates":3}

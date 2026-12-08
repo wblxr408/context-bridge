@@ -6,6 +6,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import secrets
 import sqlite3
+import threading
+import time
+from urllib.parse import urlsplit, parse_qs
+import org_federation
 
 from org_rules import OrgRegistry, RegistryError, ALL_ACTIONS
 
@@ -42,6 +46,8 @@ class Workbench(BaseHTTPRequestHandler):
     def do_GET(self):
         if not self.valid_host():
             return self.reply(403, {"error": "当前工作台仅可从本机访问"})
+        if urlsplit(self.path).path == "/events":
+            return self.event_stream()
         if self.path != "/":
             return self.reply(404, {"error": "未知页面"})
         nonce = secrets.token_urlsafe(24)
@@ -50,9 +56,68 @@ class Workbench(BaseHTTPRequestHandler):
             page=page.replace(marker,PAGE.with_name(source).read_text(encoding="utf-8"))
         self.reply(200,page.replace("{{NONCE}}",nonce),True,nonce)
 
+    def event_stream(self):
+        auth=self.headers.get_all("Authorization",[])
+        if len(auth)!=1 or not auth[0].startswith("Bearer "): return self.reply(401,{"error":"Bearer required"})
+        scope=parse_qs(urlsplit(self.path).query).get("scope",[""])[0]
+        cursor=self.headers.get("Last-Event-ID","0")
+        if not cursor.isascii() or not cursor.isdecimal() or len(cursor)>18: return self.reply(400,{"error":"Invalid cursor"})
+        if not self.server.stream_slots.acquire(False): return self.reply(429,{"error":"Stream capacity reached"})
+        started=False
+        try:
+            self.connection.settimeout(2)
+            until=time.monotonic()+60
+            after=int(cursor)
+            while time.monotonic()<until:
+                page=self.server.registry.execute(auth[0][7:],"events-page",{"scope":scope,"after":after})
+                if not started:
+                    self.send_response(200)
+                    self.send_header("Content-Type","text/event-stream")
+                    self.send_header("Cache-Control","no-store")
+                    self.end_headers()
+                    self.wfile.write(b": connected\n\n")
+                    self.wfile.flush()
+                    started=True
+                for item in page["events"]:
+                    # Acquire a short transaction at egress; revocation and delivery are serialized.
+                    reg=self.server.registry
+                    token=auth[0][7:]
+                    from org_access import introspect,require_scope
+                    principal=introspect(token[5:]) if token.startswith("oidc:") else None
+                    with reg.transaction() as db:
+                        team,member,role=reg.identity(db,token,principal)
+                        if role=="agent":
+                            from org_leases import authorize
+                            authorize(db,token,"events-page",{"scope":scope})
+                        require_scope(db,team,member,scope,"read")
+                        after=item["id"]
+                        self.wfile.write(f"id: {after}\ndata: {json.dumps(item)}\n\n".encode())
+                        self.wfile.flush()
+                if not page["events"]: time.sleep(0.25)
+        except RegistryError as exc:
+            if not started: self.reply(exc.status,{"error":str(exc)})
+        except OSError:
+            pass
+        finally:
+            self.close_connection=True
+            self.server.stream_slots.release()
+
     def do_POST(self):
         if not self.valid_host():
             return self.reply(403, {"error": "当前工作台仅可从本机访问"})
+        if self.path=="/federation":
+            auth=self.headers.get_all("Authorization",[])
+            if len(auth)!=1 or not auth[0].startswith("Bearer "): return self.reply(401,{"error":"Peer credential required"})
+            lengths=self.headers.get_all("Content-Length",[])
+            if self.headers.get("Transfer-Encoding") or len(lengths)!=1 or not lengths[0].isascii() or not lengths[0].isdecimal() or len(lengths[0])>4:
+                return self.reply(400,{"error":"Invalid envelope size"})
+            try:
+                d=json.loads(self.rfile.read(int(lengths[0])))
+                if not isinstance(d,dict): raise ValueError
+                result=org_federation.serve(self.server.registry,auth[0][7:],d)
+            except RegistryError as exc: return self.reply(exc.status,{"error":str(exc)})
+            except (ValueError,RecursionError): return self.reply(400,{"error":"Invalid envelope"})
+            return self.reply(200,result)
         if self.path not in ("/api","/api/memory"):
             return self.reply(404, {"error": "未知接口"})
         if self.headers.get_all("Origin", []) != ["http://" + self.headers["Host"]]:
@@ -89,10 +154,23 @@ class Workbench(BaseHTTPRequestHandler):
         self.reply(200, result)
 
 
+class OrgServer(ThreadingHTTPServer):
+    def service_actions(self):
+        if time.monotonic() < self.next_maintenance: return
+        self.next_maintenance=time.monotonic()+30
+        from org_leases import reclaim
+        with self.registry.transaction() as db:
+            for (team,) in db.execute("SELECT DISTINCT team FROM org_leases WHERE revoked=0").fetchall():
+                reclaim(db,team)
+            db.execute("DELETE FROM org_exposures WHERE expires<=unixepoch()")
+
+
 def make_server(db_path, port=8764):
     registry = OrgRegistry(db_path)
-    server = ThreadingHTTPServer(("127.0.0.1", port), Workbench)
+    server = OrgServer(("127.0.0.1", port), Workbench)
     server.registry = registry
+    server.next_maintenance=time.monotonic()+30
+    server.stream_slots = threading.BoundedSemaphore(16)
     return server
 
 

@@ -19,9 +19,16 @@ def run(c, op, d):
         from contextrail import coevo as alg, coevo_runtime as rt
     except ImportError:
         k.fail(503, "Install the ContextRail revision pinned in requirements.txt")
+    from org_model_budget import current
+    if current.get():
+        from org_coevo_metered import Adapter
+        rt=Adapter(rt,alg)
     history = c.all("coevo_state")
     g = history[-1]["graph"] if history else alg.empty()
     generation = len(history)
+    if c.excluded:
+        g["nodes"] = {i:v for i,v in g["nodes"].items() if i not in c.excluded}
+        g["edges"] = [edge for edge in g["edges"] if not c.excluded.intersection(edge[:2])]
 
     def save():
         c.put("coevo_state", str(generation + 1), {"graph": g})
@@ -31,6 +38,8 @@ def run(c, op, d):
     pending = (
         last if last and c.get("coevo_close", last["event"], False) is None else None
     )
+    if pending and op in {"coevo_finish", "coevo_begin"} and any(h["id"] in c.excluded for h in pending["hits"]):
+        k.fail(409,"Exposed memory changed; cancel this interaction")
     if op in {"coevo_finish", "coevo_begin", "coevo_cancel"}:
         event = k.text(d.get("event"))
         closed = c.get("coevo_close", event, False)
@@ -113,6 +122,7 @@ def run(c, op, d):
         return {"phase": "router", "steps": len(g["nodes"])}
     if not pending or pending["event"] != event:
         k.fail(409, "Begin this interaction before recording the outcome")
+    if d.get("step") in c.excluded: k.fail(409,"Stale trace cannot reinforce a route")
     raw = c.get("raw", k.text(d.get("step")))
     reward = d.get("reward")
     success = d.get("success")
@@ -154,7 +164,8 @@ def run(c, op, d):
         )
         alg.insert(g, step, meta, q=q, content=content, trajectory=trajectory)
         alg.link(g, step, rt.time_links(g, step, d.get("previous")), {"time"})
-        rt.refresh(g, d.get("repairs"))
+        if not current.get():
+            rt.refresh(g, d.get("repairs"))
     save()
     c.put("coevo_close", event, {"input": d, "result": result})
     return result

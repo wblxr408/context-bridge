@@ -61,6 +61,7 @@ def bind(db, team, member, data):
     if revision['status'] != 'proposed':
         k.fail(409, 'Add run bindings before the version is published')
     db.execute('INSERT INTO kn_run_traces VALUES(?,?,?,?,?,?)', (*key, member, compilation))
+    db.execute("INSERT OR IGNORE INTO memory_rule_links VALUES(?,?,?,?,?)",(team,bundle['scope'],step,rule,version))
     k.audit(db, team, member, 'knowledge_trace_bind', rule, version, evidence)
     return {'recorded':True}
 
