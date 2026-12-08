@@ -1,5 +1,7 @@
 # Third-party notices
 
+The optional memory runtime uses the authors’ WikiTrace compiler and renderers and MemEvolve generation, creation, feedback and EvolveLab provider modules. The worker image includes the upstream license from the pinned revision. The distribution of each upstream project is governed by its own license. [WikiTrace](https://github.com/yukyeongleee/wikitrace/tree/dc06570f2fc69e20d36fede62128a806e35edfcd) · [MemEvolve](https://github.com/bingreeky/MemEvolve/tree/6035d5659d7a092dbfa6a87b1a32a3cee652ba54)
+
 `app/vendor/watchdog` contains watchdog 6.0.0, distributed under Apache License 2.0.
 Original license, copyright and author files are retained in
 `app/vendor/watchdog-6.0.0.dist-info/`.

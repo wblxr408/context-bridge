@@ -53,7 +53,7 @@ class Workbench(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self.valid_host():
             return self.reply(403, {"error": "当前工作台仅可从本机访问"})
-        if self.path != "/api":
+        if self.path not in ("/api","/api/memory"):
             return self.reply(404, {"error": "未知接口"})
         if self.headers.get_all("Origin", []) != ["http://" + self.headers["Host"]]:
             return self.reply(403, {"error": "请从本机工作台提交"})
@@ -68,14 +68,17 @@ class Workbench(BaseHTTPRequestHandler):
         if self.headers.get("Transfer-Encoding") or len(lengths) != 1 or not lengths[0].isascii() or not lengths[0].isdecimal() or len(lengths[0]) > 8:
             return self.reply(400, {"error": "请求长度无效"})
         length = int(lengths[0])
-        if length > 65536:
-            return self.reply(413, {"error": "请求超过 64 KiB"})
+        limit = 8*1024*1024 if self.path=="/api/memory" else 65536
+        if length > limit:
+            return self.reply(413, {"error": "请求超过该接口限额"})
         try:
             msg = json.loads(self.rfile.read(length).decode("utf-8"))
             if (not isinstance(msg, dict) or set(msg) != {"action", "data"}
                     or not isinstance(msg["action"], str) or msg["action"] not in ACTIONS
                     or not isinstance(msg["data"], dict)):
                 return self.reply(400, {"error": "未知操作或参数"})
+            if self.path=="/api/memory" and msg["action"]!="knowledge_memory":
+                return self.reply(400, {"error":"此接口只接受记忆操作"})
             result = self.server.registry.execute(auth[0][7:], msg["action"], msg["data"])
         except RegistryError as exc:
             return self.reply(exc.status, {"error": str(exc)})

@@ -1,5 +1,7 @@
 # Context Bridge
 
+组织工作台可从完整任务轨迹生成记忆、追溯原文、演进维护程序并使用记忆图检索。[WikiTrace、MemEvolve 与 CoEvo-Mem 操作说明](docs/PAPER_MEMORY.md)
+
 组织管理工作台的最新功能见[实现清单](docs/ORGANIZATION_TODO.md)。[规则提案与依据](docs/KNOWLEDGE.md)、[跨部门权限和外部身份](docs/PROJECT_ACCESS.md)、[协作编辑与跨系统作业](docs/WORKFLOW.md)均附运行入口。
 
 [组织功能 TODO 与验收](docs/ORGANIZATION_TODO.md) · [双人试用包和评分说明](docs/study/README.md) · [比较直接与间接影响的界面](docs/research/indirect-impact-workbench.png)

@@ -1,6 +1,8 @@
 # Versions recorded from the Python 3.12 environment used for the 2026-10-13 acceptance.
 basic-memory==0.23.2
 fastembed==0.8.1
+wikitrace @ git+https://github.com/yukyeongleee/wikitrace.git@dc06570f2fc69e20d36fede62128a806e35edfcd
+contextrail @ git+https://github.com/wblxr408/ContextRail.git@2b604157dc2240bce110bb5b7ac5824303f7f34a
 PyYAML==6.0.3
 numpy==2.5.3
 tokenizers==0.23.2

@@ -17,6 +17,7 @@ window.mountOrgKnowledge = function mountOrgKnowledge(container, act) {
     task=field("task","任务"),result=field("result","成果版本标识");
   const definitions={
     view:["查阅项目现有记录",[]],
+    memory:["使用轨迹记忆与递归进化",[field("request","操作 JSON（record、compile、recall、read、cite、feedback、evolve、history）",'{"op":"recall","mode":"wikitrace","query":"发票审核"}',"area")]],
     trace_bind:["为草案依据关联 WikiTrace 运行记录",[rule,ver,field("evidence","草案中的依据 ID","e"),field("record","compilations.jsonl 中的一条编译记录","","area")]],
     maintenance:["查看规则原文、依赖与维护建议",[rule,ver,field("limit","可保留的依据条数","2","number"),field("holdout","可选：独立案例 JSON 数组，每项含 id、evidence","","area"),field("memevolve","可选：分析原文 source 和任务到依据的 mapping（JSON）","","area")]],
     sources:["登记不可改写的原文",[field("source_id","原文标识","guide"),field("fact_at","事实时间（带时区）","2026-01-01T10:00:00+08:00"),field("text","原文；可识别部分中英文限额、义务和逐行字段","采购报销上限为 500 元。\nMembers may submit reports.","area")]],
@@ -37,9 +38,37 @@ window.mountOrgKnowledge = function mountOrgKnowledge(container, act) {
     support_status:["查看依据变动后还能否支持成果",[task,result]]
   };
   for(const [key,[name]] of Object.entries(definitions)){const o=el("option",name);o.value=key;pick.append(o);}
+  const memoryOps = {
+    recall:["检索 WikiTrace 洞见与相似任务",{query:"发票审核",mode:"wikitrace"}],
+    record:["记录一次完整任务",{step:"step-0001",task:"发票审核",turns:[{role:"assistant",content:"核对发票抬头"}],outcome:"success",result:"抬头一致"}],
+    compile:["从原始轨迹编译洞见",{step:"step-0001"}],
+    read:["查阅原始轮次",{step:"step-0001",layer:"raw",start:1,end:1}],
+    cite:["登记任务实际引用的记忆",{task:"报销复核",references:[{step:"step-0001",layer:"raw",turn:1}]}],
+    bind:["把原始轮次关联到规则草案",{rule:"R",version:1,evidence:"e",step:"step-0001",turn:1}],
+    feedback:["登记后续检索的有用来源",{event:"review-1",query:"报销",relevant:["step-0001"]}],
+    evolve:["运行维护程序的多代进化",{generation:0,rounds:2,run:"maintenance-1"}],
+    history:["查阅进化谱系与引用",{}],
+    native_catalog:["查看作者的记忆系统及当前代",{}],
+    native_write:["将新轨迹写入原生 provider",{}],
+    native_read:["从原生 provider 提取记忆",{query:"发票审核",status:"begin"}],
+    native_tool:["使用已检索的 API 记忆",{query:"发票审核",id:"已返回的记忆编号",arguments:{}}],
+    native_evolve:["生成并使用下一代 Python provider",{generation:0,rounds:1,run:"native-1",candidates:3}],
+    coevo_history:["用历史会话初始化记忆图",{steps:["step-0001"],fixed:false}],
+    coevo_begin:["开始使用组织记忆的任务",{event:"task-1",query:"发票审核"}],
+    coevo_finish:["按任务结果更新记忆图或路由",{event:"task-1",step:"step-0001",reward:1,success:true}],
+    coevo_recall:["从组织记忆图检索",{query:"发票审核"}],
+    coevo_advance:["切换路由与记忆阶段",{}],
+    coevo_cancel:["取消未完成的任务",{event:"task-1"}]
+  };
   let current={};
   function render(){fields.replaceChildren();current={};
     for(const d of definitions[pick.value][1]){const control=el(d.kind==="area"?"textarea":"input");if(d.kind==="number"){control.type="number";control.min="0";}control.value=d.example;if(d.kind==="area")control.rows=3;
+      if(pick.value==="memory" && d.key==="request"){
+        const operation=el("select");
+        for(const [key,[name]] of Object.entries(memoryOps)){const option=el("option",name);option.value=key;operation.append(option);}
+        const example=()=>{control.value=JSON.stringify({op:operation.value,...memoryOps[operation.value][1]},null,2);};
+        operation.addEventListener("change",example);example();control.rows=8;fields.append(line("记忆操作",operation));
+      }
       const wrap=el("p");wrap.append(line(d.label,control));fields.append(wrap);current[d.key]=[control,d.kind];}}
   pick.addEventListener("change",render);render();
   const labels={supported:"仍有有效依据",unsupported:"已失去登记的结构化依据",human_review:"需要人工解释"};
@@ -50,7 +79,16 @@ window.mountOrgKnowledge = function mountOrgKnowledge(container, act) {
   }
   function explain(v){
     summary.replaceChildren();if(!v||typeof v!=="object")return;
-    if(v.strategies && v.dependents){
+    if(v.winner){
+      summary.append(el("p","当前第 "+v.generation+" 代，选中 "+v.winner));
+      const rounds=v.generations || [v];
+      table("进化谱系",["代数","父代","选中的后代"],rounds.map(g=>[g.generation,g.parent,g.winner]));
+    }else if(v.insights && v.recommended){
+      table("相似任务",["编号","任务","结果"],v.recommended.map(r=>[r.step,r.task,r.outcome]));
+      table("可复用洞见",["原始任务","做法","适用条件"],v.insights.map(i=>[i.step,i.guideline,i.applicability]));
+    }else if(v.entries && v.phase){
+      table("本次取回的组织记忆",["原始任务","结果","经验"],v.entries.map(i=>[i.step,i.outcome,i.content]));
+    }else if(v.strategies && v.dependents){
       const strategyNames={registration:"按登记顺序",case_coverage:"优先覆盖冻结案例",observed_failures:"优先复核历史错误"};
       summary.append(el("p","规则 "+v.rule+"@"+v.version+"。按本次案例覆盖数建议："+strategyNames[v.recommended]+"。"));
       table("规则依据",["依据","引文","原文","运行结果"],v.evidence.map(e=>[e.id,e.quote,e.original,e.trace?.outcome]));
@@ -73,6 +111,7 @@ window.mountOrgKnowledge = function mountOrgKnowledge(container, act) {
     try {const op=pick.value,s=scope.value.trim();let p={};
       for(const [k,[ctrl,kind]] of Object.entries(current)){const val=ctrl.value.trim();if(val==="")continue;p[k]=kind==="number"?Number(val):val;}
       if(["view","sources","propose","support","support_status","graphiti_bind","graphiti_read"].includes(op))p.scope=s;
+      if(op==="memory")p={...JSON.parse(p.request),scope:s};
       if(op==="trace_bind")p.record=JSON.parse(p.record);
       if(op==="maintenance"){
         for(const key of ["holdout","memevolve"])if(p[key])p[key]=JSON.parse(p[key]);

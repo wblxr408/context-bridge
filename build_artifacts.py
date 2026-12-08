@@ -6,7 +6,7 @@ import zipfile
 
 ROOT = Path(__file__).parent
 OUTPUTS = ROOT.parents[1] / 'outputs'
-DIRECTORIES = ('app', 'context-bridge', 'engineering-memory', 'tests', 'openspec', 'docs')
+DIRECTORIES = ('app', 'native-memory', 'context-bridge', 'engineering-memory', 'tests', 'openspec', 'docs')
 FILES = ('README.md', 'deployment.py', 'install.py', 'install_checkpoint.py', 'basic-memory-mcp-bridge.py',
          'evaluate_memory.py', 'evaluate_synthesis.py', 'openspec-preload.cjs', 'build_artifacts.py',
          'accept_installed.py', 'accept_model_mcp.py', 'accept_hook.py',

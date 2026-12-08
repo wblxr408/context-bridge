@@ -1,8 +1,15 @@
 ## Context
 
+成员可以从原始任务与完整轨迹生成成功或失败编译，沿洞见查回原始轮次。演进以当前代为父代，生成可执行维护机制，用成员记录的反馈筛选并在后续读取与写入采用胜者。原生 provider 可独立读写。
+
+
 WikiTrace 将 insight_items 的 guideline、applicability 绑定编译步骤与原始轨迹。Bridge 接收成员选择的单步编译记录、现有轨迹来源、逐字摘录和规则依据 ID。采用作者公开数据契约，本地独立实现。[原论文](https://arxiv.org/abs/2611.14320) · [Apache-2.0 作者实现](https://github.com/yukyeongleee/wikitrace/blob/dc06570f2fc69e20d36fede62128a806e35edfcd/src/wikitrace/memory/compiler.py)
 
 MemEvolve 的正式出版信息采用 ICML 2026 的 PMLR 作者记录。[会议论文](https://proceedings.mlr.press/v306/zhang26fa.html)
+
+## 轨迹、递归进化与记忆图
+
+运行时在项目范围保存原始轨迹、衍生洞见、成员反馈、可执行维护程序及每代谱系。原生 WikiTrace 编译器和渲染器、EvolveLab 的 provider 映射、MemEvolve 生成器和创建器均有固定版本。Bridge 在隔离容器执行原生 provider，并在提交时复核项目授权和语料版本。CoEvo 使用 Rail 的同一版本内核，节点引用组织任务。接口及宿主依赖见 [操作说明](../../../docs/PAPER_MEMORY.md)。
 
 ## Decisions
 

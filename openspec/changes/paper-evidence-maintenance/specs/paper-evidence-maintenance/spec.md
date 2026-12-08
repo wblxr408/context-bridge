@@ -4,6 +4,13 @@
 
 ## ADDED Requirements
 
+### Requirement: Executable memory lifecycle
+The runtime SHALL retain the active mechanism across subsequent tasks within its authorized scope.
+
+#### Scenario: Continue an evolved generation
+- **WHEN** a member starts another generation after selecting a provider
+- **THEN** the selected provider supplies the parent program and is available to memory consumers.
+
 ### Requirement: 运行原文
 
 系统 SHALL 支持运行原文。回读规则版本时显示经验、适用条件、成功或失败、总结及可复核原文。重送只登记一次，错引或修改既有绑定被拒绝。

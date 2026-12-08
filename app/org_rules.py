@@ -416,16 +416,21 @@ class OrgRegistry:
                                 AND NOT EXISTS (SELECT 1 FROM rules rr WHERE rr.team=e.team AND rr.rule=e.rule AND NOT project_visible(rr.scope))))
                               ORDER BY e.id DESC""")}
 
+    def identity(self,db,token,external):
+        ident=(db.execute('''SELECT m.team,m.member,m.role FROM members m JOIN org_identities i USING(team,member)
+              WHERE i.issuer=? AND i.subject=? AND m.token IS NOT NULL''',external).fetchone() if external else db.execute('SELECT team,member,role FROM members WHERE token=?',(digest(token),)).fetchone())
+        if not ident:raise RegistryError(401,'Invalid or revoked member token')
+        return tuple(ident)
+
     def execute(self, token, action, data):
         if not isinstance(token,str) or not 1<=len(token)<=(16384 if token.startswith('oidc:') else 256):
             raise RegistryError(401,'Invalid or revoked member token')
         external=org_access.introspect(token[5:]) if token.startswith('oidc:') else None
+        if action=='knowledge_memory' and isinstance(data,dict) and data.get("op") not in ("bind","cite","feedback"):
+            import org_memory_runtime
+            return org_memory_runtime.run_scoped(self,token,external,data)
         with self.transaction(write=action not in ('view','rule-read','lineage-export','knowledge_maintenance')) as db:
-            ident=(db.execute('''SELECT m.team,m.member,m.role FROM members m JOIN org_identities i USING(team,member)
-                  WHERE i.issuer=? AND i.subject=? AND m.token IS NOT NULL''',external).fetchone() if external else db.execute('SELECT team,member,role FROM members WHERE token=?',(digest(token),)).fetchone())
-            if not ident:
-                raise RegistryError(401,'Invalid or revoked member token')
-            team,member,role = ident
+            team,member,role = self.identity(db,token,external)
             if external and action=='workflow-enqueue':
                 raise RegistryError(403,'Offline delivery requires a revocable local member credential')
             if action in org_proposal_form.ACTIONS:
@@ -577,6 +582,9 @@ def cli(argv):
     agent.add_argument('member')
     agent.add_argument('--sponsor',required=True)
     agent.add_argument('--scope',required=True)
+    for name in ('import-wikitrace-corpus','export-wikitrace-corpus'):
+        corpus=sub.add_parser(name)
+        corpus.add_argument('--scope',required=True);corpus.add_argument('--corpus',required=True)
     imp=sub.add_parser('import-wikitrace',help='Bind one local WikiTrace compilation and original trajectory line')
     for field in ('corpus','step','rule','evidence'):
         imp.add_argument('--'+field,required=True)
@@ -590,12 +598,22 @@ def cli(argv):
     arg=ap.parse_args(argv)
     try:
         registry=OrgRegistry(arg.db)
-        if arg.command=='import-wikitrace':
+        if arg.command in ('import-wikitrace-corpus','export-wikitrace-corpus'):
+            import org_corpus_io
+            token=os.environ.get('BRIDGE_MEMBER_TOKEN')
+            if arg.command=='import-wikitrace-corpus':
+                runs=org_corpus_io.load(arg.corpus)
+                out=registry.execute(token,'knowledge_memory',{'op':'corpus_import','scope':arg.scope,'runs':runs})
+            else:
+                result=registry.execute(token,'knowledge_memory',{'op':'corpus_export','scope':arg.scope})
+                out=org_corpus_io.export(result['rows'],arg.corpus)
+        elif arg.command=='import-wikitrace':
             from org_wikitrace import load
             out=registry.execute(os.environ.get('BRIDGE_MEMBER_TOKEN'),'knowledge_trace_bind',load(arg))
         elif arg.command in ('act','access'):
-            raw=sys.stdin.buffer.read(65537)
-            if len(raw)>65536:
+            limit=8*1024*1024 if arg.command=='act' and arg.action=='knowledge_memory' else 65536
+            raw=sys.stdin.buffer.read(limit+1)
+            if len(raw)>limit:
                 raise RegistryError(400,'Command body too large')
             try:
                 data=json.loads(raw.decode('utf-8-sig') or '{}')

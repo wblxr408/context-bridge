@@ -17,6 +17,9 @@
 !/retry_claude_client.py
 !/accept_checkpoint_installed.py
 !/requirements.txt
+!/native-memory/
+!/native-memory/Dockerfile
+!/native-memory/worker.py
 !/THIRD_PARTY_NOTICES.md
 !/app/
 !/app/**
