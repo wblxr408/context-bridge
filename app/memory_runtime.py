@@ -200,6 +200,19 @@ class LocalModels:
 
 
 class MemoryRuntime:
+    def classify_evidence(self, claim, premises):
+        """Evaluate an authorized evidence shortlist on the existing CPU inference owner."""
+        from claim_inference import REVISION, predict
+        if not isinstance(claim,str) or not 0 < len(claim) <= 1500 or not isinstance(premises,list) or not 1 <= len(premises) <= 8:
+            raise ValueError("Invalid claim or shortlist")
+        if any(not isinstance(s,str) or not 0 < len(s) <= 2000 for s in premises):
+            raise ValueError("Invalid evidence passage")
+        if not self.models:
+            raise ValueError("Local evidence inference unavailable")
+        directory = self.state.parent/"models"/("claim-nli-"+REVISION)
+        with self.models.inference_lock:
+            return predict(directory,claim,premises)
+
     def rank_task_passages(self, query, passages):
         """Score an already-authorized task shortlist on the existing numeric model owner."""
         if not isinstance(query,str) or not 0<len(query)<=4000 or not isinstance(passages,list) or not 1<=len(passages)<=16:
