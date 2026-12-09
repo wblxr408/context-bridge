@@ -160,14 +160,19 @@ def main():
         inference=InferenceBridge(memory.models)
         env.update(inference.environment())
         command=[sys.executable,str(Path(__file__).with_name('native_memory.py')),'mcp']
-    process=subprocess.Popen(command,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,env=env,bufsize=0,
-                             creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+    process=None
     stdout_lock=threading.Lock();stdin_lock=threading.Lock()
     def emit(message):
         with stdout_lock:
             sys.stdout.buffer.write((json.dumps(message,ensure_ascii=False)+'\n').encode('utf-8'));sys.stdout.buffer.flush()
     def native(message):
+        nonlocal process
         with stdin_lock:
+            if process is None:
+                process=subprocess.Popen(command,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
+                                         env=env,bufsize=0,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+                threading.Thread(target=output,daemon=True).start()
+                threading.Thread(target=stderr,daemon=True).start()
             process.stdin.write((json.dumps(message,ensure_ascii=False)+'\n').encode('utf-8'));process.stdin.flush()
     adapter.send_native=native
     def handle(message):
@@ -198,7 +203,6 @@ def main():
     def stderr():
         for line in process.stderr:
             sys.stderr.buffer.write(line);sys.stderr.buffer.flush()
-    threading.Thread(target=output,daemon=True).start();threading.Thread(target=stderr,daemon=True).start()
     try:
         with ThreadPoolExecutor(max_workers=1) as pool:
             for line in sys.stdin.buffer:
@@ -210,9 +214,10 @@ def main():
                     pool.submit(handle,message)
                 else: handle(message)
     finally:
-        process.stdin.close()
-        try: process.wait(timeout=10)
-        except subprocess.TimeoutExpired: process.terminate();process.wait(timeout=5)
+        if process is not None:
+            process.stdin.close()
+            try: process.wait(timeout=10)
+            except subprocess.TimeoutExpired: process.terminate();process.wait(timeout=5)
         memory.close()
         if inference:inference.close()
 

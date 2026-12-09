@@ -158,6 +158,13 @@ class LocalModels:
         self.embedding_path = None
         self.inference_lock=threading.RLock()
 
+    def release_retrieval(self):
+        if self._embedding is not None or self._reranker is not None:
+            self._embedding = self._reranker = None
+            # FastEmbed can retain cycles around its borrowed mapped session.
+            import gc
+            gc.collect()
+
     def load_dependencies(self):
         # Native numeric DLLs must be loaded on the owning main thread before
         # the stdio adapter accepts inference work on its executor thread.
@@ -169,6 +176,8 @@ class LocalModels:
 
     def embed(self, texts):
         with self.inference_lock:
+            from claim_inference import load_model
+            load_model.cache_clear()
             return self._embed(texts)
 
     def _embed(self, texts):
@@ -185,6 +194,8 @@ class LocalModels:
 
     def rerank(self, query, texts):
         with self.inference_lock:
+            from claim_inference import load_model
+            load_model.cache_clear()
             return self._rank(query,texts)
 
     def _rank(self,query,texts):
@@ -211,6 +222,8 @@ class MemoryRuntime:
             raise ValueError("Local evidence inference unavailable")
         directory = self.state.parent/"models"/("claim-nli-"+REVISION)
         with self.models.inference_lock:
+            if isinstance(self.models, LocalModels):
+                self.models.release_retrieval()
             return predict(directory,claim,premises)
 
     def rank_task_passages(self, query, passages):

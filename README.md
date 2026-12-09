@@ -97,6 +97,30 @@ MCP、Hook 和后台任务必须使用这个安装了 Basic Memory 与 FastEmbed
 
 服务重启后用实际读写确认新入口。已加载旧 SDK 的长期进程需要重新连接以加载新适配器；其他聊天的绑定与配置不由安装器重写。尚无原始派发/结果凭据的旧重试会保留原文和费用并进入 `reconciliation_required`，不会自动加入新批次；`batch-status --home <service-home>` 的 `legacy` 字段提供对应审计入口。
 
+### 个人监听器的磁盘与内存
+
+在 Windows/NTFS 上，可以对正在使用的 SQLite 主文件启用文件系统压缩。文件的逻辑长度保持原值，资源管理器的「占用空间」反映实际分配字节。工作台、Hook 和预算账本沿用同一 SQLite 路径、事务和权限。以下命令针对服务主库。随附的 WAL、共享内存文件和模型目录按各自的实际空间另计。[Windows compact](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/compact)
+
+```powershell
+$serviceDir = Join-Path $env:USERPROFILE '.codex/services/engineering-memory'
+compact.exe /C (Join-Path $serviceDir 'state.sqlite')
+```
+
+2026-12-09 本机快照主文件的逻辑和原始分配长度为 3,875,377,152 字节。常规 NTFS 压缩后的在线主文件分配 1,789,976,576 字节。相同快照经 SQLite 重排再压缩为 1,779,081,216 字节，本机采用直接压缩。通过 SQLite backup API 生成一致性快照后，Zstandard 的 `-16 --long=26` 得到 319,449,394 字节的离线归档。还原到独立数据库后，通过监听器原生接口读取早期和近期的原始事件、事件列表、时间线，并验证提交的更新可以重新打开。归档需解压成数据库才能供现有客户端直接读写。
+
+中文证据核验可从原有量化 ONNX 文件按需映射权重。一次性转换只生成约 2.1 MiB 的图描述和位置表；运行时仍使用原有模型。模型目录位于服务的 `models/claim-nli-<revision>`。准备工具需要 ONNX，仅转换时使用。服务端复用已安装的 ONNX Runtime、NumPy 和分词器。已有模型在首次准备映射时可执行以下命令。
+
+```powershell
+$claimDir = Join-Path $serviceDir 'models/claim-nli-0864ced79bf1ef851bfaf9dd9de0aa54d735d9d0'
+uv run --no-project --with onnx python prepare_claim_weights.py $claimDir
+```
+
+检索与证据核验共用同一个有内存限额的模型进程。切换任务会释放前一组模型。监听器取得本次启动的原生工具清单后，空闲回收的进程在下一次纯数值请求中直接推理；原生笔记访问按需启动子进程。本机将 `config.json` 中 `resource_manager.idle_seconds` 从 600 调为 30。空闲时资源释放更早，下一次使用需要重新加载。衡量时应分别记下请求延迟、监听器进程树的驻留工作集与私有提交，并注明是否在推理。原有 Job 内存上限 1280 MiB 继续生效。
+
+本机实测中，较短空闲窗口结束时，监听器进程树驻留约 20 MiB，私有提交约 48–53 MiB。此前模型仍留在内存时，私有提交约 1,335 MiB；两个数字对应不同驻留状态。连续执行中文段落检索、证据核验、再次检索，纯数值进程树采样峰值为 561.6 MiB 驻留、821.2 MiB 私有提交。两次检索对相关与无关段落给出相同分数，核验返回符合预期的类别。单次冷核验从 24.41 秒降至 3.99 秒。同一进程随后首次读取原生笔记耗时 17.22 秒。以上是该主机和工作负载的观测值。
+
+### 运行时回退
+
 按升级返回的确切回执回退代码，保留升级后新增的原文、审阅和队列：
 
 ```powershell

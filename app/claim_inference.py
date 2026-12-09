@@ -26,18 +26,39 @@ def load_model(directory):
     options.intra_op_num_threads = 2
     options.inter_op_num_threads = 1
     options.enable_cpu_mem_arena = False
+    options.enable_mem_pattern = False
+    options.add_session_config_entry("session.disable_prepacking", "1")
+    options.add_session_config_entry("session.intra_op.allow_spinning", "0")
+    options.add_session_config_entry("session.inter_op.allow_spinning", "0")
+    source = directory / "model_quantized.onnx"
+    graph = directory / "claim_mapped.onnx"
+    buffers = []
+    if graph.is_file():
+        import numpy as np
+
+        # Keep the borrowed immutable arrays alive for the session lifetime.
+        options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+        for name, dtype, shape, offset in json.loads(
+            (directory / "claim_weights.json").read_text("utf-8")
+        ):
+            array = np.memmap(
+                source, mode="r", dtype=dtype, shape=tuple(shape), offset=offset
+            )
+            value = ort.OrtValue.ortvalue_from_numpy(array)
+            options.add_initializer(name, value)
+            buffers.append((array, value))
+    else:
+        graph = source
     session = ort.InferenceSession(
-        str(directory / "model_quantized.onnx"),
-        options,
-        providers=["CPUExecutionProvider"],
+        str(graph), options, providers=["CPUExecutionProvider"]
     )
-    return tokenizer, session, labels
+    return tokenizer, session, labels, buffers
 
 
 def predict(directory, claim, premises):
     import numpy as np
 
-    tokenizer, session, labels = load_model(directory)
+    tokenizer, session, labels, _buffers = load_model(directory)
     outputs = []
     for premise in premises:
         encoded = tokenizer.encode(premise, claim)

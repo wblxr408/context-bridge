@@ -45,13 +45,17 @@ class ResourceBroker:
         self.writes=WriteQueue(self.home,recover=True)
     @property
     def worker_pid(self):return self.process.pid if self.process and self.process.poll() is None else None
-    def _start_worker(self,deadline):
-        if self.process and self.process.poll() is None:return
+    def _start_worker(self,deadline,*,native=True):
+        if self.process and self.process.poll() is None:
+            if native and self.initialized is None:
+                try:self._initialize_native(deadline)
+                except BaseException:
+                    self._stop_worker();raise
+            return
         self._stop_worker()
         self.worker_phase='starting'
         if self.discovery is None:
             self.discovery_error=None;self.discovery_ready.clear()
-        started=time.monotonic()
         env=os.environ.copy();env.update(numeric_environment())
         # Event mode belongs to this listener's live watcher, not a parent process.
         env.pop('ENGINEERING_MEMORY_CATALOG_EVENTS',None)
@@ -114,20 +118,26 @@ class ResourceBroker:
                 finally:stderr_done.set()
             threading.Thread(target=output,daemon=True).start();threading.Thread(target=stderr,daemon=True).start()
             self.requests.put_nowait(b'GO\n');self.starts+=1
-            self.initialized=self._exchange({'method':'initialize','params':{'protocolVersion':'2024-11-05',
-                'capabilities':{},'clientInfo':{'name':'engineering-memory-shared','version':'1'}}},deadline)
-            self.requests.put_nowait(b'{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
-            snapshot=self._capture_discovery(deadline)
-            # Publish only a complete, successful snapshot. Waiting chats can now
-            # connect while the lock owner proceeds with its actual business.
-            self.discovery=snapshot;self.discovery_error=None
-            self.worker_phase='ready';self.last_used=time.monotonic()
-            self.discovery_ready.set()
-            logging.info('Memory discovery ready pages=%d seconds=%.3f',len(snapshot['pages']),time.monotonic()-started)
+            if native or self.discovery is None:
+                self._initialize_native(deadline)
+            else:
+                self.worker_phase='ready';self.last_used=time.monotonic()
         except BaseException as exc:
             self.discovery_error=str(exc)[:600]
             self.discovery_ready.set()
             self._stop_worker();raise
+    def _initialize_native(self,deadline):
+        started=time.monotonic()
+        self.initialized=self._exchange({'method':'initialize','params':{'protocolVersion':'2024-11-05',
+            'capabilities':{},'clientInfo':{'name':'engineering-memory-shared','version':'1'}}},deadline)
+        self.requests.put_nowait(b'{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
+        snapshot=self._capture_discovery(deadline)
+        # Publish only a complete, successful snapshot. Waiting chats can now
+        # connect while the lock owner proceeds with its actual business.
+        self.discovery=snapshot;self.discovery_error=None
+        self.worker_phase='ready';self.last_used=time.monotonic()
+        self.discovery_ready.set()
+        logging.info('Memory discovery ready pages=%d seconds=%.3f',len(snapshot['pages']),time.monotonic()-started)
     def _capture_discovery(self,deadline):
         initialized=self.initialized
         if 'error' in initialized:
@@ -240,7 +250,9 @@ class ResourceBroker:
             deadline=min(budget_end,time.monotonic()+self.request_seconds)
             if time.monotonic()>=deadline:raise TimeoutError('Memory request expired before dispatch')
             dispatched=True
-            self._start_worker(deadline)
+            numeric = (message['method']=='engineering/runtime' and isinstance(message.get('params'),dict)
+                       and message['params'].get('name') in ('classify_evidence','rank_task_passages'))
+            self._start_worker(deadline,native=not numeric)
             response=self._exchange(message,deadline)
             response['id']=message.get('id')
             self.last_used=time.monotonic()

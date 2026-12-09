@@ -11,6 +11,7 @@
 !/evaluate_synthesis.py
 !/openspec-preload.cjs
 !/build_artifacts.py
+!/prepare_claim_weights.py
 !/accept_installed.py
 !/accept_model_mcp.py
 !/accept_hook.py
