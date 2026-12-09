@@ -2,7 +2,8 @@
 import json,re,time
 from admission import POLICY,durable_note,user_units
 from learning_origin import project_candidate
-TRIAGE=POLICY+':verified-event-v1'
+from task_experience import task_payload
+TRIAGE=POLICY+':terminal-task-v2'
 
 def triage(payload):
     from listener import meaningful
@@ -33,6 +34,8 @@ def triage(payload):
     cause=re.search(r'根因|原因是|失败原因|root cause|workaround',text,re.I)
     action=re.search(r'已修复|修复了|修复后|已解决|改为|回退|fixed|resolved|implemented',text,re.I)
     if not continuing and not (cause and action and verified):return 'filtered','no_verified_event_basis',[]
+    if not continuing and p.get('task_case',{}).get('outcome') not in {'success','failure'}:
+        return 'filtered','task_outcome_unconfirmed',[]
     return 'queued','semantic_review_required',[]
 
 def sweep(store,limit=64):
@@ -42,7 +45,9 @@ def sweep(store,limit=64):
     counts={}
     with db:
         for row in rows:
-            p=json.loads(row['payload']);state,reason,notes=triage(p);counts[state]=counts.get(state,0)+1
+            p=json.loads(row['payload'])
+            p=task_payload(db,p.get('_event',{}).get('id') or row['id'],p)
+            state,reason,notes=triage(p);counts[state]=counts.get(state,0)+1
             db.execute('INSERT OR REPLACE INTO memory_job_triage VALUES(?,?,?,?,?)',(row['id'],TRIAGE,state,reason,time.time()))
             if state=='ready_to_save':
                 envelope={'judgment':{'notes':notes},'existing':[],'admission_policy':POLICY,'evaluation':'deterministic_exact_user_declaration'}
@@ -92,9 +97,10 @@ def judge_group(service,first,first_payload=None):
     for row in [first,*rows]:
         if len(entries)>=max_members:break
         p=first_payload if row['id']==first['id'] and first_payload is not None else project_candidate(sanitize_capture(json.loads(row['payload']),'memory').value,row['id'])
+        p=task_payload(db,p.get('_event',{}).get('id') or row['id'],p)
         disposition,_,_=triage(p)
         if disposition!='queued':continue
-        selected={k:p[k] for k in ('kind','cwd','occurred_at') if k in p}
+        selected={k:p[k] for k in ('kind','cwd','occurred_at','task_case') if k in p}
         for role in ('user','final'):
             t=p[role];selected[role]=t if len(t)<=2400 else t[:300]+'\n[省略，原始事件保留]\n'+t[-2000:]
         weight=len(selected['user'])+len(selected['final'])

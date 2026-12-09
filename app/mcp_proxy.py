@@ -28,7 +28,7 @@ class Adapter:
         if message.get('method')=='engineering/runtime':
             params=message.get('params',{});name=params.get('name')
             if name not in {'recall','notes','observations','retain','reflect','page','judge','query_revision',
-                            'governance','source_bindings','validate_sources'}:
+                            'governance','source_bindings','validate_sources','rank_task_passages'}:
                 raise ValueError('Unsupported shared memory operation')
             args=params.get('args',[]);supplied=params.get('kwargs',{})
             if not isinstance(args,list) or not isinstance(supplied,dict):

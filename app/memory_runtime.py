@@ -200,6 +200,19 @@ class LocalModels:
 
 
 class MemoryRuntime:
+    def rank_task_passages(self, query, passages):
+        """Score an already-authorized task shortlist on the existing numeric model owner."""
+        if not isinstance(query,str) or not 0<len(query)<=4000 or not isinstance(passages,list) or not 1<=len(passages)<=16:
+            raise ValueError("Invalid task shortlist")
+        if any(not isinstance(p,str) or not 0<len(p)<=1024 for p in passages):
+            raise ValueError("Invalid task passage")
+        if not self.models:
+            raise ValueError("Numeric memory inference is unavailable")
+        first,*vectors=self.models.embed([query,*passages])
+        length=math.sqrt(sum(v*v for v in first))
+        dense=[sum(x*y for x,y in zip(first,v))/(length*math.sqrt(sum(y*y for y in v)) or 1) for v in vectors]
+        return {"dense":dense,"reranker":self.models.rerank(query,passages)}
+
     def __init__(self, vault, state, use_models=True, cache=None, model_backend=None, *, catalog_events=False):
         self.vault = canonical_path(vault)
         self.state = Path(state).absolute()
@@ -888,6 +901,9 @@ class MemoryRuntime:
                 from temporal_answers import answer
                 result=answer(self,query,scope,as_of,history)
                 if result is None:result=self._reflect_grounded(query,scope,capture if generator else None)
+                from derived_pages import rule_inputs
+                if not history and not as_of and rule_inputs(self.state,result.get("citations",[]))["blocked"]:
+                    result={"status":"insufficient_evidence","answer":"所引规则已失效或暂时无法核对。","citations":[]}
             except Exception as exc:
                 report=getattr(exc,'report',{'accepted':False,'problems':[{'kind':type(exc).__name__}]})
                 with self.db:self.db.execute('INSERT INTO memory_derivation_attempts VALUES(?,?,?,?,?,?,?)',
@@ -907,7 +923,8 @@ class MemoryRuntime:
             if row['current_evidence'] and set(tokens(row['subject']+' '+row['predicate']+' '+row['current'])) & query_terms:
                 relevant.append(row)
         citations = list(dict.fromkeys([h['source'] for row in relevant for h in row['current_evidence']] + [r['permalink'] for r in retrieved['results']]))
-        if not citations:
+        from derived_pages import rule_inputs
+        if not citations or rule_inputs(self.state,citations)["blocked"]:
             return {'status':'insufficient_evidence', 'answer':'没有足够的相关来源支持回答。', 'citations':[]}
         evidence = {'observations':relevant, 'sources':retrieved['results'], 'allowed_citations':citations, 'query':query}
         selected=[]

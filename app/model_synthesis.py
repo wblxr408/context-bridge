@@ -85,6 +85,25 @@ def settle_call(db, call, usage=None, error=None):
                        (call, 'failed' if error else 'succeeded', json.dumps(record)))
 
 
+def _capacity(rows,at,reserve,config,owner):
+    active=[r for r in rows if r[0]>at-86400]
+    hour=[r for r in active if r[0]>at-3600]
+    org=str(owner or '').startswith('org_')
+    other=[r for r in active if str(r[2] or '').startswith('org_')!=org]
+    other_hour=sum(r[0]>at-3600 for r in other)
+    hour_floor=max(0,config.get('guaranteed_hourly_calls_per_lane',0)-other_hour)
+    day_floor=max(0,config.get('guaranteed_daily_calls_per_lane',0)-len(other))
+    token_floor=max(0,config.get('guaranteed_daily_tokens_per_lane',0)-sum(r[1] for r in other))
+    return (len(hour)<config['max_calls_per_hour']-hour_floor and
+            len(active)<config['max_calls_per_day']-day_floor and
+            sum(r[1] for r in active)+reserve<=config['max_tokens_per_day']-token_floor)
+
+
+def _recent(db,now):
+    return db.execute("SELECT c.started,c.tokens,l.owner FROM calls c LEFT JOIN memory_call_ledger l ON l.call_id=c.id "
+                      "WHERE c.started>? AND coalesce(l.phase,'legacy')!='released' ORDER BY c.started",(now-86400,)).fetchall()
+
+
 def reserve_call(db,config,estimate=None,operation_id=None,*,owner=None):
     now=time.time()
     reserve=max(config.get('reserve_tokens_per_call',12000),estimate or 0)
@@ -99,11 +118,7 @@ def reserve_call(db,config,estimate=None,operation_id=None,*,owner=None):
         # in this transaction rather than relying on an in-memory assignment.
         if prior and prior[1] != 'released':
             return prior[0]
-        used=db.execute("SELECT count(*),coalesce(sum(c.tokens),0) FROM calls c LEFT JOIN memory_call_ledger l "
-                        "ON l.call_id=c.id WHERE c.started>? AND coalesce(l.phase,'legacy')!='released'",(now-86400,)).fetchone()
-        hourly=db.execute("SELECT count(*) FROM calls c LEFT JOIN memory_call_ledger l "
-                          "ON l.call_id=c.id WHERE c.started>? AND coalesce(l.phase,'legacy')!='released'",(now-3600,)).fetchone()[0]
-        if used[0]>=config['max_calls_per_day'] or hourly>=config['max_calls_per_hour'] or used[1]+reserve>config['max_tokens_per_day']:
+        if not _capacity(_recent(db,now),now,reserve,config,owner):
             raise BudgetExceeded('Existing shared memory model budget exhausted; use evidence-only recall or cached pages')
         call = db.execute('INSERT INTO calls(started,tokens) VALUES(?,?)',(now,reserve)).lastrowid
         db.execute("INSERT INTO memory_call_ledger VALUES(?,?,'reserved',?,NULL,NULL)",(call,owner,reserve))
@@ -113,17 +128,13 @@ def reserve_call(db,config,estimate=None,operation_id=None,*,owner=None):
         return call
 
 
-def available_at(db,config,estimate=None):
+def available_at(db,config,estimate=None,owner=None):
     """Read capacity before retrieval; reserve atomically immediately before dispatch."""
     now=time.time();reserve=max(config.get('reserve_tokens_per_call',12000),estimate or 0)
     _tables(db)
-    rows=db.execute("SELECT c.started,c.tokens FROM calls c LEFT JOIN memory_call_ledger l ON l.call_id=c.id "
-                    "WHERE c.started>? AND coalesce(l.phase,'legacy')!='released' ORDER BY c.started",(now-86400,)).fetchall()
+    rows=_recent(db,now)
     def fits(at):
-        active=[r for r in rows if r[0]>at-86400]
-        return (len(active)<config['max_calls_per_day'] and
-                sum(r[0]>at-3600 for r in active)<config['max_calls_per_hour'] and
-                sum(r[1] for r in active)+reserve<=config['max_tokens_per_day'])
+        return _capacity(rows,at,reserve,config,owner)
     if fits(now):return now
     for at in sorted({r[0]+interval+.1 for r in rows for interval in (3600,86400) if r[0]+interval>now}):
         if fits(at):return at

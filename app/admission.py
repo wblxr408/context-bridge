@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 import json
 import re
 import sqlite3
+from task_experience import exact_quote, require_outcome
 
 POLICY='knowledge-admission-v3'
 SCHEMA='''CREATE TABLE IF NOT EXISTS admission_reviews(
@@ -49,6 +50,9 @@ def attach(db,notes):
             'reason':r['reason'] if same else 'Document changed after review' if r else 'No source-bound admission review',
             'review_id':r['id'] if r else None,'evidence':proof}
         n['_effective_meta']=proof.get('effective_metadata',{}) if isinstance(proof,dict) else {}
+        if (same and isinstance(proof,dict) and proof.get('event_id') and
+            proof.get('basis') in {'verified_reusable_result','clarified_failure'} and not proof.get('task_case')):
+            n['_admission'].update(decision='candidate',reason='Historical automatic capture lacks terminal task evidence')
         if same:n['scope']=r['scope']
         result.append(n)
     return result
@@ -74,6 +78,12 @@ def durable_note(note,payload):
     if not value or not any(value == q['quote'] for q in evidence):
         raise ValueError('Current observation value must be an exact evidence span; summaries remain candidates')
     basis=note.get('durability');quote=note.get('durability_quote','')
+    for item in evidence:
+        exact_quote(payload.get(item.get('source')),item.get('quote'))
+    if basis in {'verified_reusable_result','clarified_failure'}:
+        outcome=require_outcome(payload.get('task_case'))
+        if basis=='clarified_failure' and outcome!='failure':
+            raise ValueError('A failure lesson requires a failed task')
     if basis not in {'explicit_future_preference','verified_reusable_result','consequential_decision','clarified_failure'}:
         raise ValueError('Missing durable event basis')
     if not quote or not any(quote in q['quote'] for q in evidence):raise ValueError('Durability evidence missing')
@@ -146,8 +156,11 @@ def finalize_capture(config,home,event_id,payload,notes,files,retained=None):
             review(db,original,'accepted' if accepted else 'candidate',scope,
                 'Existing listener: exact evidence span and durable event; technical efficacy not inferred from assistant prose',
                 {'event_id':event_id,'source':payload.get('source'),'offset':payload.get('offset'),
-                 'basis':note['durability'],'quotes':note['evidence'],'claims':[{'subject':note['subject'],'predicate':note['predicate'],'value':note['value']}],
+                 'basis':note['durability'],'task_case':payload.get('task_case'),'quotes':note['evidence'],'claims':[{'subject':note['subject'],'predicate':note['predicate'],'value':note['value']}],
                  'current_spans':[note['value']]})
+            from task_experience import retain_claim
+            with db:
+                retain_claim(db,payload.get('_event',{}).get('id') or event_id,note,original['permalink'])
         if retained and retained.get('source'):
             original=parse_note(Path(retained['source']),vault)
             eligible=all(n['kind']=='preference' for n in notes)

@@ -72,6 +72,8 @@ def repair(service, job, payload, files):
     envelope = sanitize_capture(json.loads(job['result']), 'memory').value
     if envelope.get('admission_policy') != POLICY:raise ValueError('Legacy publication needs source review under the current policy')
     learning = project_candidate(payload, event_id)
+    from task_experience import task_payload
+    learning=task_payload(service.store.db,payload.get('_event',{}).get('id') or event_id,learning)
     notes = validate_notes(envelope['judgment'], learning, envelope['existing'])
     if len(notes) != len(files):raise ValueError('Legacy publication does not bind its complete output set')
     folder = destination(service.config)

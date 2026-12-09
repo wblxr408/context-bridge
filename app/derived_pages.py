@@ -1,5 +1,8 @@
 """Versioned projections in the existing engineering-memory owner and database."""
 import json
+import sqlite3
+from contextlib import closing
+from pathlib import Path
 from datetime import datetime,timezone
 from uuid import uuid4,uuid5,NAMESPACE_URL
 
@@ -8,6 +11,32 @@ TABLES=(
     'CREATE TABLE IF NOT EXISTS memory_page_current(name TEXT PRIMARY KEY,version TEXT,invalid_reason TEXT)',
     'CREATE TABLE IF NOT EXISTS memory_page_attempts(id TEXT PRIMARY KEY,name TEXT,status TEXT,candidate TEXT,report TEXT,created TEXT)',
 )
+
+
+def rule_inputs(state,sources):
+    """Read authority from the host-configured registries at the point of use."""
+    config=Path(state).parent/'config.json'
+    try:
+        ledgers=json.loads(config.read_text(encoding="utf-8-sig")).get("org_rule_ledgers",[])
+    except FileNotFoundError:
+        ledgers=[]
+    bindings=[];blocked=False
+    for owner in ledgers:
+        try:
+            with closing(sqlite3.connect(Path(owner["database"]).resolve().as_uri()+"?mode=ro",uri=True,timeout=3)) as db:
+                db.execute("BEGIN")
+                for source in sorted(set(sources)):
+                    rows=db.execute("""SELECT rule,scope,version,status FROM rules WHERE team=? AND source IN (?,?)
+                        AND status IN ('active','withdrawn','superseded') ORDER BY rule,scope,version""",
+                        (owner["team"],source,source[5:] if source.startswith("main/") else "main/"+source))
+                    latest={}
+                    for rule,scope,version,status in rows:
+                        latest[rule,scope]=[source,owner["team"],scope,rule,version,status]
+                    bindings.extend(latest.values())
+                    blocked |= any(v[-1]!='active' for v in latest.values())
+        except (sqlite3.Error,OSError):
+            blocked=True
+    return {"rules":bindings,"blocked":blocked}
 
 
 def scoped_inputs(memory, scope):
@@ -51,6 +80,11 @@ def page(memory,name,query,scope,identity,*,refresh=False,generator=None,history
     if current:
         previous=json.loads(db.execute('SELECT payload FROM memory_page_versions WHERE name=? AND id=?',(identity,current['version'])).fetchone()[0])
     sources_current=not previous or bool(previous.get('source_bindings')) and memory.validate_sources(previous['source_bindings'])
+    if previous:
+        authority=rule_inputs(memory.state,previous['citations'])
+        sources_current=sources_current and not authority["blocked"] and previous.get('rule_bindings',[])==authority["rules"]
+        if not sources_current:
+            with db:db.execute("UPDATE memory_page_current SET invalid_reason=coalesce(invalid_reason,'source_changed') WHERE name=?",(identity,))
     inputs = scoped_inputs(memory, scope)
     generation=memory._generation()
     input_change = previous and (previous['scoped_inputs'] != inputs if 'scoped_inputs' in previous
@@ -80,11 +114,14 @@ def page(memory,name,query,scope,identity,*,refresh=False,generator=None,history
             if set(b['source'] for b in bindings)!=set(candidate['citations']) or not memory.validate_sources(bindings):
                 raise ValueError('source_changed_during_generation')
             if scoped_inputs(memory, scope) != inputs:raise ValueError('source_changed_during_generation')
+            authority=rule_inputs(memory.state,candidate['citations'])
+            if authority["blocked"]:raise ValueError('source_changed_during_generation')
             revision=uuid4().hex
             value={'version':revision,'query':query,'content':candidate['answer'],'citations':candidate['citations'],
                    'generation':generation,'source_bindings':bindings,'scoped_inputs':inputs,
                    'validation':candidate.get('validation',{'coverage':'exact_evidence_only'})}
             own_projection()
+            value["rule_bindings"]=authority["rules"]
             archive=memory._managed_path('engineering/knowledge-pages',stable+'/versions/'+revision+'.md')
             atomic_text(archive,render(value))
             # Archive is complete before the original DB pointer is switched. An orphan is never current.
@@ -92,7 +129,7 @@ def page(memory,name,query,scope,identity,*,refresh=False,generator=None,history
                 db.execute('BEGIN IMMEDIATE')
                 now_current=db.execute('SELECT version FROM memory_page_current WHERE name=?',(identity,)).fetchone()
                 if (now_current[0] if now_current else None)!=(current['version'] if current else None):raise ValueError('page_changed_during_generation')
-                if not memory.validate_sources(bindings) or scoped_inputs(memory, scope) != inputs:raise ValueError('source_changed_before_publish')
+                if not memory.validate_sources(bindings) or scoped_inputs(memory, scope) != inputs or rule_inputs(memory.state,candidate["citations"])!=authority:raise ValueError('source_changed_before_publish')
                 db.execute('INSERT INTO memory_page_versions VALUES(?,?,?,?)',(identity,revision,json.dumps(value,ensure_ascii=False),datetime.now(timezone.utc).isoformat()))
                 db.execute('INSERT OR REPLACE INTO memory_pages VALUES(?,?,?,?,?,?)',(identity,query,scope or 'global',generation,value['content'],json.dumps(value['citations'])))
                 db.execute('INSERT OR REPLACE INTO memory_page_current VALUES(?,?,NULL)',(identity,revision))

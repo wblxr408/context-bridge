@@ -68,6 +68,8 @@ def reduce_record(kind, row, context):
     candidate = None
     if kind == 'codex':
         p = row.get('payload', {})
+        if row.get('type') in {'turn_context','event_msg'} and p.get('task_id'):
+            context['task_id']=p['task_id']
         if row.get('type') == 'session_meta':
             context['cwd'] = clean(p.get('cwd', ''), 500)
             context['session'] = str(p.get('id', p.get('session_id', '')))
@@ -83,12 +85,14 @@ def reduce_record(kind, row, context):
                 context['_native_user_flags'] = {'is_meta':bool(p.get('isMeta') or row.get('isMeta')), 'is_compact_summary':bool(p.get('isCompactSummary') or row.get('isCompactSummary'))}
             if role == 'assistant' and p.get('phase', p.get('channel')) == 'final':
                 context['final'] = clean(text, None)
-        if row.get('type') == 'event_msg' and p.get('type') in ('task_complete', 'turn_complete'):
+        if row.get('type') == 'event_msg' and p.get('type') in ('task_complete', 'turn_complete','task_failed'):
             final = clean(p.get('last_agent_message') or context.get('final', ''), None)
             candidate = {'user': context.get('user', ''), 'final': final,
                          'cwd': context.get('cwd', ''), 'marker': str(p.get('turn_id') or row.get('turn_id') or context.get('turn_id',''))}
             context.pop('final', None)
     elif kind == 'claude':
+        if row.get('task_id'):
+            context['task_id']=row['task_id']
         if row.get('isSidechain'):
             return None
         message = row.get('message', {})
@@ -114,7 +118,15 @@ def reduce_record(kind, row, context):
                              'final': clean('\n'.join(context.get('parts', [])), None),
                              'cwd': context.get('cwd', ''), 'marker': str(mid)}
                 context['parts'] = []
+                context['last_task_candidate']=dict(candidate)
+        if row.get('type')=='result' and context.get('last_task_candidate'):
+            candidate=dict(context.pop('last_task_candidate'))
+            context['task_id']=row.get('task_id') or context.get('task_id') or candidate['marker']
+            candidate['marker']=str(row.get('uuid') or (candidate['marker']+'-terminal'))
+            candidate['final']=clean(row.get('result') or candidate['final'],None)
     if candidate:
+        from task_experience import terminal_case
+        candidate["task_case"]=terminal_case(row,context,candidate["marker"])
         for field in ('_native_user_flags','_raw_user_event'):
             if field in context:candidate[field]=context[field]
     return candidate
@@ -190,6 +202,9 @@ class Store:
         learning=project_candidate(c,event['id']);c.update(_origin=learning['_origin'],producer='existing_jsonl_listener',capture_owner=owner)
         state='queued' if learning['_origin']['eligible_for_learning'] and meaningful(learning['user'],learning['final']) else 'filtered'
         admitted=admit_event(self.db,event,c,key,legacy_ids=(legacy_id,),state=state,available=time.time()+30,normalize_workspace=self.event_workspace)
+        if admitted['outcome'] in {'inserted','duplicate'} and learning['_origin']['eligible_for_learning']:
+            from task_experience import retain_turn
+            retain_turn(self.db,kind,context.get('session'),event['id'],learning)
         inserted=int(admitted['outcome']=='inserted')
         if stats is not None:
             name=state if inserted else admitted['outcome'];stats[name]=stats.get(name,0)+1
@@ -520,6 +535,8 @@ class Service:
                 with db: db.execute("UPDATE jobs SET state='saved',error=NULL WHERE id=?",(jid,))
                 return
             learning=project_candidate(payload,payload.get('_event',{}).get('id') or jid)
+            from task_experience import task_payload
+            learning=task_payload(db,payload.get('_event',{}).get('id') or jid,learning)
             prior_policy=payload.get('_origin',{}).get('learning_policy')
             payload['_origin']=learning['_origin']
             with db:db.execute('UPDATE jobs SET payload=? WHERE id=?',(json.dumps(payload,ensure_ascii=False),jid))
