@@ -75,8 +75,7 @@ def admin(db,cmd,p):
         if p['level']=='none':db.execute('DELETE FROM org_grants WHERE team=? AND scope=? AND subject_type=? AND subject=?',v)
         else:db.execute('INSERT OR REPLACE INTO org_grants VALUES(?,?,?,?,?)',(*v,p['level']))
     else:
-        u=parse.urlsplit(p['issuer'])
-        if u.scheme!='https' or not u.hostname or u.username or u.password or u.query or u.fragment:fail(400,'Issuer must be a trusted HTTPS realm')
+        if not trusted_issuer(p['issuer']):fail(400,'Issuer must be a trusted HTTPS realm')
         v=(p['issuer'],p['subject'],team,p['member'])
         import org_enterprise
         table = org_enterprise.identity_table(db,team)
@@ -105,16 +104,25 @@ def validate_claims(claims,issuer,audience,now):
         fail(401,'Invalid or expired external identity')
     return issuer,claims['sub']
 
+def trusted_issuer(issuer):
+    u = parse.urlsplit(issuer)
+    local = (os.environ.get('BRIDGE_OIDC_ALLOW_LOOPBACK_HTTP') == '1'
+             and u.scheme == 'http' and u.hostname in ('127.0.0.1', 'localhost', '::1'))
+    return (u.scheme == 'https' or local) and u.hostname and not (u.username or u.password or u.query or u.fragment)
+
+def client_authorization():
+    client = parse.quote_plus(os.environ['BRIDGE_OIDC_CLIENT_ID'])
+    secret = parse.quote_plus(os.environ['BRIDGE_OIDC_CLIENT_SECRET'])
+    return 'Basic ' + base64.b64encode((client + ':' + secret).encode()).decode()
+
 def introspect(token):
     issuer=os.environ.get('BRIDGE_OIDC_ISSUER',''); audience=os.environ.get('BRIDGE_OIDC_AUDIENCE','')
     client=os.environ.get('BRIDGE_OIDC_CLIENT_ID',''); secret=os.environ.get('BRIDGE_OIDC_CLIENT_SECRET','')
-    u=parse.urlsplit(issuer)
-    if not issuer or u.scheme!='https' or not u.hostname or u.username or u.password or u.query or u.fragment or not all((audience,client,secret)):
+    if not trusted_issuer(issuer) or not all((audience,client,secret)):
         fail(401,'External identity is not configured')
-    auth=base64.b64encode((parse.quote_plus(client)+':'+parse.quote_plus(secret)).encode()).decode()
     req=request.Request(issuer.rstrip('/')+'/protocol/openid-connect/token/introspect',
         data=parse.urlencode({'token':token,'token_type_hint':'access_token'}).encode(),
-        headers={'Authorization':'Basic '+auth,'Content-Type':'application/x-www-form-urlencoded','Accept':'application/json'})
+        headers={'Authorization':client_authorization(),'Content-Type':'application/x-www-form-urlencoded','Accept':'application/json'})
     try:
         with request.build_opener(NoRedirect).open(req,timeout=5) as resp:
             blob=resp.read(65537)

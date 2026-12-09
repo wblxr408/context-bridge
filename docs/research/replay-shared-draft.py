@@ -4,20 +4,20 @@ from pathlib import Path
 from playwright.sync_api import sync_playwright,expect
 sys.path.insert(0,str(Path(__file__).resolve().parents[2]/'app'))
 from org_web import make_server
+from workbench_keycloak import realm, login as sign_in
 from org_rules import OrgRegistry
 with tempfile.TemporaryDirectory() as tmp:
     reg=OrgRegistry(Path(tmp)/'demo.db')
-    author=reg.enroll('work','writer')['token'];other=reg.enroll('work','editor')['token']
-    with make_server(reg.path,0) as server,sync_playwright() as p:
+    reg.enroll('work','writer');reg.enroll('work','editor')
+    with make_server(reg.path,0) as server, realm(server,'work',['writer','editor']) as people, sync_playwright() as p:
         threading.Thread(target=server.serve_forever,daemon=True).start()
         browser=p.chromium.launch(channel='msedge',headless=True)
-        def login(account,token):
+        def login(account):
             pg=browser.new_page();pg.set_default_timeout(5000);pg.goto('http://127.0.0.1:'+str(server.server_port))
-            pg.get_by_label('企业标识').fill('work');pg.get_by_label('组织内账号').fill(account)
-            pg.locator('#credential').fill(token);pg.get_by_role('button',name='进入工作台').click()
+            sign_in(pg, pg.url, 'work', people[account])
             pg.get_by_role('button',name='协作与同步').click();return pg
         try:
-            a=login('writer',author)
+            a=login('writer')
             a.get_by_role('button',name='规则版本',exact=True).click();a.get_by_role('button',name='新建提案').click()
             for key,value in {'rule':'training-rule','scope':'production','text':'Follow the signoff record.','source':'manual §1','quote':'Approval is required.',
                               'operation':'submit release','outside_operation':'book meeting','source_text':'Approval is required.','fact_at':'2026-12-01T00:00:00Z'}.items():
@@ -36,7 +36,7 @@ with tempfile.TemporaryDirectory() as tmp:
                 'policy':{'clauses':[{'when':{'operation':'ship'},'outcome':'review'}],'default':'out_of_scope'}}))
             a.get_by_role('button',name='创建草稿').click()
             expect(a.get_by_text('shipping · r1',exact=True)).to_be_visible()
-            b=login('editor',other);b.get_by_role('button',name='打开编辑').click();a.get_by_role('button',name='打开编辑').click()
+            b=login('editor');b.get_by_role('button',name='打开编辑').click();a.get_by_role('button',name='打开编辑').click()
             b.get_by_label('草稿正文').fill('approval required');b.get_by_role('button',name='保存改动').click()
             expect(b.get_by_text('shipping · r2',exact=True)).to_be_visible()
             a.get_by_label('草稿正文').fill('original proposal');a.get_by_role('button',name='保存改动').click()

@@ -6,7 +6,7 @@
 <header><div class="bar"><div class="brand"><span class="mark" aria-hidden="true">CB</span>Context Bridge</div><div class="actions"><span id="who" class="quiet">本机工作台</span><button id="signout" hidden>退出 / 切换成员</button></div></div></header>
 <main class="wrap"><p class="eye">组织知识管理</p><h1>团队规则工作台</h1><p class="quiet">把经验和依据放在一起，让每份交付都能找到当时采用的规则。</p>
 <div id="notice" role="status" aria-live="polite"></div>
-<form class="loginbox" id="login" autocomplete="off"><h2>成员登录</h2><p>请输入企业标识、组织内的个人账号和成员口令。</p><div class="grid"><label>企业标识<input id="enterprise" required maxlength="240" autocomplete="organization"></label><label>组织内账号<input id="account" required maxlength="240" autocomplete="username"></label></div><label>成员口令<input type="password" id="credential" autocomplete="off" required maxlength="16384" placeholder="粘贴当前成员的口令"></label><button class="primary" type="submit">进入工作台</button></form>
+<form class="loginbox" id="login"><h2>企业账号登录</h2><p>输入企业标识，前往企业身份服务登录。</p><label>企业标识<input id="enterprise" required maxlength="240" autocomplete="organization"></label><button class="primary" type="submit">使用企业账号登录</button></form>
 <section id="desk" hidden>
 <div class="metrics"><div class="metric"><b id="nActive">0</b>生效规则</div><div class="metric"><b id="nDraft">0</b>待审版本</div><div class="metric"><b id="nOpen">0</b>待复核结果</div></div>
 <nav class="nav" aria-label="工作区"><button data-tab="rules" aria-pressed="true">规则版本</button><button data-tab="uses" aria-pressed="false">使用记录</button><button data-tab="results" aria-pressed="false">成果与派生</button><button data-tab="reviews" aria-pressed="false">复核队列</button><button data-tab="events" aria-pressed="false">审计记录</button><button data-tab="knowledge" aria-pressed="false">提案与依据</button><button data-tab="workflow" aria-pressed="false">协作与同步</button><button data-tab="organization" aria-pressed="false" hidden>组织管理</button></nav>
@@ -27,12 +27,27 @@ let token="",view=null,tab="rules",edit=null,seq=0,working=false;
 const el=(tag,txt,cls="")=>{const n=document.createElement(tag);if(txt!==undefined)n.textContent=String(txt);if(cls)n.className=cls;return n};
 function notice(t,bad=false){$("notice").textContent=t;$("notice").className=bad?"bad":""}
 function closeEditor(){edit=null;$("editor").hidden=true;$("fields").replaceChildren()}
-function reset(){seq++;token="";view=null;working=false;closeEditor();$("listing").replaceChildren();$("who").textContent="本机工作台";$("desk").hidden=true;$("signout").hidden=true;$("login").hidden=false;$("credential").value="";$("query").value="";$("login").querySelector("button").disabled=false;$("credential").focus()}
-$("signout").onclick=async()=>{const id=seq;try{await post("enterprise-logout",{},token);if(id===seq){reset();notice("已退出。可以登录另一位成员。")}}catch(err){if(id===seq)failed(err)}};
-const translations={"Outside appointment authority":"当前身份无权进行这项任免。","Active human account required":"请先让管理员为该企业开通个人账号。","This office already has an incumbent":"该职位已有任职者，请先解除原任命。","Team or scope is already assigned":"团队名称或业务范围已被使用。","Invalid or revoked member token":"企业、账号或口令不匹配，或登录已失效。","Reviewer role required":"此操作仅限审核人。","Another member must approve this version":"请由另一位审核人批准此版本。","Only the active rule in its declared scope can be used":"此版本已失效或不适用于所选范围。","Proposal base is no longer current":"提案的基础版本已变，请刷新后重新修订。","Version is no longer eligible":"版本状态已变，请刷新后核对。","Review is closed or the target version changed":"复核已关闭或现行版已变，请刷新后重新核对。","A same-scope active rule is required to confirm this dependency":"当前没有相同范围的生效版可承接此结果。","Only the result recorder or a reviewer may close a review":"仅结果记录人或审核人可关闭此复核。"};
-async function post(action,data,t){const r=await fetch(action==="knowledge_memory"?"/api/memory":"/api",{method:"POST",headers:{"Content-Type":"application/json",Authorization:"Bearer "+t},body:JSON.stringify({action,data}),cache:"no-store",credentials:"omit",redirect:"error"});const v=await r.json();if(!r.ok){const err=Error(translations[v.error]||v.error||"请求失败");err.status=r.status;throw err}return v}
+function reset(){seq++;token="";view=null;working=false;closeEditor();$("listing").replaceChildren();$("who").textContent="本机工作台";$("desk").hidden=true;$("signout").hidden=true;$("login").hidden=false;$("query").value="";$("login").querySelector("button").disabled=false;$("enterprise").focus()}
+$("signout").onclick=async()=>{const id=seq;try{await send("/auth/logout",{},token);if(id===seq){reset();notice("已退出。可以登录另一位成员。")}}catch(err){if(id===seq)failed(err)}};
+const translations={"Outside appointment authority":"当前身份无权进行这项任免。","Active human account required":"请先让管理员为该企业开通个人账号。","This office already has an incumbent":"该职位已有任职者，请先解除原任命。","Team or scope is already assigned":"团队名称或业务范围已被使用。","Invalid or revoked member token":"企业账号未绑定或登录已失效。","Reviewer role required":"此操作仅限审核人。","Another member must approve this version":"请由另一位审核人批准此版本。","Only the active rule in its declared scope can be used":"此版本已失效或不适用于所选范围。","Proposal base is no longer current":"提案的基础版本已变，请刷新后重新修订。","Version is no longer eligible":"版本状态已变，请刷新后核对。","Review is closed or the target version changed":"复核已关闭或现行版已变，请刷新后重新核对。","A same-scope active rule is required to confirm this dependency":"当前没有相同范围的生效版可承接此结果。","Only the result recorder or a reviewer may close a review":"仅结果记录人或审核人可关闭此复核。"};
+async function send(path,data,context=""){
+  const r=await fetch(path,{method:"POST",headers:{"Content-Type":"application/json","X-Workbench-Context":context},body:JSON.stringify(data),cache:"no-store",credentials:"same-origin",redirect:"error"});
+  const v=await r.json();if(!r.ok){const err=Error(translations[v.error]||v.error||"请求失败");err.status=r.status;throw err}return v
+}
+const post=(action,data,context)=>send(action==="knowledge_memory"?"/api/memory":"/api",{action,data},context);
 function failed(e){if(e.status===401)reset();notice(e.message||"暂时无法连接本机工作台。",true)}
-$("login").onsubmit=async e=>{e.preventDefault();if(working)return;const key=$("credential").value.trim();if(!key)return;const id=++seq;working=true;$("login").querySelector("button").disabled=true;notice("正在确认成员身份…");try{const session=await post("enterprise-login",{enterprise:$("enterprise").value.trim(),account:$("account").value.trim()},key);const v=await post("view",{},session.token);if(id!==seq)return;token=session.token;view=v;$("credential").value="";$("login").hidden=true;$("desk").hidden=false;$("signout").hidden=false;switchTab("rules");notice("已登录。")}catch(err){if(id===seq)failed(err)}finally{if(id===seq){working=false;$("login").querySelector("button").disabled=false}}};
+$("login").onsubmit=async e=>{
+  e.preventDefault();if(working)return;working=true;$("login").querySelector("button").disabled=true;
+  try{const {url}=await send("/auth/start",{enterprise:$("enterprise").value.trim()});location.assign(url)}
+  catch(err){working=false;$("login").querySelector("button").disabled=false;notice(err.message,true)}
+};
+async function restoreLogin(){
+  const id=seq;
+  try{const v=await post("view",{},"");if(id!==seq)return;
+    view=v;token=v.browser_context;$("login").hidden=true;$("desk").hidden=false;$("signout").hidden=false;switchTab("rules")}
+  catch(err){if(id===seq&&err.status!==401)notice(err.message,true)}
+}
+window.addEventListener("pageshow",e=>{if(e.persisted){reset()}restoreLogin()});
 async function refresh(){if(working||!token)return;const id=seq;working=true;notice("正在读取账本…");try{const v=await post("view",{},token);if(id!==seq)return;view=v;closeEditor();render();notice("已读取最新团队记录。")}catch(e){if(id===seq)failed(e)}finally{if(id===seq)working=false}}
 $("refresh").onclick=refresh;$("query").oninput=()=>{if(view)render()};$("state").onchange=()=>{if(view)render()};
 function switchTab(next){const prev=tab;tab=next;closeEditor();$("query").value="";$("title").textContent=titles[tab];$("intro").textContent=desc[tab];for(const b of document.querySelectorAll("[data-tab]"))b.setAttribute("aria-pressed",String(b.dataset.tab===tab));

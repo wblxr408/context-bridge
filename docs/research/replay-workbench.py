@@ -15,24 +15,23 @@ opts = args.parse_args()
 sys.path.insert(0, str(opts.repo / "app"))
 from org_rules import OrgRegistry
 from org_web import make_server
+from workbench_keycloak import realm, login
+from contextlib import ExitStack
 
-with tempfile.TemporaryDirectory() as td, sync_playwright() as p:
+with tempfile.TemporaryDirectory() as td, sync_playwright() as p, ExitStack() as stack:
     db = Path(td) / "example.sqlite"
     reg = OrgRegistry(db)
-    keys = [reg.enroll("采购协作演示组", n, r)["token"] for n, r in (("林青", "member"), ("周立", "reviewer"))]
+    for n, r in (("林青", "member"), ("周立", "reviewer")):
+        reg.enroll("采购协作演示组", n, r)
     srv = make_server(db, 0)
     thread = threading.Thread(target=srv.serve_forever, daemon=True)
     thread.start()
     try:
         browser = p.chromium.launch(headless=True,channel=os.getenv("BRIDGE_BROWSER_CHANNEL"))
-        ctx = browser.new_context(viewport={"width": 1200, "height": 820}, locale="zh-CN")
-        ctx.set_default_timeout(6000)
-        a, b = ctx.new_page(), ctx.new_page()
-        for page, account, token in zip((a, b), ("林青", "周立"), keys):
-            page.goto("http://127.0.0.1:%s/" % srv.server_port)
-            page.get_by_label("企业标识").fill("采购协作演示组");page.get_by_label("组织内账号").fill(account)
-            page.get_by_label("成员口令").fill(token)
-            page.get_by_role("button", name="进入工作台").click()
+        people = stack.enter_context(realm(srv, "采购协作演示组", ["林青", "周立"]))
+        a, b = [browser.new_page(viewport={"width":1200,"height":820}, locale="zh-CN") for _ in range(2)]
+        for page, account in zip((a, b), ("林青", "周立")):
+            login(page, f"http://127.0.0.1:{srv.server_port}/", "采购协作演示组", people[account])
             expect(page.get_by_role("heading", name="规则版本", exact=True)).to_be_visible()
 
         def click(page, name):
@@ -99,8 +98,7 @@ with tempfile.TemporaryDirectory() as td, sync_playwright() as p:
         a.get_by_label("搜索当前列表").fill("附件已依据专门批复独立核验")
         expect(a.get_by_role("heading", name="关闭复核", exact=True)).to_be_visible()
         click(a, "退出 / 切换成员")
-        expect(a.get_by_label("成员口令")).to_have_value("")
-        expect(a.get_by_role("heading", name="成员登录")).to_be_visible()
+        expect(a.get_by_role("heading", name="企业账号登录")).to_be_visible()
         expect(b.get_by_role("heading", name="规则版本", exact=True)).to_be_visible()
         browser.close()
         print("Two browser tabs completed the full example, including both reviews, filtering and isolated sign-out.")

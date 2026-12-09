@@ -4,17 +4,20 @@
 
 ## 企业登录与团队管理
 
-宿主为每个人发放独立账号和口令。以下 PowerShell 示例为 `acme` 开通董事长、董事和总经理三个账号。将每个 `enroll` 返回的口令单独交给对应人员。接入已有账本时使用现有 team 标识和已开通账号。
+宿主为每个人建立组织内账号并绑定 Keycloak 主体。以下 PowerShell 示例为 `acme` 开通三个账号。接入已有账本时使用现有 team 标识和已开通账号。
 
 ```powershell
-python app/memory_cli.py org --db ORG.db enroll acme chen
-python app/memory_cli.py org --db ORG.db enroll acme lin
-python app/memory_cli.py org --db ORG.db enroll acme zhou
+python app/memory_cli.py org --db ORG.db enroll acme chen | Out-Null
+python app/memory_cli.py org --db ORG.db enroll acme lin | Out-Null
+python app/memory_cli.py org --db ORG.db enroll acme zhou | Out-Null
 '{"team":"acme","chair":"chen"}' | python app/memory_cli.py org --db ORG.db access enterprise-create
+'{"team":"acme","member":"chen","issuer":"https://id.example/realms/work","subject":"实际的-Keycloak-用户ID"}' | python app/memory_cli.py org --db ORG.db access identity
 python app/org_web.py --db ORG.db
 ```
 
-在工作台输入企业标识、组织内账号和成员口令。董事长在“组织管理”任命个人董事和总经理。总经理创建团队、任命负责人并分配业务范围。每个团队创建后即有一个同名范围，负责人可任免本团队成员。规则提案选择 `@enterprise` 进入企业治理范围，在任董事一人即可批准其他人提出的版本。各团队可查阅企业治理范围，团队间的读写按任命及项目授权核定。身份级别从董事长的 5 到团队成员的 1，具体操作由职责和范围共同确定。
+在 Keycloak 注册保密客户端，启用 Standard Flow、S256 PKCE 及 Bridge 资源的 audience mapper。将实际回调地址完整登记，例如 `http://127.0.0.1:8764/auth/callback`。在服务端配置 `BRIDGE_OIDC_ISSUER`、`BRIDGE_OIDC_CLIENT_ID`、`BRIDGE_OIDC_CLIENT_SECRET` 和 `BRIDGE_OIDC_AUDIENCE`，为每位成员绑定其 issuer 和 subject。企业部署使用 HTTPS。本机独立验证可显式设置 `BRIDGE_OIDC_ALLOW_LOOPBACK_HTTP=1` 连接回环地址的 Keycloak。
+
+成员在工作台输入企业标识，点击“使用企业账号登录”，在 Keycloak 登录后自动回到工作台。退出会结束本机工作台会话，下次登录会再次要求身份验证。董事长在“组织管理”任命个人董事和总经理。总经理创建团队、任命负责人并分配业务范围。每个团队创建后即有一个同名范围，负责人可任免本团队成员。规则提案选择 `@enterprise` 进入企业治理范围，在任董事一人即可批准其他人提出的版本。各团队可查阅企业治理范围，团队间的读写按任命及项目授权核定。身份级别从董事长的 5 到团队成员的 1，具体操作由职责和范围共同确定。
 
 命令行登录时，在 `BRIDGE_MEMBER_TOKEN` 提供个人口令或已绑定的 `oidc:` 凭证，向 `act enterprise-login` 传入 `{"enterprise":"acme","account":"chen"}`。随后用返回的会话 token 调用 `act`；`act enterprise-logout` 接收空对象并结束该会话。会话最长八小时，调岗、撤权和口令轮换立即使旧会话失效。OIDC 会话在使用时复查上游身份，后台离线交付使用本地账号授权。
 
@@ -83,6 +86,6 @@ python app/org_federation.py --db DEST.db pull review origin manual 1
 
 ## 验收范围
 
-企业治理在 Windows 本机通过 32 个行为测试，覆盖企业身份、旧账本接入、董事独立审批、调岗撤权、项目授权和原有组织工作流。另用 Playwright 驱动 Edge，实际完成董事长任命总经理、切换账号和总经理创建团队。企业 SSO 用例使用模拟上游主体，OpenFGA 用例核对导出关系；真实企业身份源和远程关系服务属于部署验收。
+企业治理在 Windows 本机通过 32 个行为测试，覆盖企业身份、旧账本接入、董事独立审批、调岗撤权、项目授权和原有组织工作流。另用 Playwright 驱动 Edge，实际完成董事长任命总经理、切换账号和总经理创建团队。企业身份映射用例模拟上游主体，OpenFGA 用例核对导出关系。2026-12-09 另用独立 Keycloak 26.8.2 与 Edge 完成浏览器授权码登录、刷新、退出、切换账号和岗位操作。`python docs/research/replay-enterprise-workbench.py` 复现该流程，需要 Docker、Playwright 及 Chromium 或 `BRIDGE_BROWSER_BINARY` 指定的 Edge。客户企业的身份源及远程关系服务属于部署验收。
 
 2026-12-08 在 Windows 本机验证了本次新增的 18 个行为用例。OpenSpec 严格校验与 Ruff 的 F/E9 检查通过。行为用例在 `tests/test_intelligent_org.py` 和 `tests/test_org_node_exchange.py`。验收使用临时 SQLite 账本、实际 MCP stdio、OPA v1.23.0、本机两个独立 HTTP 节点、固定版本的 CoEvo 和本机 EvolveLab 镜像。原生快照用例固定模型返回，验证容器写入、撤回后的快照状态和下一次读取。进化治理用例在可执行检索程序上验证独立审核、新反馈影子比较与父代回滚。真实组织间 TLS、真实模型生成的下一代 provider，以及各客户端安装后的 Hook 属于部署验收。

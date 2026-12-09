@@ -33,7 +33,7 @@ Bridge 使用 [Keycloak introspection 端点](https://www.keycloak.org/securing-
 Set-BridgeAccess 'identity' @{team='design'; member='ada'; issuer='https://id.example/realms/work'; subject='受信任目录中的不可变用户ID'}
 ```
 
-以 `oidc:<access_token>` 登录工作台，或将该值放在 CLI 的 `BRIDGE_MEMBER_TOKEN` 中。服务逐次验证 active、issuer、audience、过期时间、可选的生效时间和 subject，再核对本地身份及项目授权。停用成员或使用 `unbind-identity` 解除绑定后，旧引用无法继续读取。外部登录会话不能直接安排离线发件；跨天同步使用管理员签发的可单独撤销的本地成员凭据，由 worker 再次检查授权。Bridge 不保存外部用户的访问令牌。
+浏览器从工作台跳转至所选企业的 Keycloak realm 登录；当前部署使用服务端配置的单一 realm，企业按主体绑定隔离。CLI 可以在 `BRIDGE_MEMBER_TOKEN` 提供 `oidc:<access_token>`。服务逐次验证 active、issuer、audience、过期时间、可选的生效时间和 subject，再核对本地身份及项目授权。停用成员或使用 `unbind-identity` 解除绑定后，旧引用无法继续读取。外部登录会话不能直接安排离线发件；跨天同步使用管理员签发的可单独撤销的本地成员凭据，由 worker 再次检查授权。工作台服务在内存中保留已登录会话的上游令牌以便复验。数据库只记录会话摘要，浏览器只持有 HttpOnly 会话标识。
 
 已用隔离的 Keycloak 26.8.2、临时 realm 和 TLS 访问令牌完成真实登录与 introspection，核对了不同 audience 及已撤权主体的拒绝。[重放程序](research/replay-keycloak-project.py)仅配置新建的本机容器。
 
