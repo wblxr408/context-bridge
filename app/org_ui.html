@@ -38,6 +38,7 @@
         <select id="actorSwitch" class="actor-select" aria-label="切换本地身份" hidden></select>
         <span id="who" class="who-pill">本机工作台</span>
         <button id="signout" type="button" hidden>退出 / 切换成员</button>
+        <button id="switchLogin" type="button" hidden>登录其他账号</button>
       </div>
     </div>
   </header>
@@ -382,6 +383,12 @@ $("enterpriseLogin").onclick=async()=>{
     location.assign(result.url);
   }catch(err){failed(err)}
 };
+$("switchLogin").onclick=()=>{
+  directMode=false;
+  document.body.classList.remove("is-direct");
+  $("actorSwitch").hidden=true;$("switchLogin").hidden=true;$("who").hidden=false;
+  reset();
+};
 
 async function post(action,data,t,actorIdx=directActorIdx){
   const headers={"Content-Type":"application/json"};
@@ -425,6 +432,7 @@ async function enterDirect(nextIdx){
   $("scopeBox").hidden=false;
   $("kbdSearchBtn").hidden=false;
   $("signout").hidden=true;
+  $("switchLogin").hidden=false;
   $("who").hidden=true;
   $("actorSwitch").hidden=false;
   $("agentPreviewBtn").hidden=findAgentIdx()<0;

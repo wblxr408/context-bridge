@@ -14,6 +14,12 @@
 
 Context Bridge builds resumable task handoffs and evidence-backed personal memory on top of an existing Basic Memory installation. Codex and Claude Code share the same Markdown knowledge base, MCP bridge and background listener.
 
+本分支新增 **Otari 记忆研究台**：对话提取、官方资料核对、精确引用、调用账本、
+代码分析与中断恢复，以及受发布名单限制的只读 HTTP MCP。
+见[独立启动与使用指南](docs/OTARI_GUIDE.md)、[TODO 与阶段证据](docs/OTARI_TODO.md)
+和[真人演示/提交材料](docs/OTARI_SUBMISSION.md)。代码与本地契约已完成；真实托管
+验收待配置密钥后进行，当前不宣称比赛得分。
+
 项目在既有 Basic Memory `main` 上增强检索、事实历史、知识页和任务连续性。Markdown 是权威知识源；SQLite、向量及派生页用于索引和缓存。后台复用原 `EngineeringMemoryListener`，前台通过现有 MCP 和提示 Hook 接入两客户端。
 
 项目支持 **Codex 和 Claude Code**。截至 **2026-10-13**，本地部署完成，最终 **87 项功能回归通过**；两端实际 MCP 配置、30 秒 Hook、checkpoint 恢复和原监听任务的真实到期删除已经验收。Claude 原生模型验收时，其模型渠道返回 **503**，该次调用未得到成功结果；这是渠道服务可用性问题。具体证据见[完整验收记录](docs/checkpoint-lifecycle验收.md)和[结构化证据](docs/checkpoint-部署端到端验收.json)。
@@ -58,11 +64,13 @@ flowchart LR
     L --> Q[已批准 checkpoint 到期维护]
 ```
 
-默认嵌入采用多语 MiniLM，重排采用 BGE；自动 Hook 重排 8 个候选供 4 个注入槽位，普通 MCP 默认重排 20 个。历史摘要不进入当前反思、知识页和自动上下文；明确使用 `include_history=true` 才纳入历史召回。
+默认嵌入采用多语 MiniLM，重排采用 BGE。自动 Hook 优先使用字面证据，精确路径/错误码和充分命中不会启动检索模型；证据不足时才补充语义候选，最多重排 8 个供 4 个注入槽位。普通 MCP 默认 hybrid、最多重排 20 个；`memory_recall` 可显式选择 `mode="adaptive"`，或通过 `allow_semantic=false` 禁止该模式的语义升级。模型失败时 adaptive 保留已有字面结果。
+
+adaptive 最多处理 1,024 字符查询、16 条候选、64 个语义片段（每条最多 6 个）；受限前缀不会覆盖完整向量缓存。没有搜索到整个库时会报告 `routing.semantic_limited`。当前模型阶段的 6 秒检查是软预算，不能保证中断单次正在运行的推理；Hook 的端到端 2 秒总期限仍在优化 TODO 中。长提示的可选 Hook 采用 text 路由，保留完整问题。历史摘要不进入当前反思、知识页和自动上下文；明确使用 `include_history=true` 才纳入历史召回。
 
 ## 环境与安装
 
-当前部署脚本针对 **Windows + Python 3.12**。验收运行环境使用 Basic Memory **0.23.2**、FastEmbed **0.8.1**；已记录的依赖见 [requirements.txt](requirements.txt)。
+当前部署脚本针对 **Windows + Python 3.12**。2026-11-30 优化候选的原生 MCP 与本地模型业务验收使用 Basic Memory **1.0.0**、FastEmbed **0.8.1**；依赖记录见 [requirements.txt](requirements.txt)。上方 2026-10-13 的部署记录使用 Basic Memory 0.23.2。优化候选已收敛 listener、SDK 及保留业务数据的运行时升级入口；实际启用状态和剩余能力见 [优化 TODO](docs/token-quality-todo.md)。
 
 这是对既有个人记忆安装的升级。运行安装脚本前，目标机器需要已有：
 
@@ -85,23 +93,51 @@ uv pip install --python $MemoryPython -r requirements.txt
 
 MCP、Hook 和后台任务必须使用这个安装了 Basic Memory 与 FastEmbed 的同一环境。只指向另一个没有这些依赖的 Python，会在真实请求中报依赖错误。
 
-完整增强升级与 checkpoint 专项升级：
+升级既有运行时，保留已选模型、资源限额、用户配置、原文和队列：
 
 ```powershell
-& $MemoryPython install.py
+& $MemoryPython install.py --runtime-only
 # 已具备增强检索与监听器、仅升级 checkpoint 时使用：
 & $MemoryPython install_checkpoint.py
 ```
 
-脚本取得原监听锁后更新代码和配置，再恢复原任务；备份保留在执行目录。完成后重连客户端中的 `basic-memory`，使新进程加载新代码。作者本机已部署，无需因克隆仓库重复安装。
+默认入口与 `--runtime-only` 相同。安装器取得原 listener 字节锁后，整体替换 app 目录并更新兼容的 SDK/stdio 适配器；保留计划任务动作和 B03 包装入口，不重置模型或执行全量索引重建。备份及确切回执位于服务目录 `backups/runtime-<id>/`。需要不同于原安装代码的兼容回退版本时，用 `--rollback-source <reviewed-source-root>` 指定已验证来源。模型、计费、批次和主库的兼容性须由相应业务场景证明，版本标签本身不构成验收。
 
-恢复先前完整安装：
+服务重启后用实际读写确认新入口。已加载旧 SDK 的长期进程需要重新连接以加载新适配器；其他聊天的绑定与配置不由安装器重写。尚无原始派发/结果凭据的旧重试会保留原文和费用并进入 `reconciliation_required`，不会自动加入新批次；`batch-status --home <service-home>` 的 `legacy` 字段提供对应审计入口。
+
+### 个人监听器的磁盘与内存
+
+在 Windows/NTFS 上，可以对正在使用的 SQLite 主文件启用文件系统压缩。文件的逻辑长度保持原值，资源管理器的「占用空间」反映实际分配字节。工作台、Hook 和预算账本沿用同一 SQLite 路径、事务和权限。以下命令针对服务主库。随附的 WAL、共享内存文件和模型目录按各自的实际空间另计。[Windows compact](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/compact)
 
 ```powershell
-& $MemoryPython install.py --restore '<backup-directory>'
+$serviceDir = Join-Path $env:USERPROFILE '.codex/services/engineering-memory'
+compact.exe /C (Join-Path $serviceDir 'state.sqlite')
 ```
 
-该恢复入口适用于 `install.py` 生成的完整备份。checkpoint 专项部署失败时，安装器按其专项备份恢复；不要将不同备份格式混用。
+2026-12-09 本机快照主文件的逻辑和原始分配长度为 3,875,377,152 字节。常规 NTFS 压缩后的在线主文件分配 1,789,976,576 字节。相同快照经 SQLite 重排再压缩为 1,779,081,216 字节，本机采用直接压缩。通过 SQLite backup API 生成一致性快照后，Zstandard 的 `-16 --long=26` 得到 319,449,394 字节的离线归档。还原到独立数据库后，通过监听器原生接口读取早期和近期的原始事件、事件列表、时间线，并验证提交的更新可以重新打开。归档需解压成数据库才能供现有客户端直接读写。
+
+中文证据核验可从原有量化 ONNX 文件按需映射权重。一次性转换只生成约 2.1 MiB 的图描述和位置表；运行时仍使用原有模型。模型目录位于服务的 `models/claim-nli-<revision>`。准备工具需要 ONNX，仅转换时使用。服务端复用已安装的 ONNX Runtime、NumPy 和分词器。已有模型在首次准备映射时可执行以下命令。
+
+```powershell
+$claimDir = Join-Path $serviceDir 'models/claim-nli-0864ced79bf1ef851bfaf9dd9de0aa54d735d9d0'
+uv run --no-project --with onnx python prepare_claim_weights.py $claimDir
+```
+
+检索与证据核验共用同一个有内存限额的模型进程。切换任务会释放前一组模型。监听器取得本次启动的原生工具清单后，空闲回收的进程在下一次纯数值请求中直接推理；原生笔记访问按需启动子进程。本机将 `config.json` 中 `resource_manager.idle_seconds` 从 600 调为 30。空闲时资源释放更早，下一次使用需要重新加载。衡量时应分别记下请求延迟、监听器进程树的驻留工作集与私有提交，并注明是否在推理。原有 Job 内存上限 1280 MiB 继续生效。
+
+本机实测中，较短空闲窗口结束时，监听器进程树驻留约 20 MiB，私有提交约 48–53 MiB。此前模型仍留在内存时，私有提交约 1,335 MiB；两个数字对应不同驻留状态。连续执行中文段落检索、证据核验、再次检索，纯数值进程树采样峰值为 561.6 MiB 驻留、821.2 MiB 私有提交。两次检索对相关与无关段落给出相同分数，核验返回符合预期的类别。单次冷核验从 24.41 秒降至 3.99 秒。同一进程随后首次读取原生笔记耗时 17.22 秒。以上是该主机和工作负载的观测值。
+
+### 运行时回退
+
+按升级返回的确切回执回退代码，保留升级后新增的原文、审阅和队列：
+
+```powershell
+& $MemoryPython install.py --runtime-restore '<service-home>/backups/runtime-<id>/receipt.json'
+```
+
+旧代际回执不能覆盖更新的运行时。回退中断时保留停止状态，可按同一回执继续；SDK 文件有未知后续修改时保留现场供审阅。隔离或自定义服务可显式使用 `--home <service-home> --already-stopped`，仍须取得实际 listener 锁；此模式不改写全局 SDK、插件或计划任务。
+
+历史全量模型/配置迁移保留为显式 `--legacy-full`，历史含数据库备份的恢复仍为 `--restore <legacy-backup-directory>`；这两条路径只适用于原默认服务，不接受自定义运行时目标，不能与新回执混用。checkpoint 专项部署继续使用自身备份格式。
 
 ## 日常使用
 
@@ -206,7 +242,8 @@ tests/                消费行为、边界、恢复及 MCP 功能回归
 openspec/             已有需求、设计、规格与完成记录
 docs/                 实施说明、现场评价及安装验收证据
 deployment.py         既有配置变换、备份及恢复
-install.py            完整增强升级
+install.py            默认运行时升级；显式历史全量迁移
+runtime_deployment.py 运行时/SDK 回退，保留当前业务数据
 install_checkpoint.py checkpoint 专项升级
 accept_*.py           真实客户端业务验收入口
 ```

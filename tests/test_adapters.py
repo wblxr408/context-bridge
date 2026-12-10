@@ -9,6 +9,7 @@ from memory_runtime import MemoryRuntime,markdown
 from memory_integration import hook_context
 from model_synthesis import reserve_call,BudgetExceeded
 from mcp_proxy import Adapter
+from admission_fixture import admit_note
 
 class Adapters(unittest.TestCase):
     def setUp(self):
@@ -28,16 +29,18 @@ class Adapters(unittest.TestCase):
         response={'jsonrpc':'2.0','id':1,'result':{'tools':[{'name':'read_note','inputSchema':{'type':'object'}}]}}
         result=adapter.response(response)
         self.assertEqual(result['result']['tools'][0],{'name':'read_note','inputSchema':{'type':'object'}})
-        self.assertEqual({t['name'] for t in result['result']['tools']},{'read_note','memory_recall','memory_reflect','memory_knowledge_page'})
+        self.assertEqual({t['name'] for t in result['result']['tools']},{'read_note','memory_recall','memory_reflect','memory_knowledge_page','memory_governance'})
         self.assertIsNone(adapter.request({'method':'tools/call','id':2,'params':{'name':'read_note','arguments':{'identifier':'foo'}}}))
     def test_proxy_result_preserves_request_identity_and_citations(self):
         (self.vault/'rule.md').write_text(markdown({'title':'退款','permalink':'main/rule'},'退款必须幂等。'),encoding='utf-8')
+        admit_note(self.memory, self.vault/'rule.md', scope='global')
         adapter=Adapter(self.memory,self.config,self.root)
         reply=adapter.request({'method':'tools/call','id':'request-abc','params':{'name':'memory_recall','arguments':{'query':'退款'}}})
         self.assertEqual(reply['id'],'request-abc');self.assertEqual(reply['result']['structuredContent']['result']['results'][0]['permalink'],'main/rule')
     def test_hook_refreshes_when_same_chat_moves_to_a_different_project(self):
         for name in ['a','b']:
             (self.vault/(name+'.md')).write_text(markdown({'title':name,'scope':'D:/'+name,'permalink':'main/'+name},name+'项目部署约定'),encoding='utf-8')
+            admit_note(self.memory, self.vault/(name+'.md'))
         first=hook_context(self.memory,{'session_id':'one','prompt':'部署约定','cwd':'D:/a'})
         second=hook_context(self.memory,{'session_id':'one','prompt':'部署约定','cwd':'D:/b'})
         self.assertIn('main/b',second.get('hookSpecificOutput',{}).get('additionalContext',''))

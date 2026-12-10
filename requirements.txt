@@ -1,11 +1,14 @@
-# Versions recorded from the Python 3.12 environment used for the 2026-10-13 acceptance.
-basic-memory==0.23.2
+# Versions recorded from the Python 3.12 environment used for the 2026-11-30 native MCP acceptance.
+basic-memory==1.0.0
 fastembed==0.8.1
 wikitrace @ git+https://github.com/yukyeongleee/wikitrace.git@dc06570f2fc69e20d36fede62128a806e35edfcd
-contextrail @ git+https://github.com/wblxr408/ContextRail.git@4e7faf41067ee6922cb8a5ee1aef0710264a8ee4
+contextrail @ git+https://github.com/wblxr408/ContextRail.git@6bec0fb4adb0e5ae462967183908cecff58fc6ae
 PyYAML==6.0.3
-numpy==2.5.3
-tokenizers==0.23.2
+numpy==2.5.4
+tokenizers==0.23.3
 onnxruntime==1.30.0
-mcp==2.2.0
+mcp==2.3.0
+jsonschema>=4.26,<5
+starlette==1.10.0
+uvicorn==0.54.0
 # watchdog 6.0.0 is bundled under app/vendor with its original license files.

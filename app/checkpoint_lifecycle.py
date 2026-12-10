@@ -284,7 +284,7 @@ class Lifecycle:
             if 'memory_vectors' in tables:
                 db.executemany('DELETE FROM memory_vectors WHERE path=?',[(r['path'],) for r in retired])
             # Derived text may quote originals. Rebuild pages and per-session injection caches.
-            for table in ('memory_pages','memory_injections'):
+            for table in ('memory_pages','memory_injections','memory_hook_deliveries'):
                 if table in tables:db.execute('DELETE FROM '+table)
         pages=self.vault/'engineering/knowledge-pages'
         if pages.exists():

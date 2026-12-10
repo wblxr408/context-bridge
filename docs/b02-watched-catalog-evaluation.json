@@ -1,0 +1,27 @@
+{
+  "evaluated_on": "2026-11-30",
+  "script": "tests/evaluate_watched_catalog.py",
+  "baseline_revision": "1ebb7369fc3bedda7926475e706d56f6d31afa8b",
+  "candidate": "Watcher wiring in the commit containing this record",
+  "raw_artifacts": "D:/ContextRail/.context-rail/evaluation/b02-watch-20261130T101559Z",
+  "corpus_notes": 1004,
+  "samples_per_case": 12,
+  "quality_cases": 4,
+  "baseline": {
+    "quality_failures": 0,
+    "warm_lexical_rpc": {"p50_ms": 257.5301, "p95_ms": 300.5971},
+    "warm_revision_rpc": {"p50_ms": 278.3437, "p95_ms": 308.7675},
+    "revision_response_bytes": 188
+  },
+  "candidate_results": {
+    "quality_failures": 0,
+    "warm_lexical_rpc": {"p50_ms": 6.6758, "p95_ms": 30.0132},
+    "warm_revision_rpc": {"p50_ms": 2.0402, "p95_ms": 20.1209},
+    "revision_response_bytes": 188
+  },
+  "provider_tokens": null,
+  "model_inference": false,
+  "scope": "Isolated actual listener/ResourceBroker/worker, fixed synthetic corpus, not whole-task quality/cost/P95",
+  "sdk_instrumentation": "Isolated; real user package/plugin rewrite disabled",
+  "resource_limits": "Existing shared worker CPU/memory limits; no additional owner"
+}

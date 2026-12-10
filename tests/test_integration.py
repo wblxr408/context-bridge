@@ -6,7 +6,8 @@ import unittest
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/'app'))
 from memory_runtime import MemoryRuntime, markdown
-from memory_integration import dispatch, hook_context, capture_claims, append_hook_config
+from memory_integration import dispatch, hook_context, prepare_hook, acknowledge_hook, capture_claims, append_hook_config
+from admission_fixture import admit_note
 import listener
 
 class Integration(unittest.TestCase):
@@ -16,6 +17,7 @@ class Integration(unittest.TestCase):
         self.vault=self.root/'vault'; self.vault.mkdir()
         self.memory=MemoryRuntime(self.vault,self.root/'state.sqlite',use_models=False)
         (self.vault/'lesson.md').write_text(markdown({'title':'业务重试','permalink':'main/lesson','scope':'global'},'支付请求可以重复传输，退款必须幂等，不允许重复扣款。'),encoding='utf-8')
+        admit_note(self.memory,self.vault/'lesson.md')
     def tearDown(self):
         self.memory.close(); self.temp.cleanup()
     def test_native_search_returns_cited_results_and_other_projects_delegate(self):
@@ -27,8 +29,10 @@ class Integration(unittest.TestCase):
         self.assertIsNone(dispatch(self.memory,'search_notes',{'project':'main','query':'退款','entity_types':['relation']}))
     def test_hook_emits_scoped_data_once_and_does_not_obey_memory_instructions(self):
         payload={'session_id':'s1','prompt':'重复退款怎么办','cwd':'D:/project-a','hook_event_name':'UserPromptSubmit'}
-        first=hook_context(self.memory,payload)
+        prepared=prepare_hook(self.memory,payload)
+        first=prepared['output']
         self.assertIn('main/lesson',first['hookSpecificOutput']['additionalContext'])
+        acknowledge_hook(self.memory,prepared['receipt'])
         self.assertEqual(hook_context(self.memory,payload),{})
         self.assertIn('历史资料',first['hookSpecificOutput']['additionalContext'])
     def test_hook_settings_preserve_existing_commands_and_reinstall_deduplicates(self):

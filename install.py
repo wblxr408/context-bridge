@@ -115,7 +115,23 @@ def install():
         ownership.close()
 
 def main():
-    parser=argparse.ArgumentParser();parser.add_argument('--restore');args=parser.parse_args()
+    parser=argparse.ArgumentParser()
+    operation=parser.add_mutually_exclusive_group()
+    operation.add_argument('--runtime-only',action='store_true',help='Upgrade runtime and compatible adapters; preserve models, source data and user settings (default)')
+    operation.add_argument('--runtime-restore',help='Restore runtime/adapter code from an exact upgrade receipt; retain current business data')
+    operation.add_argument('--legacy-full',action='store_true',help='Explicit legacy model/config/index migration')
+    operation.add_argument('--restore',help='Explicit legacy full backup restore, including backed-up database state')
+    parser.add_argument('--home',type=Path,default=SERVICE)
+    parser.add_argument('--source',type=Path,default=ROOT)
+    parser.add_argument('--rollback-source',type=Path,help='Reviewed schema-compatible fallback source, if different from installed code')
+    parser.add_argument('--already-stopped',action='store_true',help='Use a custom/offline service while acquiring its actual listener lock')
+    args=parser.parse_args()
+    if (args.restore or args.legacy_full) and (args.home!=SERVICE or args.already_stopped or args.source!=ROOT or args.rollback_source):
+        parser.error('Legacy operations only support their original default service; use the runtime operation for an explicit target')
+    if not args.restore and not args.legacy_full:
+        from runtime_deployment import run
+        result=run(args)
+        print(json.dumps(result,ensure_ascii=False,indent=2));return
     if args.restore:
         previous,ownership=quiesce()
         try:

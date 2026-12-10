@@ -26,8 +26,11 @@ class MemoryFeatures(unittest.TestCase):
         (self.vault / (name + '.md')).write_text('---\n' + '\n'.join(k + ': ' + json.dumps(v, ensure_ascii=False) for k, v in meta.items()) + '\n---\n' + text, encoding='utf-8')
 
     def fact(self, event, value, date='2026-10-12', scope='global', subject='开发验收', predicate='冒烟测试'):
+        from admission_fixture import admit_note
         quote = '用户要求：' + value
-        return self.memory.retain(event, [{'subject': subject, 'predicate': predicate, 'value': value, 'quote': quote, 'source': 'user', 'scope': scope}], {'user': quote, 'final': ''}, occurred_at=date)
+        retained = self.memory.retain(event, [{'subject': subject, 'predicate': predicate, 'value': value, 'quote': quote, 'source': 'user', 'scope': scope, 'kind': 'preference'}], {'user': quote, 'final': ''}, occurred_at=date)
+        admit_note(self.memory, Path(retained['source']), scope)
+        return retained
 
     def test_chinese_keyword_and_boolean_queries_return_actual_lesson(self):
         self.note('交接', 'context-bridge 检查点回收要保护当前在用版本。')
@@ -103,7 +106,8 @@ class MemoryFeatures(unittest.TestCase):
         self.fact('one', '每小时最多2次调用', predicate='预算')
         self.fact('two', '每小时最多8次调用', predicate='预算')
         observation = self.memory.observations()[0]
-        self.assertEqual(observation['current'], '每小时最多8次调用')
+        self.assertEqual(observation['status'], 'disputed')
+        self.assertEqual(observation['current'], '')
         self.assertEqual(len({x['value'] for x in observation['history']}), 2)
 
     def test_quotes_must_be_grounded_and_failure_is_atomic(self):

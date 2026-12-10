@@ -19,6 +19,14 @@ from datetime import datetime
 from memory_runtime import MemoryRuntime, runtime_from_config
 from memory_integration import capture_claims
 from canonical import canonical_path
+from capture_sanitizer import sanitize_capture, clean_text, require_safe_identity
+from event_identity import SCHEMA as SOURCE_EVENT_SCHEMA, source_identity, admit_event, identity_status, workspace_key
+from native_event_stream import SCHEMA as NATIVE_EVENT_SCHEMA, capture_record, list_events, read_event_range, native_timeline, reindex_timeline
+from capture_policy import SCHEMA as CAPTURE_SCHEMA, claim_owner, delegate_hook, capture_status
+from learning_origin import POLICY as ORIGIN_POLICY, project_candidate
+from capture_rules import learning_row
+import ingest_delivery
+import stream_cursor
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0,str(HERE/'vendor'))
@@ -28,7 +36,7 @@ SENSITIVE = re.compile(r'(?i)(?:\b(?:sk-|ghp_|github_pat_|xox[baprs]-)[A-Za-z0-9
 
 
 def clean(text, limit=4000):
-    return SENSITIVE.sub('[REDACTED]', str(text))[:limit]
+    return clean_text(str(text),limit)
 
 
 def digest(text):
@@ -60,24 +68,31 @@ def reduce_record(kind, row, context):
     candidate = None
     if kind == 'codex':
         p = row.get('payload', {})
+        if row.get('type') in {'turn_context','event_msg'} and p.get('task_id'):
+            context['task_id']=p['task_id']
         if row.get('type') == 'session_meta':
             context['cwd'] = clean(p.get('cwd', ''), 500)
             context['session'] = str(p.get('id', p.get('session_id', '')))
         if row.get('type')=='turn_context' and p.get('cwd'):
             context['cwd']=clean(p['cwd'],500)
+        if row.get('type')=='turn_context' and p.get('turn_id'):
+            context['turn_id']=str(p['turn_id'])
         if row.get('type') == 'response_item' and p.get('type') == 'message':
             role = p.get('role')
             text = content_text(p.get('content'))
-            if role == 'user' and not text.lstrip().startswith(('# AGENTS.md', '<environment_context>', '<permissions')):
+            if role == 'user':
                 context['user'] = clean(text, None)
+                context['_native_user_flags'] = {'is_meta':bool(p.get('isMeta') or row.get('isMeta')), 'is_compact_summary':bool(p.get('isCompactSummary') or row.get('isCompactSummary'))}
             if role == 'assistant' and p.get('phase', p.get('channel')) == 'final':
                 context['final'] = clean(text, None)
-        if row.get('type') == 'event_msg' and p.get('type') in ('task_complete', 'turn_complete'):
+        if row.get('type') == 'event_msg' and p.get('type') in ('task_complete', 'turn_complete','task_failed'):
             final = clean(p.get('last_agent_message') or context.get('final', ''), None)
             candidate = {'user': context.get('user', ''), 'final': final,
-                         'cwd': context.get('cwd', ''), 'marker': str(p.get('turn_id', ''))}
+                         'cwd': context.get('cwd', ''), 'marker': str(p.get('turn_id') or row.get('turn_id') or context.get('turn_id',''))}
             context.pop('final', None)
     elif kind == 'claude':
+        if row.get('task_id'):
+            context['task_id']=row['task_id']
         if row.get('isSidechain'):
             return None
         message = row.get('message', {})
@@ -87,11 +102,12 @@ def reduce_record(kind, row, context):
         context['session'] = str(row.get('sessionId',context.get('session','')))
         if row.get('type') == 'user':
             text = content_text(message.get('content'))
-            if text and not text.lstrip().startswith(('<system-reminder>', '# AGENTS.md')):
+            if text:
                 context['user'] = clean(text, None)
+                context['_native_user_flags'] = {'is_meta':bool(row.get('isMeta')), 'is_compact_summary':bool(row.get('isCompactSummary'))}
         if row.get('type') == 'assistant':
             text = content_text(message.get('content'))
-            mid = message.get('id', row.get('uuid', ''))
+            mid = message.get('id') or row.get('uuid') or ''
             if context.get('message_id') != mid:
                 context['parts'] = []
                 context['message_id'] = mid
@@ -102,6 +118,17 @@ def reduce_record(kind, row, context):
                              'final': clean('\n'.join(context.get('parts', [])), None),
                              'cwd': context.get('cwd', ''), 'marker': str(mid)}
                 context['parts'] = []
+                context['last_task_candidate']=dict(candidate)
+        if row.get('type')=='result' and context.get('last_task_candidate'):
+            candidate=dict(context.pop('last_task_candidate'))
+            context['task_id']=row.get('task_id') or context.get('task_id') or candidate['marker']
+            candidate['marker']=str(row.get('uuid') or (candidate['marker']+'-terminal'))
+            candidate['final']=clean(row.get('result') or candidate['final'],None)
+    if candidate:
+        from task_experience import terminal_case
+        candidate["task_case"]=terminal_case(row,context,candidate["marker"])
+        for field in ('_native_user_flags','_raw_user_event'):
+            if field in context:candidate[field]=context[field]
     return candidate
 
 
@@ -121,56 +148,67 @@ class Store:
         CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT);
         ''')
         self.db.commit()
+        self.db.executescript(SOURCE_EVENT_SCHEMA)
+        self.db.executescript(NATIVE_EVENT_SCHEMA)
+        self.db.executescript(CAPTURE_SCHEMA)
+        self.db.executescript(ingest_delivery.SCHEMA)
+        self.db.executescript(stream_cursor.SCHEMA)
+        from capture_batches import SCHEMA as BATCH_SCHEMA
+        self.db.executescript(BATCH_SCHEMA)
 
-    def ingest(self, path, kind, baseline=False, history=False, stats=None):
-        path = Path(path)
-        key = str(canonical_path(path))
-        cursor_key = 'backfill:'+key if history else key
-        row = self.db.execute('SELECT * FROM cursors WHERE path=?', (cursor_key,)).fetchone()
-        size = path.stat().st_size
-        if row is not None and row['offset'] == size:
-            return 0
-        if row is None and baseline:
-            # Existing history is not backfilled automatically.
-            with self.db:
-                self.db.execute('INSERT INTO cursors VALUES(?,?,?)', (cursor_key, size, '{}'))
-            return 0
-        offset = row['offset'] if row and row['offset'] <= size else 0
-        context = json.loads(row['context']) if row and row['offset'] <= size else {}
-        count = 0
-        with self.db, path.open('rb') as f:
-            f.seek(offset)
-            for _ in range(1000):
-                start = f.tell()
-                line = f.readline(8 * 1024 * 1024)
-                if not line or not line.endswith(b'\n'):
-                    f.seek(start)
-                    break
-                try:
-                    record = json.loads(line)
-                    c = reduce_record(kind, record, context)
-                except (ValueError, TypeError, AttributeError):
-                    logging.warning('Malformed record skipped: %s:%s', path.name, start)
-                    continue
-                if not c or not c['final']:
-                    continue
-                since=self.db.execute("SELECT value FROM meta WHERE key='since'").fetchone()
-                if since and not history and record.get('timestamp'):
-                    try:
-                        if datetime.fromisoformat(record['timestamp'].replace('Z','+00:00')).timestamp()<float(since[0]):
-                            continue
-                    except (ValueError,TypeError):
-                        pass
-                c.update(kind=kind, source=key, offset=start, occurred_at=record.get('timestamp') or datetime.now().astimezone().isoformat())
-                jid = digest(kind + (context.get('session') or path.stem) + c['marker'] + c['final'])
-                state = 'queued' if meaningful(c['user'], c['final']) else 'filtered'
-                inserted = self.db.execute('INSERT OR IGNORE INTO jobs(id,source,payload,state,created,available) VALUES(?,?,?,?,?,?)',
-                    (jid, key, json.dumps(c, ensure_ascii=False), state, time.time(), time.time()+30)).rowcount
-                count += inserted
-                if stats is not None and inserted:stats[state]=stats.get(state,0)+inserted
-            self.db.execute('INSERT OR REPLACE INTO cursors VALUES(?,?,?)',
-                            (cursor_key, f.tell(), json.dumps(context, ensure_ascii=False)))
-        return count
+    @staticmethod
+    def event_workspace(value):
+        if not value:
+            return ''
+        try:
+            return workspace_key(canonical_path(value))
+        except OSError:
+            return workspace_key(os.path.normpath(value))
+
+    def ingest(self,path,kind,baseline=False,history=False,stats=None,*,line_bytes=8*1024*1024):
+        return stream_cursor.ingest(self,canonical_path(path),kind,baseline=baseline,history=history,stats=stats,line_bytes=line_bytes)
+
+    def ingest_rotated(self,source,destination,kind):
+        logical=canonical_path(Path(source).parent)/Path(source).name
+        return stream_cursor.ingest(self,canonical_path(destination),kind,logical_path=logical,rotated=True)
+
+    def stream_status(self,**options):return stream_cursor.status(self,**options)
+    def submit_deliveries(self,items):return ingest_delivery.submit(self,items)
+    def drain_deliveries(self,**options):return ingest_delivery.drain(self,**options)
+    def queue_status(self,workspace=None,**options):return ingest_delivery.status(self,workspace,**options)
+    def cancel_jobs(self,ids,reason):return ingest_delivery.cancel(self,ids,reason)
+
+    def _deliver_import(self,item):
+        from history_import import enqueue
+        return enqueue(self,item['source'],item['workspace'],item['event_key'],item['content'],item.get('occurred_at'),item['kind'])
+
+    def _ingest_record(self,kind,record,context,key,start,end,generation,history,stats):
+        outcomes=capture_record(self.db,kind,record,context,key,start,end,generation,self.event_workspace)
+        if stats is not None:stats['raw_events']=stats.get('raw_events',0)+outcomes.count('inserted')
+        c=reduce_record(kind,learning_row(kind,record,context),context)
+        if not c or not c['final']:return 0
+        since=self.db.execute("SELECT value FROM meta WHERE key='since'").fetchone()
+        if since and not history and record.get('timestamp'):
+            try:
+                if datetime.fromisoformat(record['timestamp'].replace('Z','+00:00')).timestamp()<float(since[0]):return 0
+            except (ValueError,TypeError):pass
+        c.update(kind=kind,source=key,offset=start,occurred_at=record.get('timestamp') or datetime.now().astimezone().isoformat())
+        require_safe_identity(context.get('session') or Path(key).stem);require_safe_identity(c['marker'])
+        processed=sanitize_capture(c,'memory');c=processed.value;c['_capture']=processed.provenance()
+        legacy_id=digest(kind+(context.get('session') or Path(key).stem)+c['marker']+c['final'])
+        event=source_identity(kind+'/completed-turn',self.event_workspace(c.get('cwd')),context.get('session',''),c['marker'],key,start,generation)
+        event['workspace_resolution']='canonical_or_declared_if_unavailable' if c.get('cwd') else 'missing_workspace'
+        owner=claim_owner(self.db,event['coordinates']['workspace'],kind,context.get('session',''))
+        learning=project_candidate(c,event['id']);c.update(_origin=learning['_origin'],producer='existing_jsonl_listener',capture_owner=owner)
+        state='queued' if learning['_origin']['eligible_for_learning'] and meaningful(learning['user'],learning['final']) else 'filtered'
+        admitted=admit_event(self.db,event,c,key,legacy_ids=(legacy_id,),state=state,available=time.time()+30,normalize_workspace=self.event_workspace)
+        if admitted['outcome'] in {'inserted','duplicate'} and learning['_origin']['eligible_for_learning']:
+            from task_experience import retain_turn
+            retain_turn(self.db,kind,context.get('session'),event['id'],learning)
+        inserted=int(admitted['outcome']=='inserted')
+        if stats is not None:
+            name=state if inserted else admitted['outcome'];stats[name]=stats.get(name,0)+1
+        return inserted
 
     def backfill(self,path,kind,stats=None):
         """Explicit replay uses a separate cursor and the same event identities and queue."""
@@ -197,7 +235,12 @@ class Store:
         return count
 
 
-def resolve_codex():
+def resolve_codex(config=None):
+    configured=(config or {}).get('codex_executable')
+    if configured:return str(configured)
+    desktop=Path.home()/'AppData/Local/OpenAI/Codex/bin'
+    candidates=sorted(desktop.glob('*/codex.exe'),key=lambda p:p.stat().st_mtime,reverse=True)
+    if candidates:return str(candidates[0])
     base = Path.home() / 'AppData/Roaming/npm/node_modules/@openai'
     paths = list(base.rglob('codex.exe'))
     if not paths:
@@ -205,14 +248,45 @@ def resolve_codex():
     return str(paths[0])
 
 
-def judge(config, home, payload, existing, schema=None, instructions=None):
+def judge(config, home, payload, existing, schema=None, instructions=None, *, contract=None, routing=None):
+    if routing is not None:
+        from capture_batches import ROUTING_KEYS
+        if not isinstance(routing,dict) or set(routing)-ROUTING_KEYS:
+            raise ValueError('NO_INFERENCE: invalid frozen model routing')
+        config={**config,**routing}
+    if isinstance(payload,dict) and 'batch' in payload:
+        schema=HERE/'judge-batch-schema.json';instructions=HERE/'judge-batch-instructions.txt'
+    if config.get('model_backend','codex')=='otari':
+        from otari_gateway import judge as gateway_judge
+        return gateway_judge(config,payload,existing,schema or HERE/'judge-schema.json',
+                             instructions or HERE/'judge-instructions.txt',contract=contract)
+    if config.get('model_backend','codex')!='codex':
+        raise ValueError('Unknown memory model backend')
+    dispatch={'started':False}
+    try:
+        if contract is not None:
+            from tempfile import TemporaryDirectory
+            run=Path(home)/'judge';run.mkdir(parents=True,exist_ok=True)
+            with TemporaryDirectory(prefix='contract-',dir=run) as temporary:
+                schema=Path(temporary)/'schema.json';instructions=Path(temporary)/'instructions.txt'
+                schema.write_text(json.dumps(contract['schema'],ensure_ascii=False),encoding='utf-8')
+                instructions.write_text(contract['instructions'],encoding='utf-8')
+                return _judge(config,home,payload,existing,schema,instructions,dispatch)
+        return _judge(config,home,payload,existing,schema,instructions,dispatch)
+    except Exception as exc:
+        if not dispatch['started']:raise RuntimeError('NO_INFERENCE: classifier preparation/dispatch failed: '+str(exc)) from exc
+        raise
+
+
+def _judge(config, home, payload, existing, schema, instructions, dispatch):
     run = Path(home) / 'judge'
     run.mkdir(exist_ok=True)
     result_file = run / 'result.json'
     result_file.unlink(missing_ok=True)
-    user_cfg = tomllib.loads((Path.home()/'.codex/config.toml').read_text(encoding='utf-8-sig'))
-    model = config.get('model') or user_cfg.get('model')
-    cmd = [resolve_codex(), 'exec', '--ignore-user-config', '--ephemeral', '--skip-git-repo-check',
+    model = config.get('model')
+    if not model:
+        model = tomllib.loads((Path.home()/'.codex/config.toml').read_text(encoding='utf-8-sig')).get('model')
+    cmd = [resolve_codex(config), 'exec', '--ignore-user-config', '--ephemeral', '--skip-git-repo-check',
            '--sandbox', 'read-only', '--json', '--color', 'never', '-C', str(run),
            '--output-schema', str(schema or HERE/'judge-schema.json'), '-o', str(result_file),
            '-c', 'project_doc_max_bytes=1', '-c', 'model_reasoning_effort="low"',
@@ -238,6 +312,7 @@ def judge(config, home, payload, existing, schema=None, instructions=None):
         p = subprocess.Popen(cmd, stdin=stream, stdout=stdout, stderr=stderr,
                              env=environment,
                              creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        dispatch['started']=True
     try:
         p.wait(timeout=config['judge_timeout_seconds'])
     except subprocess.TimeoutExpired:
@@ -252,7 +327,10 @@ def judge(config, home, payload, existing, schema=None, instructions=None):
         input_file.unlink(missing_ok=True)
     out,err=stdout_file.read_bytes(),stderr_file.read_bytes()
     if p.returncode or not result_file.exists():
-        raise RuntimeError(clean((err+out).decode('utf-8', errors='replace')[-1500:],1500))
+        message=clean((err+out).decode('utf-8', errors='replace')[-1500:],1500)
+        if 'model_not_found' in message or 'not supported when using Codex with a ChatGPT account' in message:
+            message='NO_INFERENCE: '+message
+        raise RuntimeError(message)
     usage = {}
     for line in out.splitlines():
         try:
@@ -306,7 +384,7 @@ def validate_notes(result, payload, existing):
         if not 1 <= len(quotes) <= 3:
             raise ValueError('Missing evidence')
         for q in quotes:
-            if q.get('source') not in ('user','final') or not 12<=len(q.get('quote',''))<=600 or q['quote'] not in payload[q['source']]:
+            if q.get('source') not in ('user','final') or not 12<=len(q.get('quote',''))<=1800 or q['quote'] not in payload[q['source']]:
                 raise ValueError('Evidence quote not present in source')
         if note['kind']=='preference' and not any(q['source']=='user' for q in quotes):
             raise ValueError('Preference must have explicit user evidence')
@@ -315,56 +393,46 @@ def validate_notes(result, payload, existing):
             raise ValueError('Unknown related note')
         if SENSITIVE.search(json.dumps(note,ensure_ascii=False)):
             raise ValueError('Sensitive-looking value rejected')
+        from admission import durable_note
+        durable_note(note,payload)
         approved.append(note)
     return approved
 
 
 def save_notes(config, jid, payload, notes):
-    vault=Path(config['vault']).resolve()
-    folder=vault/'40-Automatic'
-    folder.mkdir(exist_ok=True)
-    saved=[]
-    for index,note in enumerate(notes):
-        # Stable file names make crash/retry idempotent. Never overwrite human notes.
-        path=folder/(jid[:24]+'-'+str(index)+'.md')
-        status='accepted' if note['kind']=='preference' else 'experimental'
-        meta={'title':note['title'],'type':note['kind'],'status':status,
-              'date':(payload.get('occurred_at') or time.strftime('%Y-%m-%d')),'permalink':'main/40-automatic/'+path.stem,
-              'cwd':payload.get('cwd') or 'global',
-              'source_client':payload['kind'],'source_event':jid,'automatic_capture':True}
-        fm='\n'.join(k+': '+json.dumps(v,ensure_ascii=False) for k,v in meta.items())
-        evidence='\n'.join('- ['+q['source']+'] '+q['quote'].replace('\n',' ') for q in note['evidence'])
-        related='\n\n## Related\n\n'+note['related_path'] if note.get('related_path') else ''
-        text=f'---\n{fm}\n---\n\n# {note["title"]}\n\n## Applies when\n\n{note["scope"]}\n\n## Lesson\n\n{note["lesson"]}\n\n## Evidence\n\n{evidence}\n\nSource: {payload["source"]} (byte {payload["offset"]})\n\n## Limits\n\n{note["limitations"]}\n\nAutomatically extracted from conversation; technical claims have not been independently rerun by this listener.{related}\n'
-        if not path.exists():
-            with path.open('x',encoding='utf-8') as f:
-                f.write(text)
-        if path.read_text(encoding='utf-8') != text:
-            raise RuntimeError('Existing capture differs; manual review required')
-        saved.append({'path':str(path),'permalink':meta['permalink'],'title':note['title']})
-    return saved
+    from capture_publication import save
+    return save(config,jid,payload,notes)
 
 
 def verify_files(config, files):
+    from resource_client import rpc
+    from deferred_writes import result_value,document
+    from memory_runtime import parse_note
     for file in files:
-        python=Path(sys.executable)
-        if python.name.lower()=='pythonw.exe': python=python.with_name('python.exe')
-        cmd=[str(python),config['query_helper'],'--identifier',file['permalink'],'--timeout','30']
-        p=subprocess.run(cmd,capture_output=True,timeout=95,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
-        if p.returncode:
-            raise RuntimeError('Basic Memory verification failed')
-        result=json.loads(p.stdout)
-        text='\n'.join(b.get('text','') for b in result.get('content',[]) if b.get('type')=='text')
-        if file['title'] not in text or 'source_event:' not in text:
-            raise RuntimeError('Saved note not visible through Basic Memory yet')
+        expected=parse_note(Path(file['path']),Path(config['vault']))
+        message={'jsonrpc':'2.0','id':1,'method':'tools/call','params':{'name':'bm_read','arguments':{
+            'identifier':file['permalink'],'project':'main','include_frontmatter':True,'output_format':'json'}}}
+        response=rpc(Path(config.get('service_home') or DEFAULT_HOME),message,timeout=120)
+        value=result_value(response)
+        if not isinstance(value,dict) or not isinstance(value.get('content'),str):raise RuntimeError('Native readback returned no source body')
+        actual=document(value['content'])['body'].replace('\r\n','\n').strip()
+        wanted=file.get('expected_body',expected['content']).replace('\r\n','\n').strip()
+        if value.get('permalink')!=file['permalink'] or actual!=wanted:raise RuntimeError('Native indexed source does not match the full saved capture')
+        metadata=value.get('frontmatter')
+        if isinstance(metadata,dict) and metadata.get('source_event')!=file.get('expected_event',expected['meta'].get('source_event')):
+            raise RuntimeError('Native indexed event identity differs from the saved capture')
 
 
 class Service:
     def __init__(self, home, config):
-        self.home=Path(home); self.config=config; self.store=Store(home)
-        self.lock=threading.Lock(); self.events=set(); self.wake=threading.Event()
+        self.home=Path(home)
+        config['service_home']=str(self.home)
+        self.config=config; self.store=Store(home)
+        self.lock=threading.Lock(); self.events=set(); self.moves=[]; self.wake=threading.Event()
         self.stop=threading.Event(); self.observer=None
         self.memory = runtime_from_config(config, home)
+        self.catalog=None;self.catalog_gap=False
+        self.catalog_notification_limit=max(1,min(4096,int(config.get('catalog_notification_limit',4096))))
 
     def roots(self):
         return [(s['kind'],Path(s['path']).expanduser().resolve()) for s in self.config['sources'] if s.get('enabled',True)]
@@ -377,72 +445,143 @@ class Service:
                 if 'subagents' in path.parts: continue
                 try: count+=self.store.ingest(path,kind,baseline)
                 except (OSError,sqlite3.Error): logging.exception('Cannot ingest %s',path.name)
+        position=self.store.db.execute("SELECT value FROM meta WHERE key='alias_reconcile_offset'").fetchone()
+        offset=int(position[0]) if position else 0
+        aliases=self.store.db.execute('SELECT * FROM stream_aliases ORDER BY read_path LIMIT 32 OFFSET ?',(offset,)).fetchall()
+        for alias in aliases:
+            try:
+                if Path(alias['read_path']).is_file():count+=self.store.ingest_rotated(alias['logical_key'],alias['read_path'],alias['client'])
+            except (OSError,sqlite3.Error):logging.exception('Rotated source reconciliation deferred')
+        with self.store.db:self.store.db.execute("INSERT OR REPLACE INTO meta VALUES('alias_reconcile_offset',?)",(str(offset+len(aliases) if len(aliases)==32 else 0),))
         return count
 
-    def changed(self,path):
-        if str(path).endswith('.jsonl'):
-            with self.lock: self.events.add(str(path))
-            self.wake.set()
+    def changed(self,path,*,directory=False):
+        path=Path(path).absolute()
+        if self.catalog:
+            try:self.catalog.catalog_notify(path,directory=directory,limit=self.catalog_notification_limit)
+            except (OSError,sqlite3.Error):
+                with self.lock:self.catalog_gap=True
+                logging.exception('Note notification deferred to source reconciliation')
+        # Vault notes use the existing shared catalog, not the JSONL cursor queue.
+        if not directory and (not self.catalog or not path.is_relative_to(self.catalog.vault) or path.suffix=='.jsonl'):
+            with self.lock:self.events.add(str(path))
+        self.wake.set()
+
+    def moved(self,source,destination,*,directory=False):
+        self.changed(source,directory=directory);self.changed(destination,directory=directory)
+        if not directory and (not self.catalog or not Path(source).absolute().is_relative_to(self.catalog.vault) or Path(source).suffix=='.jsonl'):
+            with self.lock:self.moves.append((str(source),str(destination)))
+        self.wake.set()
 
     def flush_events(self):
         with self.lock:
             events,self.events=self.events,set()
+            moves,self.moves=self.moves,[]
+            gap,self.catalog_gap=self.catalog_gap,False
+        if self.catalog:
+            try:
+                if gap:self.catalog.catalog_reconcile()
+                self.catalog.catalog_flush()
+            except (OSError,sqlite3.Error):
+                with self.lock:self.catalog_gap=True
+                logging.exception('Catalog event application deferred; original sources retained')
+        for source,destination in moves:
+            for kind,root in self.roots():
+                if Path(source).is_relative_to(root) and 'subagents' not in Path(source).parts and (source.endswith('.jsonl') or self.store.db.execute('SELECT 1 FROM stream_aliases WHERE read_path=?',(source,)).fetchone()):
+                    try:self.store.ingest_rotated(source,destination,kind)
+                    except (OSError,sqlite3.Error):logging.exception('Rotated source read deferred')
+                    break
         for name in events:
             path=Path(name)
+            alias=self.store.db.execute('SELECT * FROM stream_aliases WHERE read_path=?',(str(path.resolve()),)).fetchone()
+            if alias:
+                try:self.store.ingest_rotated(alias['logical_key'],path,alias['client'])
+                except (OSError,sqlite3.Error):logging.exception('Rotated source event deferred')
+                continue
             for kind,root in self.roots():
-                if path.is_relative_to(root) and 'subagents' not in path.parts and path.exists():
+                if path.suffix=='.jsonl' and path.is_relative_to(root) and 'subagents' not in path.parts and path.exists():
                     try: self.store.ingest(path,kind)
                     except (OSError,sqlite3.Error): logging.exception('Event ingestion failed')
                     break
 
     def process_one(self):
         db=self.store.db; now=time.time()
-        job=db.execute("SELECT * FROM jobs WHERE state IN ('queued','retry','ready_to_save','awaiting_index') AND available<=? ORDER BY (state='awaiting_index') DESC,(state='ready_to_save') DESC,created LIMIT 1",(now,)).fetchone()
+        from capture_batches import recover_started,drain_receipts,adopt_legacy
+        adopt_legacy(self)
+        recover_started(self)
+        drain_receipts(self)
+        from closure_progress import track
+        track(self.store)
+        from review_work import tick
+        tick(self)
+        track(self.store)
+        from closure_queue import sweep,choose
+        sweep(self.store)
+        pressure=ingest_delivery.backpressure(self.store,now)
+        job=choose(self.store,pressure['judge']['active'],pressure['index']['active'])
         if not job: return
-        jid=job['id']; payload=json.loads(job['payload'])
+        jid=job['id']; payload=json.loads(job['payload']);callid=None
         try:
+            if ingest_delivery.checkpoint(self.store,jid,'preparing'):return
+            processed=sanitize_capture(payload,'memory')
+            payload=processed.value
+            payload['_capture']=processed.provenance()
+            with db: db.execute('UPDATE jobs SET payload=? WHERE id=?',(json.dumps(payload,ensure_ascii=False),jid))
             if job['state']=='awaiting_index':
-                verify_files(self.config,json.loads(job['files']))
+                files=json.loads(job['files'])
+                from capture_publication import repair
+                if repair(self,job,payload,files):return
+                verify_files(self.config,files)
                 with db: db.execute("UPDATE jobs SET state='saved',error=NULL WHERE id=?",(jid,))
                 return
+            learning=project_candidate(payload,payload.get('_event',{}).get('id') or jid)
+            from task_experience import task_payload
+            learning=task_payload(db,payload.get('_event',{}).get('id') or jid,learning)
+            prior_policy=payload.get('_origin',{}).get('learning_policy')
+            payload['_origin']=learning['_origin']
+            with db:db.execute('UPDATE jobs SET payload=? WHERE id=?',(json.dumps(payload,ensure_ascii=False),jid))
+            if not learning['_origin']['eligible_for_learning'] or not meaningful(learning['user'],learning['final']):
+                with db:db.execute("UPDATE jobs SET state='filtered',error=NULL WHERE id=?",(jid,))
+                return
+            # Old results may quote generated history that is absent from the new
+            # learning view. Preserve their audit/charges and rejudge once.
+            if job['state']=='ready_to_save' and prior_policy!=ORIGIN_POLICY and any(learning[k]!=payload[k] for k in ('user','final')):
+                with db:
+                    db.execute('CREATE TABLE IF NOT EXISTS origin_rejudgments(job_id TEXT,prior_result TEXT,rejudged_at REAL)')
+                    db.execute('INSERT INTO origin_rejudgments VALUES(?,?,?)',(jid,job['result'],time.time()))
+                    db.execute("UPDATE jobs SET state='queued',result=NULL,available=? WHERE id=?",(time.time(),jid))
+                return
+            payload=learning
             if job['state']=='ready_to_save':
-                envelope=json.loads(job['result'])
+                envelope=sanitize_capture(json.loads(job['result']),'memory').value
+                from admission import POLICY
+                if envelope.get('admission_policy')!=POLICY:
+                    with db:
+                        db.execute('CREATE TABLE IF NOT EXISTS admission_rejudgments(job_id TEXT,prior_result TEXT,rejudged_at REAL)')
+                        db.execute('INSERT INTO admission_rejudgments VALUES(?,?,?)',(jid,job['result'],time.time()))
+                        db.execute("UPDATE jobs SET state='queued',result=NULL,available=? WHERE id=?",(time.time(),jid))
+                    return
+                with db: db.execute('UPDATE jobs SET result=? WHERE id=?',(json.dumps(envelope,ensure_ascii=False),jid))
                 notes=validate_notes(envelope['judgment'],payload,envelope['existing'])
+                if ingest_delivery.checkpoint(self.store,jid,'saving'):return
                 files=save_notes(self.config,jid,payload,notes)
-                capture_claims(self.memory,jid,payload,notes)
+                retained=capture_claims(self.memory,jid,payload,notes)
+                from admission import finalize_capture
+                finalize_capture(self.config,self.home,jid,payload,notes,files,retained)
+                from memory_integration import rebuild_capture
+                rebuild_capture(self.memory,payload,notes)
                 with db:
                     db.execute('UPDATE jobs SET state=?,files=?,available=?,error=NULL WHERE id=?',
                         ('awaiting_index' if files else 'skipped',json.dumps(files),time.time()+10,jid))
                 return
-            from model_synthesis import reserve_call,BudgetExceeded
-            reserve=self.config.get('reserve_tokens_per_call',12000)
-            try:
-                callid=reserve_call(db,self.config)
-            except BudgetExceeded:
-                return
-            with db:
-                db.execute("UPDATE jobs SET state='processing',attempts=attempts+1 WHERE id=?",(jid,))
-            atomic_json(self.home/'status.json',self.status())
-            existing=existing_notes(self.config['vault'],payload,self.memory)
-            selected=dict(payload)
-            # Full redacted evidence stays in the durable queue. Model windows prioritize final user corrections.
-            for role in ('user','final'):
-                text=payload[role]
-                selected[role]=text if len(text)<=4000 else text[:500]+'\n[中段省略，完整原文在源事件]\n'+text[-3400:]
-            selected['known_observation_keys']=[{'subject':o['subject'],'predicate':o['predicate']} for o in self.memory.observations(payload.get('cwd'))][:30]
-            result,usage=judge(self.config,self.home,selected,existing)
-            total=usage.get('input_tokens',0)+usage.get('output_tokens',0)
-            with db:
-                db.execute('UPDATE calls SET tokens=? WHERE id=?',(total or reserve,callid))
-                db.execute("UPDATE jobs SET result=?,state='ready_to_save' WHERE id=?",(json.dumps({'judgment':result,'existing':existing},ensure_ascii=False),jid))
-            notes=validate_notes(result,payload,existing)
-            files=save_notes(self.config,jid,payload,notes)
-            capture_claims(self.memory,jid,payload,notes)
-            with db:
-                db.execute('UPDATE jobs SET state=?,files=?,available=?,error=NULL WHERE id=?',
-                    ('awaiting_index' if files else 'skipped',json.dumps(files),time.time()+10,jid))
-            logging.info('Judged %s: notes=%s tokens=%s',jid[:12],len(files),total)
+            from closure_queue import judge_group
+            if not judge_group(self,job,payload):return
+            # Persisted group results are saved on subsequent idle passes, without another call.
+            return
         except Exception as exc:
+            if callid is not None:
+                from model_synthesis import settle_call
+                settle_call(db,callid,error=exc)
             attempt=job['attempts']+1
             state='awaiting_index' if job['state']=='awaiting_index' else ('retry' if attempt<3 else 'failed')
             current=db.execute('SELECT state FROM jobs WHERE id=?',(jid,)).fetchone()[0]
@@ -451,48 +590,103 @@ class Service:
             with db:
                 db.execute('UPDATE jobs SET state=?,attempts=?,available=?,error=? WHERE id=?',
                     (state,attempt,time.time()+min(3600,300*attempt),clean(str(exc),1200),jid))
+            transient=isinstance(exc,(TimeoutError,ConnectionError,OSError)) or any(s in str(exc).lower() for s in ('busy','deadline','unavailable','timed out','worker exited','disconnected'))
+            if transient:
+                state='awaiting_index' if job['state']=='awaiting_index' else 'ready_to_save' if current=='ready_to_save' else 'retry'
+                with db:db.execute('UPDATE jobs SET state=? WHERE id=?',(state,jid))
+            reason='index_unavailable' if job['state']=='awaiting_index' else 'resource_unavailable' if transient or any(s in str(exc).lower() for s in ('model metadata','failed to refresh available models')) else 'evaluation_failed'
+            shared='index' if job['state'] in {'awaiting_index','ready_to_save'} else 'judge'
+            ingest_delivery.defer(self.store,jid,reason,min(3600,300*attempt),shared_stage=shared if reason in {'index_unavailable','resource_unavailable'} else None)
             logging.warning('Job %s %s: %s',jid[:12],state,clean(str(exc),300))
 
     def status(self):
         db=self.store.db
+        from model_synthesis import budget_report
+        model_budget=budget_report(db,self.config)
+        from closure_progress import report
+        closure=report(self.store,self.config,model_budget)
         return {'pid':os.getpid(),'updated':time.time(),'sources':[{'kind':k,'path':str(p),'exists':p.exists()} for k,p in self.roots()],
                 'native_observer':bool(self.observer and self.observer.is_alive()),
                 'jobs':dict(db.execute('SELECT state,count(*) FROM jobs GROUP BY state').fetchall()),
-                'calls_24h':db.execute('SELECT count(*) FROM calls WHERE started>?',(time.time()-86400,)).fetchone()[0],
-                'tokens_24h':db.execute('SELECT coalesce(sum(tokens),0) FROM calls WHERE started>?',(time.time()-86400,)).fetchone()[0]}
+                'capture_queue':self.store.queue_status(),
+                'source_streams':self.store.stream_status(),
+                'calls_24h':model_budget['charged_calls'],
+                'tokens_24h':model_budget['accounted_tokens'],'model_budget':model_budget,'closure':closure}
 
     def run(self):
         from watchdog.observers import Observer
         from watchdog.events import FileSystemEventHandler
         service=self
         class Handler(FileSystemEventHandler):
-            def on_modified(self,e): service.changed(e.src_path)
-            def on_created(self,e): service.changed(e.src_path)
-            def on_moved(self,e): service.changed(e.dest_path)
+            def on_modified(self,e):
+                if not e.is_directory:service.changed(e.src_path)
+            def on_created(self,e):service.changed(e.src_path,directory=e.is_directory)
+            def on_deleted(self,e):service.changed(e.src_path,directory=e.is_directory)
+            def on_moved(self,e):service.moved(e.src_path,e.dest_path,directory=e.is_directory)
         self.observer=Observer()
-        for _,root in self.roots():
+        self.catalog=self.memory if isinstance(self.memory,MemoryRuntime) else MemoryRuntime(
+            self.config['vault'],self.home/'state.sqlite',use_models=False,catalog_events=True)
+        roots=sorted({root for _,root in self.roots()}|{self.catalog.vault},key=lambda p:len(p.parts))
+        watched=[]
+        for root in roots:
+            if any(root.is_relative_to(parent) for parent in watched):continue
             if root.exists(): self.observer.schedule(Handler(),str(root),recursive=True)
-        # On first installation, baseline old files before accepting new notifications.
-        initialized=self.store.db.execute("SELECT value FROM meta WHERE key='initialized'").fetchone()
-        if not initialized:
-            with self.store.db:
-                self.store.db.execute("INSERT OR REPLACE INTO meta VALUES('since',?)",(str(time.time()),))
-        self.discover(baseline=not bool(initialized))
-        with self.store.db:
-            self.store.db.execute("INSERT OR REPLACE INTO meta VALUES('initialized','1')")
-            self.store.db.execute("UPDATE jobs SET state='retry' WHERE state='processing'")
-        self.observer.start()
-        self.discover()  # Covers the small baseline-to-watcher gap.
-        # Finish already-due approved maintenance on restart before a model job
-        # can occupy this loop; subsequent scans keep the configured cadence.
-        next_scan=time.monotonic()
-        logging.info('Listener started')
+            watched.append(root)
+        broker=None
+        observer_started=False
         try:
+            from adapter_reconcile import reconcile as reconcile_adapters
+            adapters=reconcile_adapters(self.home)
+            atomic_json(self.home/'adapter-reconciliation.json',adapters)
+            from capture_batches import adopt_legacy
+            adopt_legacy(self)
+            from closure_recovery import recover
+            logging.info('Operational recovery: %s',recover(self.store))
+            self.observer.start();observer_started=True
+            self.catalog.catalog_reconcile()
+            self.catalog._catalog_events=True
+            # Foreground reads/writes must not wait for transcript reconciliation.
+            if self.config.get('resource_manager',{}).get('enabled'):
+                from resource_broker import ResourceBroker
+                broker=ResourceBroker(self.home,self.config,worker_env={'ENGINEERING_MEMORY_CATALOG_EVENTS':'1'})
+                broker.start()
+            logging.info('Memory access ready; reconciling transcript sources')
+            on_ready=getattr(self,'_on_memory_ready',None)
+            if on_ready:on_ready()
+            # Baseline old files before accepting new capture notifications.
+            initialized=self.store.db.execute("SELECT value FROM meta WHERE key='initialized'").fetchone()
+            if not initialized:
+                with self.store.db:
+                    self.store.db.execute("INSERT OR REPLACE INTO meta VALUES('since',?)",(str(time.time()),))
+            self.discover(baseline=not bool(initialized))
+            with self.store.db:
+                self.store.db.execute("INSERT OR REPLACE INTO meta VALUES('initialized','1')")
+                self.store.db.execute("UPDATE jobs SET state='retry' WHERE state='processing'")
+            self.discover()  # Covers the small baseline-to-watcher gap.
+            next_scan=time.monotonic()
+            logging.info('Listener started')
             while not (self.home/'stop').exists():
                 self.wake.wait(2); self.wake.clear()
+                if not self.observer.is_alive() or any(not emitter.is_alive() for emitter in self.observer.emitters):
+                    with self.lock:self.catalog_gap=True
                 self.flush_events()
+                self.store.drain_deliveries(limit=4)
                 if time.monotonic()>=next_scan:
                     self.discover(); next_scan=time.monotonic()+self.config['reconcile_seconds']
+                    try:
+                        self.catalog.catalog_reconcile()
+                        from closure_reconcile import reconcile
+                        triage=reconcile(self.catalog,limit=64)
+                        atomic_json(self.home/'candidate-reconciliation.json',triage)
+                        atomic_json(self.home/'adapter-reconciliation.json',reconcile_adapters(self.home))
+                        recover(self.store)
+                        audit=self.memory.governance(refresh=True)
+                        atomic_json(self.home/'knowledge-governance.json',audit)
+                        from deferred_writes import WriteQueue
+                        compacted=(broker.writes if broker else WriteQueue(self.home)).compact()
+                        if compacted['archived']:logging.info('Knowledge receipt archive: %s',compacted)
+                    except Exception:
+                        logging.exception('Knowledge lifecycle reconciliation deferred; sources retained')
                     if self.config.get('checkpoint_lifecycle_enabled'):
                         try:
                             from checkpoint_lifecycle import from_config
@@ -503,15 +697,116 @@ class Service:
                 self.process_one()
                 atomic_json(self.home/'status.json',self.status())
         finally:
-            self.observer.stop(); self.observer.join(timeout=5)
+            if observer_started:self.observer.stop(); self.observer.join(timeout=5)
+            if broker:broker.close()
+            if self.catalog is not self.memory:self.catalog.close()
+            self.catalog=None
+            self.memory.close()
             logging.info('Listener stopped')
 
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('command',choices=['watch','status','stop','scan'])
+    parser.add_argument('command',choices=['watch','status','stop','scan','events','stream','stream-get','capture-hook','capture-status','timeline','timeline-reindex','delivery-submit','delivery-drain','queue-status','jobs-cancel','streams-status','batch-status','batch-reconcile'])
     parser.add_argument('--home',default=str(DEFAULT_HOME))
+    parser.add_argument('--event-id')
+    parser.add_argument('--offset',type=int,default=0)
+    parser.add_argument('--limit',type=int,default=20)
+    parser.add_argument('--workspace')
+    parser.add_argument('--client',choices=['codex','claude'])
+    parser.add_argument('--native-session')
+    parser.add_argument('--role',choices=['user','assistant','tool','lifecycle'])
+    parser.add_argument('--budget',type=int,default=8192)
+    parser.add_argument('--start',type=int,default=0)
+    parser.add_argument('--end',type=int)
+    parser.add_argument('--hook-event',choices=['UserPromptSubmit','PostToolUse','Stop','SessionStart','PreCompact'])
+    parser.add_argument('--file')
+    parser.add_argument('--error-category')
+    parser.add_argument('--since')
+    parser.add_argument('--until')
+    parser.add_argument('--around')
+    parser.add_argument('--input',type=Path)
+    parser.add_argument('--ids',help='JSON exact selected IDs')
+    parser.add_argument('--reason')
     args=parser.parse_args(); home=Path(args.home); home.mkdir(parents=True,exist_ok=True)
+    if args.command in {'delivery-submit','delivery-drain','queue-status','jobs-cancel','streams-status','batch-status','batch-reconcile'}:
+        store=Store(home)
+        try:
+            if args.command in {'delivery-submit','batch-reconcile'}:
+                budget=16*1024*1024 if args.command=='delivery-submit' else 1024*1024
+                with args.input.open('rb') if args.input else __import__('contextlib').nullcontext(sys.stdin.buffer) as source:
+                    raw=source.read(budget+1)
+                if len(raw)>budget:raise ValueError('Capture input exceeds size budget')
+                if args.command=='batch-reconcile':
+                    from capture_batches import submit_receipt
+                    output=submit_receipt(store,**json.loads(raw))
+                else:output=store.submit_deliveries(json.loads(raw))
+            elif args.command=='batch-status':
+                from capture_batches import status as batch_status
+                output=batch_status(store,limit=args.limit)
+            elif args.command=='delivery-drain':output=store.drain_deliveries(ids=json.loads(args.ids) if args.ids else None,limit=args.limit)
+            elif args.command=='jobs-cancel':output=store.cancel_jobs(json.loads(args.ids),args.reason)
+            elif args.command=='streams-status':output=store.stream_status(limit=args.limit)
+            else:output=store.queue_status(args.workspace,limit=args.limit)
+            print(json.dumps(output,ensure_ascii=False))
+        except (ValueError,TypeError,OSError,sqlite3.Error):
+            print(json.dumps({'error':'capture_operation_rejected'}));raise SystemExit(1)
+        finally:store.db.close()
+        return
+    if args.command in {'timeline','timeline-reindex'}:
+        try:
+            if args.command=='timeline-reindex':
+                store=Store(home);db=store.db
+            else:
+                db=sqlite3.connect((home/'state.sqlite').resolve().as_uri()+'?mode=ro',uri=True);db.row_factory=sqlite3.Row
+                db.execute('BEGIN')
+            try:
+                selection=(db,Store.event_workspace(args.workspace),args.client,args.native_session)
+                output=reindex_timeline(*selection,limit=args.limit) if args.command=='timeline-reindex' else native_timeline(*selection,offset=args.offset,limit=args.limit,budget=args.budget,file=args.file,role=args.role,error_category=args.error_category,since=args.since,until=args.until,around=args.around)
+                print(json.dumps(output,ensure_ascii=False))
+            finally:db.close()
+        except (ValueError,TypeError,sqlite3.Error):
+            print(json.dumps({'error':'timeline_unavailable','message':'Invalid timeline selection or unavailable source index'}));raise SystemExit(1)
+        return
+    if args.command=='capture-hook':
+        try:
+            raw=sys.stdin.buffer.read(1048577)
+            if len(raw)>1048576:raise ValueError('Hook input exceeds limit')
+            data=json.loads(raw)
+            if not isinstance(data,dict):raise ValueError('Invalid Hook envelope')
+            workspace=Store.event_workspace(data.get('cwd'))
+            session=data.get('session_id');event=data.get('turn_id') or data.get('tool_use_id')
+            if not workspace or not isinstance(session,str) or not session:raise ValueError('Exact Hook workspace/session required')
+            store=Store(home)
+            with store.db:
+                store.db.execute('BEGIN IMMEDIATE')
+                output=delegate_hook(store.db,workspace,args.client,session,args.hook_event,event)
+            print(json.dumps(output,ensure_ascii=False))
+        except (ValueError,TypeError,sqlite3.Error):
+            print(json.dumps({'error':'capture_hook_rejected'}));raise SystemExit(1)
+        return
+    if args.command=='capture-status':
+        db=sqlite3.connect((home/'state.sqlite').resolve().as_uri()+'?mode=ro',uri=True);db.row_factory=sqlite3.Row
+        try:print(json.dumps(capture_status(db,Store.event_workspace(args.workspace),offset=args.offset,limit=args.limit),ensure_ascii=False))
+        finally:db.close()
+        return
+    if args.command in {'stream','stream-get'}:
+        try:
+            db=sqlite3.connect((home/'state.sqlite').resolve().as_uri()+'?mode=ro',uri=True);db.row_factory=sqlite3.Row
+            try:
+                selection=(db,Store.event_workspace(args.workspace),args.client,args.native_session)
+                output=list_events(*selection,offset=args.offset,limit=args.limit,budget=args.budget,role=args.role) if args.command=='stream' else read_event_range(*selection,args.event_id,start=args.start,end=args.end)
+                print(json.dumps(output,ensure_ascii=False))
+            finally:db.close()
+        except (ValueError,TypeError,sqlite3.Error):
+            print(json.dumps({'error':'native_event_unavailable','message':'Invalid source selection, range or unavailable event evidence'}))
+            raise SystemExit(1)
+        return
+    if args.command=='events':
+        db=sqlite3.connect((home/'state.sqlite').resolve().as_uri()+'?mode=ro',uri=True);db.row_factory=sqlite3.Row
+        try: print(json.dumps(identity_status(db,event_id=args.event_id,offset=args.offset,limit=args.limit),ensure_ascii=False))
+        finally: db.close()
+        return
     if args.command=='stop': (home/'stop').touch(); return
     if args.command=='status':
         print((home/'status.json').read_text(encoding='utf-8') if (home/'status.json').exists() else '{"running":false}')
@@ -533,5 +828,6 @@ if __name__=='__main__':
     # Older launch commands share the installed task-capture queue and admission policy.
     target=Path(os.environ.get('ENGINEERING_MEMORY_HOME',Path.home()/'.codex/services/engineering-memory'))/'app'/'listener.py'
     if target.resolve()==Path(__file__).resolve():
-        raise SystemExit('Install the task-capture runtime before starting this legacy entry point')
-    os.execv(sys.executable,[sys.executable,str(target),*sys.argv[1:]])
+        main()
+    else:
+        os.execv(sys.executable,[sys.executable,str(target),*sys.argv[1:]])
