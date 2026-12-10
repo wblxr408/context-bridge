@@ -1,6 +1,7 @@
 """Organization-facing CoEvo sessions over immutable WikiTrace runs."""
 
 import random
+import os
 
 OPS = {
     "coevo_begin",
@@ -19,6 +20,19 @@ def run(c, op, d):
         from contextrail import coevo as alg, coevo_runtime as rt
     except ImportError:
         k.fail(503, "Install the ContextRail revision pinned in requirements.txt")
+    from org_memory_runtime import chat, embedding
+    def model(role,prompt,payload):
+        if os.environ.get("BRIDGE_MEMORY_MODEL") and os.environ.get("BRIDGE_MEMORY_MODEL_URL"):
+            return chat(prompt,payload)
+        return None
+    model_name=os.environ.get("BRIDGE_MEMORY_EMBEDDING_MODEL")
+    if not hasattr(rt,"inference_backend"):
+        k.fail(503,"Install the ContextRail shared inference adapter before running CoEvo")
+    with rt.inference_backend(model,lambda s: embedding(s,model_name) if model_name else rt.offline_embed(s)):
+        return _run(c,op,d,alg,rt,k)
+
+
+def _run(c,op,d,alg,rt,k):
     history = c.all("coevo_state")
     g = history[-1]["graph"] if history else alg.empty()
     generation = len(history)
@@ -104,6 +118,8 @@ def run(c, op, d):
             k.fail(409, "Initialize conversational history in an empty scope")
         for t, step in enumerate(k.seq(d.get("steps"), 1, 1024)):
             raw = c.get("raw", k.text(step))
+            if step in c.stale or not raw.get("task_case"):
+                k.fail(409,"Only current tasks with a terminal report can seed the graph")
             meta, content = rt.make_meta(raw["result"], raw, t)
             alg.insert(g, step, meta, content=content, trajectory={"step": step})
             alg.link(g, step, rt.time_links(g, step), {"time"})
@@ -114,6 +130,8 @@ def run(c, op, d):
     if not pending or pending["event"] != event:
         k.fail(409, "Begin this interaction before recording the outcome")
     raw = c.get("raw", k.text(d.get("step")))
+    if raw["step"] in c.stale or not raw.get("task_case"):
+        k.fail(409,"This task cannot provide a current terminal observation")
     reward = d.get("reward")
     success = d.get("success")
     if not alg.numeric(reward) or not 0 <= reward <= 1 or type(success) is not bool:

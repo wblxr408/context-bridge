@@ -350,7 +350,7 @@ def execute(c, op, d):
                 for h in history
             ],
         }
-    rows = c.all("raw")
+    rows = [r for r in c.all("raw") if r["step"] not in c.stale and r.get("task_case")]
     if op in ("native_read", "native_write", "native_tool"):
         if "generation" in d:
             gen = k.num(d["generation"])
@@ -483,5 +483,6 @@ def execute(c, op, d):
             "scores": scores,
             "failures": failures,
             "finalists": finalists,
+            "evaluation_events": [case["event"] for case in cases],
         },
     )

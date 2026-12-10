@@ -44,20 +44,21 @@ def compile_native(raw, call, confidence):
     findings = parsed["key_decisions" if success else "failure_causes"]
     insights = parsed["candidate_insights"][:3]
     cites = call(
-        "Map every finding and insight to the supporting one-based raw turn. Return JSON with analysis and insights arrays of integer turn numbers. Preserve order.",
+        "For each finding and insight return its one-based turn and one complete verbatim supporting paragraph from that turn as quote. Return JSON with analysis and insights arrays of {turn,quote} objects, in order. Omit unsupported insights during compilation. Do not shorten or rewrite quotations.",
         {"findings": findings, "insights": insights, "turns": raw["turns"]},
     )
     if not isinstance(cites, dict) or any(
-        not isinstance(cites.get(k), list) or len(cites[k]) != len(v)
+        not isinstance(cites.get(k), list) or len(cites[k]) != len(v) or
+        any(not isinstance(t,dict) or set(t)!={"turn","quote"} for t in cites[k])
         for k, v in (("analysis", findings), ("insights", insights))
     ):
         raise ValueError("Missing exact citations for compiled trace")
     doc = {
         "analysis": [
-            {"claim": f["decision"] + "\n" + f["support"], "turn": t}
+            {"claim": f["decision"] + "\n" + f["support"], **t}
             for f, t in zip(findings, cites["analysis"])
         ],
-        "insights": [{**s, "turn": t} for s, t in zip(insights, cites["insights"])],
+        "insights": [{**s, **t} for s, t in zip(insights, cites["insights"])],
     }
     return doc, {
         **result.compilation.model_dump(mode="json"),

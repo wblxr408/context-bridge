@@ -111,6 +111,7 @@ def ingest(c, runs):
             "result": str(rec.get("prediction", "")),
             "files": run["files"],
             "locations": locations,
+            "task_case":{"id":step,"outcome":outcome,"outcome_source":"member_terminal_report"},
         }
         insights = []
         for s in k.seq(rec.get("insight_items"), 0, 256):
@@ -125,17 +126,12 @@ def ingest(c, runs):
                 }
             )
         c.put("raw", step, source)
-        c.put(
-            "compilation",
-            step,
-            {
-                "step": step,
-                "outcome": outcome,
-                "analysis": [{"claim": body}],
-                "insights": insights,
-                "native": rec,
-            },
-        )
+        c.put("source_compilation",step,rec)
+        # Preserve a supplied ungrounded compilation as source material. Only the
+        # same paragraph/turn admission gate as an interactive task can publish L2.
+        if "grounded_compilation" in rec:
+            from org_memory_runtime import compile_trace
+            compile_trace(c,source,rec["grounded_compilation"])
     return {"steps": [r["record"]["step_id"] for r in runs]}
 
 
@@ -191,6 +187,8 @@ def export(rows, destination):
                 "body": "\n\n".join(x["claim"] for x in comp["analysis"]),
                 "insight_items": comp["insights"],
             }
+            rec = dict(rec,grounded_compilation={key:[{k:v for k,v in item.items() if k!="authority"} for item in comp[key]]
+                for key in ("analysis","insights")})
             records.append(enc(rec))
             write("compilation/" + step + ".md", rec["body"])
         write("compilation/compilations.jsonl", "\n".join(records) + "\n")

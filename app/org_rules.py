@@ -11,6 +11,7 @@ import secrets
 import sqlite3
 import sys
 import org_access
+import vault_catalog
 import org_proposal_guard
 import org_proposal_form
 import org_exchange
@@ -132,7 +133,7 @@ def audit(db, team, member, kind, rule=None, version=None, detail=''):
 
 
 import org_knowledge
-ALL_ACTIONS=org_proposal_form.ACTIONS|set(FIELDS)|org_exchange.ACTIONS|org_knowledge.ACTIONS|org_workflow.ACTIONS
+ALL_ACTIONS=org_proposal_form.ACTIONS|set(FIELDS)|org_exchange.ACTIONS|org_knowledge.ACTIONS|org_workflow.ACTIONS|vault_catalog.ACTIONS|{"catalog-sync"}
 
 def encode_path(scope, coordinates):
     return json.dumps([{'scope':scope,'task':t,'result':r} for t,r in coordinates],
@@ -300,8 +301,11 @@ class OrgRegistry:
         db.row_factory=sqlite3.Row
         try:
             db.execute('PRAGMA foreign_keys=ON')
-            db.executescript(SCHEMA+org_access.SCHEMA+org_knowledge.SCHEMA+org_workflow.SCHEMA+org_proposal_guard.SCHEMA)
+            db.executescript(SCHEMA+org_access.SCHEMA+org_knowledge.SCHEMA+org_workflow.SCHEMA+org_proposal_guard.SCHEMA+vault_catalog.SCHEMA)
             migrate_legacy(db)
+            db.execute('BEGIN IMMEDIATE')
+            vault_catalog.vault_objects.migrate(db)
+            db.commit()
         finally:
             db.close()
 
@@ -416,21 +420,57 @@ class OrgRegistry:
                                 AND NOT EXISTS (SELECT 1 FROM rules rr WHERE rr.team=e.team AND rr.rule=e.rule AND NOT project_visible(rr.scope))))
                               ORDER BY e.id DESC""")}
 
-    def identity(self,db,token,external):
-        ident=(db.execute('''SELECT m.team,m.member,m.role FROM members m JOIN org_identities i USING(team,member)
-              WHERE i.issuer=? AND i.subject=? AND m.token IS NOT NULL''',external).fetchone() if external else db.execute('SELECT team,member,role FROM members WHERE token=?',(digest(token),)).fetchone())
+    def list_local_actors(self):
+        with self.transaction(write=False) as db:
+            rows=db.execute("""SELECT m.team,m.member,m.role,COALESCE(g.scope,'') AS scope
+                            FROM members m LEFT JOIN agent_grants g ON g.team=m.team AND g.member=m.member
+                            LEFT JOIN members s ON s.team=g.team AND s.member=g.sponsor
+                            WHERE m.token IS NOT NULL
+                              AND (m.role!='agent' OR (g.scope IS NOT NULL AND s.token IS NOT NULL AND s.role IN ('member','reviewer')))
+                            ORDER BY CASE m.role WHEN 'reviewer' THEN 0 WHEN 'member' THEN 1 ELSE 2 END, m.team, m.member""").fetchall()
+        return [dict(r) for r in rows]
+
+    def identity(self,db,token,external,direct_identity=None):
+        if direct_identity is not None:
+            ident=db.execute('SELECT team,member,role FROM members WHERE team=? AND member=? AND token IS NOT NULL',direct_identity).fetchone()
+        elif external:
+            ident=db.execute('''SELECT m.team,m.member,m.role FROM members m JOIN org_identities i USING(team,member)
+              WHERE i.issuer=? AND i.subject=? AND m.token IS NOT NULL''',external).fetchone()
+        else:
+            ident=db.execute('SELECT team,member,role FROM members WHERE token=?',(digest(token),)).fetchone()
         if not ident:raise RegistryError(401,'Invalid or revoked member token')
         return tuple(ident)
 
-    def execute(self, token, action, data):
-        if not isinstance(token,str) or not 1<=len(token)<=(16384 if token.startswith('oidc:') else 256):
-            raise RegistryError(401,'Invalid or revoked member token')
-        external=org_access.introspect(token[5:]) if token.startswith('oidc:') else None
+    def execute(self, token, action, data, *, direct_identity=None):
+        if direct_identity is None:
+            if not isinstance(token,str) or not 1<=len(token)<=(16384 if token.startswith('oidc:') else 256):
+                raise RegistryError(401,'Invalid or revoked member token')
+            external=org_access.introspect(token[5:]) if token.startswith('oidc:') else None
+        else:
+            external=None
+        if action=="catalog-sync":
+            if data or direct_identity is None:
+                raise RegistryError(403,"请从本机直连审核人账户更新索引")
+            with self.transaction(write=False) as db:
+                team,member,role=self.identity(db,token,external,direct_identity=direct_identity)
+                if role!="reviewer":
+                    raise RegistryError(403,"仅本机审核人可以同步原库")
+                binding=db.execute("SELECT source_db,source_project,settings,sanitizer FROM vc_bindings WHERE team=?",(team,)).fetchone()
+            if not binding:
+                raise RegistryError(409,"本机尚未绑定原库")
+            from vault_build import sync
+            try:
+                return sync(self,team,*binding)
+            except (OSError,ValueError) as exc:
+                raise RegistryError(409,"同步未完成，原索引保留。请检查本机原库和提炼配置。") from exc
         if action=='knowledge_memory' and isinstance(data,dict) and data.get("op") not in ("bind","cite","feedback"):
             import org_memory_runtime
-            return org_memory_runtime.run_scoped(self,token,external,data)
-        with self.transaction(write=action not in ('view','rule-read','lineage-export','knowledge_maintenance')) as db:
-            team,member,role = self.identity(db,token,external)
+            return org_memory_runtime.run_scoped(self,token,external,data,direct_identity=direct_identity)
+        with self.transaction(write=action not in ('view','rule-read','lineage-export','knowledge_maintenance',
+                'catalog-browse','catalog-detail','catalog-compare','catalog-download','catalog-verify','catalog-related','catalog-reconcile','catalog-review-history')) as db:
+            team,member,role = self.identity(db,token,external,direct_identity=direct_identity)
+            if action in vault_catalog.ACTIONS:
+                return vault_catalog.operations(db,team,member,role,action,data)
             if external and action=='workflow-enqueue':
                 raise RegistryError(403,'Offline delivery requires a revocable local member credential')
             if action in org_proposal_form.ACTIONS:
@@ -455,7 +495,8 @@ class OrgRegistry:
                 if action!='use' or p['scope']!=grant['scope']:
                     raise RegistryError(403,'Agent grant only permits use within its assigned scope')
             if action=='view':
-                return {**self._view(db,team,member,role),**org_workflow.view(db,team,member,role)}
+                member_view = {**self._view(db,team,member,role),**org_workflow.view(db,team,member,role)}
+                return vault_catalog.describe_imports(db,team,member_view)
             if 'scope' in p:
                 org_access.require_scope(db,team,member,p['scope'],'write')
             if action=='result':
@@ -527,6 +568,10 @@ class OrgRegistry:
                 db.execute("UPDATE rules SET status='active' WHERE team=? AND rule=? AND version=?",vk)
             db.execute("UPDATE rules SET status='obsolete' WHERE team=? AND rule=? AND status='proposed'",key)
             eid=audit(db,team,member,action,rule,version,p.get('reason',''))
+            if old is not None:
+                import org_memory_freshness
+                previous_scope = db.execute("SELECT scope FROM rules WHERE team=? AND rule=? AND version=?",(*key,old)).fetchone()[0]
+                org_memory_freshness.invalidate_rule(db,team,previous_scope,rule,old)
             db.execute('INSERT INTO org_event_scopes VALUES(?,?)',(eid,row['scope']))
             if old is not None:
                 db.execute('INSERT OR IGNORE INTO org_event_scopes SELECT ?,scope FROM rules WHERE team=? AND rule=? AND version=?',(eid,*key,old))

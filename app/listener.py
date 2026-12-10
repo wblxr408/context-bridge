@@ -530,4 +530,8 @@ def main():
 
 
 if __name__=='__main__':
-    main()
+    # Older launch commands share the installed task-capture queue and admission policy.
+    target=Path(os.environ.get('ENGINEERING_MEMORY_HOME',Path.home()/'.codex/services/engineering-memory'))/'app'/'listener.py'
+    if target.resolve()==Path(__file__).resolve():
+        raise SystemExit('Install the task-capture runtime before starting this legacy entry point')
+    os.execv(sys.executable,[sys.executable,str(target),*sys.argv[1:]])

@@ -1,0 +1,911 @@
+:root {
+  /* Beethoven 1955 Warm Stone Paper × Matte Charcoal Ink × Signal Vermilion */
+  --stone: #a8a398;
+  --stone-deep: #9c978b;
+  --paper-mid: #e6e3da;
+  --bone: #efede7;
+  --ink: #111210;
+  --ink-soft: #3c3d38;
+  --ink-muted: #5d5c55;
+  --dark-shell: #0b0b0c;
+  --dark-line: #272729;
+  --dark-muted: #7f7f83;
+  --dark-link: #d9d8d3;
+  --vermilion: #f1481b;
+  --vermilion-deep: #d23910;
+  --sage: #1a513b;
+  --hairline: rgba(17, 18, 16, 0.24);
+  --hairline-strong: rgba(17, 18, 16, 0.72);
+
+  --font-sans: "Helvetica Neue", "Neue Haas Grotesk Display Pro", "Noto Sans SC", "Bahnschrift", "PingFang SC", "Microsoft YaHei", sans-serif;
+  --font-display: "Helvetica Neue", "Neue Haas Grotesk Display Pro", "Noto Sans SC", "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Mono", ui-monospace, SFMono-Regular, Consolas, monospace;
+
+  --ease-swiss: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-peek: cubic-bezier(0.34, 1.45, 0.64, 1);
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html {
+  scroll-behavior: smooth;
+  background: var(--stone);
+  color: var(--ink);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+body {
+  margin: 0;
+  background: var(--stone);
+  color: var(--ink);
+  overflow-x: hidden;
+  line-height: 1.55;
+}
+
+a {
+  color: inherit;
+  text-decoration: none;
+}
+
+button {
+  font: inherit;
+  color: inherit;
+  background: none;
+  border: 0;
+  cursor: pointer;
+}
+
+button:focus-visible,
+a:focus-visible,
+[tabindex]:focus-visible {
+  outline: 2px solid var(--vermilion);
+  outline-offset: 3px;
+}
+
+.skip-link {
+  position: fixed;
+  top: -120px;
+  left: 20px;
+  z-index: 90;
+  padding: 10px 16px;
+  background: var(--ink);
+  color: var(--bone);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.skip-link:focus {
+  top: 16px;
+}
+
+/* ==========================================================================
+   MASTHEAD
+   ========================================================================== */
+.masthead {
+  position: fixed;
+  inset: 0 0 auto 0;
+  z-index: 40;
+  background: rgba(168, 163, 152, 0.84);
+  backdrop-filter: blur(10px);
+  border-bottom: 1px solid rgba(17, 18, 16, 0.16);
+  transition: background-color 280ms var(--ease-swiss), border-color 280ms var(--ease-swiss);
+}
+
+.masthead.is-scrolled {
+  background: rgba(239, 237, 231, 0.94);
+  backdrop-filter: blur(10px);
+  border-bottom-color: var(--hairline);
+}
+
+.masthead-inner {
+  width: min(1360px, calc(100% - 64px));
+  margin: 0 auto;
+  min-height: 68px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 20px;
+}
+
+.masthead-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 14px;
+  letter-spacing: -0.01em;
+}
+
+.brand-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--vermilion);
+  flex: none;
+}
+
+.brand-name {
+  font-weight: 800;
+  letter-spacing: -0.025em;
+}
+
+.brand-sep,
+.brand-sub {
+  color: var(--ink-soft);
+  font-size: 12.5px;
+}
+
+.masthead-nav {
+  display: inline-flex;
+  align-items: center;
+  gap: 26px;
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.masthead-nav a {
+  position: relative;
+  padding: 4px 0;
+  transition: color 180ms ease;
+}
+
+.masthead-nav a:not(.masthead-enter)::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 1px;
+  background: var(--ink);
+  transform: scaleX(0);
+  transform-origin: left;
+  transition: transform 240ms var(--ease-swiss);
+}
+
+.masthead-nav a:not(.masthead-enter):hover::after {
+  transform: scaleX(1);
+}
+
+.masthead-enter {
+  padding: 7px 14px;
+  border: 1px solid var(--ink);
+  font-weight: 650;
+  transition: background-color 200ms var(--ease-swiss), color 200ms var(--ease-swiss);
+}
+
+.masthead-enter:hover {
+  background: var(--ink);
+  color: var(--bone);
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* ==========================================================================
+   ACT 1: 5-LAYER SPATIAL SWISS CONSTRUCTIVIST HERO
+   ========================================================================== */
+.hero {
+  position: relative;
+  min-height: 100svh;
+  display: flex;
+  align-items: flex-end;
+  /* Gallery wall directional skylight + warm stone depth falloff */
+  background:
+    radial-gradient(ellipse 70% 62% at 24% 26%, rgba(255, 250, 238, 0.24), transparent 60%),
+    radial-gradient(ellipse 65% 75% at 86% 78%, rgba(14, 15, 13, 0.22), transparent 62%),
+    linear-gradient(145deg, #b2ad9f 0%, var(--stone) 48%, #938e83 100%);
+  overflow: hidden;
+  border-bottom: 1px solid var(--hairline-strong);
+}
+
+.hero-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.hero-layer-back {
+  z-index: 1;
+}
+
+.hero-layer-type {
+  z-index: 4;
+}
+
+.hero-layer-front {
+  z-index: 7;
+}
+
+.hero-svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.persp-grid line {
+  stroke: rgba(17, 18, 16, 0.13);
+  stroke-width: 0.9;
+}
+
+.far-orbit {
+  fill: none;
+  stroke: rgba(239, 237, 231, 0.22);
+  stroke-width: 1;
+  stroke-dasharray: 4 10;
+}
+
+.orbit-hair {
+  fill: none;
+  stroke: rgba(17, 18, 16, 0.34);
+  stroke-width: 0.9;
+}
+
+.arc-mass {
+  fill: #151614;
+  transition: fill 280ms var(--ease-swiss);
+}
+
+.arc-pulse-target.is-pulsing {
+  fill: var(--vermilion);
+}
+
+.diag-hair {
+  stroke: rgba(17, 18, 16, 0.28);
+  stroke-width: 0.85;
+}
+
+.diag-bar {
+  fill: rgba(18, 19, 17, 0.86);
+}
+
+/* Sculptural 5x Luminous Vermilion Typography (Planes 2 & 3) */
+.hero-svg-title {
+  fill: url(#vermilionSculpt);
+  font-family: var(--font-display);
+  font-size: 266px;
+  font-weight: 900;
+  letter-spacing: -0.055em;
+}
+
+/* Foreground Plane 4 Interweaving Elements (Slicing IN FRONT OF Typography!) */
+.fore-wire {
+  stroke: rgba(247, 245, 239, 0.52);
+  stroke-width: 1.15;
+}
+
+.fore-bar {
+  fill: #0b0c0a;
+}
+
+.fore-arc {
+  fill: #0b0c0a;
+}
+
+.ix-ring {
+  fill: none;
+  stroke: var(--vermilion);
+  stroke-width: 1.5;
+}
+
+.ix-core {
+  fill: var(--vermilion);
+}
+
+.ix-cross {
+  stroke: var(--bone);
+  stroke-width: 1.1;
+}
+
+.ix-label-bg {
+  fill: var(--ink);
+}
+
+.ix-label-text {
+  fill: var(--bone);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 500;
+  letter-spacing: 0.03em;
+}
+
+.shockwave-ring {
+  fill: none;
+  stroke: var(--vermilion);
+  stroke-width: 3;
+  opacity: 0;
+  transform-box: fill-box;
+  transform-origin: center;
+}
+
+.shockwave-ring.is-firing {
+  animation: shockwaveExpand 1150ms var(--ease-swiss) forwards;
+}
+
+@keyframes shockwaveExpand {
+  0% {
+    opacity: 0.95;
+    transform: scale(0.95);
+    stroke-width: 4;
+  }
+  100% {
+    opacity: 0;
+    transform: scale(4.6);
+    stroke-width: 0.6;
+  }
+}
+
+/* Hero Content Shell (Top Kicker + Bottom Swiss Metadata Rail, sitting cleanly above Plane 4) */
+.hero-content {
+  position: relative;
+  z-index: 10;
+  width: min(1360px, calc(100% - 64px));
+  margin: 0 auto;
+  padding: 94px 0 34px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  min-height: 100svh;
+  pointer-events: none;
+}
+
+.hero-kicker,
+.hero-bottom {
+  pointer-events: auto;
+}
+
+.hero-kicker {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 12px;
+  font-size: 11.5px;
+  letter-spacing: 0.08em;
+  font-family: var(--font-mono);
+  color: var(--ink);
+  align-self: flex-start;
+  padding: 4px 10px 4px 4px;
+  background: rgba(168, 163, 152, 0.86);
+  backdrop-filter: blur(4px);
+}
+
+.kicker-code {
+  padding: 3px 8px;
+  background: var(--ink);
+  color: var(--bone);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.kicker-rule {
+  width: 24px;
+  height: 1px;
+  background: var(--ink);
+  flex: none;
+}
+
+.kicker-live {
+  color: var(--ink);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.hero-title {
+  margin: 6px 0 18px;
+  font-family: var(--font-display);
+  font-size: clamp(86px, 16.8vw, 256px);
+  font-weight: 900;
+  line-height: 0.82;
+  letter-spacing: -0.055em;
+  color: #ff521e;
+  text-shadow: 0 2px 26px rgba(17, 18, 16, 0.16);
+  pointer-events: none;
+  user-select: none;
+}
+
+.hero-title-line {
+  display: block;
+}
+
+.hero-title-line-2 {
+  padding-left: clamp(0px, 6vw, 92px);
+}
+
+.hero-bottom {
+  margin-top: auto;
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 28px;
+  flex-wrap: wrap;
+  padding: 18px 22px;
+  background: rgba(168, 163, 152, 0.88);
+  backdrop-filter: blur(8px);
+  border-top: 1px solid rgba(17, 18, 16, 0.55);
+  border-bottom: 1px solid rgba(17, 18, 16, 0.35);
+}
+
+.hero-meta-col {
+  flex: 1 1 540px;
+  min-width: 0;
+}
+
+.hero-lead {
+  margin: 0 0 14px;
+  max-width: 640px;
+  font-size: 14.5px;
+  line-height: 1.55;
+  color: var(--ink);
+  font-weight: 600;
+}
+
+/* Classic Beethoven 1955 2-Column Metadata Ledger */
+.swiss-meta {
+  margin: 0;
+  padding: 10px 0 0;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 24px;
+  border-top: 1px solid rgba(17, 18, 16, 0.28);
+}
+
+.meta-row {
+  display: grid;
+  grid-template-columns: 78px 1fr;
+  gap: 12px;
+  align-items: baseline;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.meta-row dt {
+  text-align: right;
+  font-weight: 800;
+  letter-spacing: 0.01em;
+  color: var(--ink);
+}
+
+.meta-row dd {
+  margin: 0;
+  color: #1c1d1a;
+  font-weight: 500;
+}
+
+.hero-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  flex: none;
+}
+
+.cta-primary {
+  display: inline-flex;
+  align-items: center;
+  gap: 14px;
+  padding: 10px 10px 10px 20px;
+  background: var(--ink);
+  color: var(--bone);
+  font-size: 14px;
+  font-weight: 650;
+  letter-spacing: 0.01em;
+  transition: transform 220ms var(--ease-swiss), background-color 220ms ease;
+}
+
+.cta-primary:hover {
+  transform: translateY(-2px);
+  background: #1a1b18;
+}
+
+.cta-badge {
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  background: var(--vermilion);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: transform 240ms var(--ease-swiss);
+}
+
+.cta-primary:hover .cta-badge {
+  transform: rotate(12deg) scale(1.06);
+}
+
+.cta-ghost {
+  padding: 12px 16px;
+  border: 1px solid rgba(17, 18, 16, 0.62);
+  background: rgba(168, 163, 152, 0.72);
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--ink);
+  transition: background-color 200ms ease, color 200ms ease, border-color 200ms ease;
+}
+
+.cta-ghost:hover {
+  background: var(--ink);
+  color: var(--bone);
+  border-color: var(--ink);
+}
+
+.cta-ghost[aria-pressed="true"] {
+  border-color: var(--vermilion);
+  color: var(--vermilion-deep);
+}
+
+.hero-edge-mark {
+  position: absolute;
+  right: 18px;
+  bottom: 148px;
+  z-index: 4;
+  writing-mode: vertical-rl;
+  transform: rotate(180deg);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  letter-spacing: 0.14em;
+  color: rgba(17, 18, 16, 0.65);
+  pointer-events: none;
+}
+
+/* ==========================================================================
+   ACT 2: STUDIO PEEKING EYES FOOTER -> ADAPTED AS "Bridge"
+   ========================================================================== */
+.eyes-footer-wrap {
+  background: var(--stone);
+  padding: 86px 32px 24px;
+  scroll-margin-top: 68px;
+}
+
+.eyes-footer {
+  width: min(1360px, 100%);
+  margin: 0 auto;
+  background: var(--dark-shell);
+  border-radius: 24px;
+  padding: 36px 16px 16px;
+  color: var(--dark-link);
+  overflow: hidden;
+  position: relative;
+}
+
+.ef-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 48px;
+  padding: 0 36px 26px;
+  position: relative;
+  z-index: 3;
+}
+
+.ef-kicker {
+  display: block;
+  font-size: 13px;
+  color: var(--dark-muted);
+  font-weight: 500;
+  margin-bottom: 12px;
+}
+
+.ef-launch {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 16px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--dark-line);
+  transition: border-color 240ms var(--ease-swiss);
+}
+
+.ef-launch:hover {
+  border-bottom-color: var(--vermilion);
+}
+
+.ef-launch-text {
+  font-family: var(--font-display);
+  font-size: clamp(22px, 2.7vw, 36px);
+  font-weight: 500;
+  letter-spacing: -0.025em;
+  color: #eeede9;
+}
+
+.ef-send-badge {
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  background: var(--vermilion);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  transition: transform 260ms var(--ease-swiss);
+}
+
+.ef-launch:hover .ef-send-badge {
+  transform: translate(2px, -2px) scale(1.06);
+}
+
+.ef-cols {
+  display: flex;
+  gap: 72px;
+  padding-right: 16px;
+}
+
+.ef-col ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 9px;
+}
+
+.ef-col a {
+  font-size: 14.5px;
+  color: var(--dark-link);
+  font-weight: 450;
+  transition: color 180ms ease;
+}
+
+.ef-col a:hover {
+  color: #ffffff;
+}
+
+/* Peeking Eyes positioned behind the upper rim of the lower warm bone card */
+.ef-lower {
+  position: relative;
+  padding-top: 66px;
+}
+
+.peeking-eyes {
+  position: absolute;
+  left: 50%;
+  top: 2px;
+  transform: translate(-50%, 0);
+  z-index: 1;
+  cursor: pointer;
+  user-select: none;
+  transition: transform 420ms var(--ease-peek);
+  will-change: transform;
+}
+
+.peeking-eyes.is-ducked {
+  transform: translate(-50%, 40px);
+}
+
+.eyes-svg {
+  display: block;
+  width: clamp(160px, 16vw, 224px);
+  height: auto;
+  overflow: visible;
+}
+
+.eye-lid {
+  transition: height 110ms ease-in-out;
+}
+
+/* Lower Warm Bone-Cream Card with Giant "Bridge" Wordmark */
+.ef-card {
+  position: relative;
+  z-index: 2;
+  background: var(--bone);
+  border-radius: 16px;
+  padding: 18px 28px 18px;
+  color: #0b0b0c;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+}
+
+.ef-wordmark-wrap {
+  width: 100%;
+  padding: 4px 10px 0;
+}
+
+.ef-wordmark-svg {
+  display: block;
+  width: 100%;
+  max-height: 310px;
+  height: auto;
+}
+
+.ef-wordmark-text {
+  fill: #0b0b0c;
+  font-family: "Helvetica Neue", "Neue Haas Grotesk Display Pro", "Noto Sans SC", "Arial", sans-serif;
+  font-size: 282px;
+  font-weight: 900;
+  letter-spacing: -0.055em;
+}
+
+.ef-card-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 6px 10px 2px;
+  font-size: 13px;
+  color: #706e69;
+  font-weight: 450;
+}
+
+.ef-legal {
+  display: inline-flex;
+  align-items: center;
+  gap: 24px;
+}
+
+.ef-legal a {
+  color: #706e69;
+  transition: color 180ms ease;
+}
+
+.ef-legal a:hover {
+  color: #0b0b0c;
+}
+
+/* ==========================================================================
+   RESPONSIVE REFINEMENT (1024px / 768px / 390px)
+   ========================================================================== */
+@media (max-width: 1024px) {
+  .cap-header {
+    grid-template-columns: 1fr;
+    gap: 16px;
+  }
+
+  .cap-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .cap-list {
+    border-right: 0;
+    border-bottom: 1px solid var(--hairline-strong);
+  }
+
+  .stage-contrast {
+    grid-template-columns: 1fr;
+  }
+
+  .contrast-col {
+    border-right: 0;
+    border-bottom: 1px solid var(--hairline);
+  }
+
+  .ef-top {
+    flex-direction: column;
+    padding: 0 22px 54px;
+    gap: 34px;
+  }
+
+  .ef-cols {
+    gap: 48px;
+  }
+}
+
+@media (max-width: 680px) {
+  .masthead-inner,
+  .cap-shell {
+    width: calc(100% - 28px);
+  }
+
+  .brand-sep,
+  .brand-sub,
+  .masthead-nav a:not(.masthead-enter),
+  .hero-edge-mark {
+    display: none;
+  }
+
+  .hero-content {
+    width: calc(100% - 28px);
+    margin: 0 auto;
+    padding: 86px 0 28px;
+  }
+
+  .hero-kicker {
+    max-width: 100%;
+    overflow: hidden;
+  }
+
+  .kicker-live {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .hero-title {
+    font-size: clamp(68px, 22vw, 112px);
+    margin: 12px 0 18px;
+  }
+
+  .hero-title-line-2 {
+    padding-left: 0;
+  }
+
+  .hero-bottom {
+    padding: 14px;
+    gap: 16px;
+  }
+
+  .swiss-meta {
+    grid-template-columns: 1fr;
+    gap: 6px;
+  }
+
+  .meta-row {
+    grid-template-columns: 72px 1fr;
+    gap: 10px;
+    font-size: 12px;
+  }
+
+  .cap-section {
+    padding: 58px 0 68px;
+  }
+
+  .cap-item {
+    padding: 18px 16px;
+  }
+
+  .eyes-footer-wrap {
+    padding: 40px 12px 16px;
+  }
+
+  .eyes-footer {
+    border-radius: 18px;
+    padding: 34px 12px 12px;
+  }
+
+  .ef-top {
+    padding: 0 12px 44px;
+  }
+
+  .ef-launch-text {
+    font-size: 20px;
+  }
+
+  .ef-lower {
+    padding-top: 56px;
+  }
+
+  .peeking-eyes {
+    top: 4px;
+    transform: translate(-50%, 0);
+  }
+
+  .peeking-eyes.is-ducked {
+    transform: translate(-50%, 40px);
+  }
+
+  .ef-card {
+    padding: 14px 14px 12px;
+    border-radius: 12px;
+  }
+
+  .ef-card-meta {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 8px;
+    font-size: 12px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
