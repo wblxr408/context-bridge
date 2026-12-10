@@ -76,6 +76,8 @@
       <form class="login-form-col" id="login" autocomplete="off">
         <div>
           <h2>成员登录</h2>
+          <label>企业标识<input id="enterprise" autocomplete="organization" maxlength="240"></label>
+          <button type="button" id="enterpriseLogin">使用企业账号登录</button>
           <p class="login-desc">使用本机管理员发放的成员口令（或 <code>oidc:&lt;token&gt;</code>）接入账本。可在另一浏览器标签页登录第二位审核人。</p>
           <label>成员口令
             <input type="password" id="credential" autocomplete="off" required maxlength="16384" placeholder="粘贴成员口令或受托代理凭据">
@@ -106,6 +108,7 @@
           <div class="rail-label">Workspaces</div>
           <nav class="nav" aria-label="工作区">
             <button data-tab="catalog" aria-pressed="false"><span class="nav-left">分层知识库</span></button>
+            <button data-tab="organization" aria-pressed="false" hidden><span class="nav-left">组织管理</span></button>
             <button data-tab="rules" aria-pressed="true"><span class="nav-left"><span class="nav-num" aria-hidden="true">01</span><span>规则版本</span></span><span class="nav-count" aria-hidden="true" id="cntRules">0</span></button>
             <button data-tab="reviews" aria-pressed="false"><span class="nav-left"><span class="nav-num" aria-hidden="true">02</span><span>复核队列</span></span><span class="nav-count" aria-hidden="true" id="cntReviews">0</span></button>
             <button data-tab="results" aria-pressed="false"><span class="nav-left"><span class="nav-num" aria-hidden="true">03</span><span>成果与派生</span></span><span class="nav-count" aria-hidden="true" id="cntResults">0</span></button>
@@ -292,7 +295,13 @@ const statusName={proposed:"待审核",active:"已生效",superseded:"已替代"
 const verbs={result:"登记成果",derive:"登记派生关系",enroll:"加入成员",rotate:"轮换口令",revoke:"撤销成员",propose:"提出版本",publish:"发布版本",withdraw:"撤回版本",use:"记录使用",resolve:"关闭复核"};
 const outcomeName={confirmed:"仍成立",corrected:"已修正",independent:"已解除依赖"};
 const titles={catalog:"分层知识库",knowledge:"提案与依据",workflow:"协作与同步",results:"成果与派生",rules:"规则版本",uses:"使用记录",reviews:"复核队列",events:"审计记录"};
-const studioTabs=["knowledge","workflow","catalog"];
+titles.organization="组织管理";
+const studioTabs=["knowledge","workflow","catalog","organization"];
+const positionNames={chair:"董事长",board_director:"董事会成员",general_manager:"总经理",team_lead:"团队负责人",team_member:"团队成员"};
+let browserContext="";
+function may(scope,mode){
+  return view.permissions ? (view.permissions[scope]||[]).includes(mode) : mode!=="review"||view.role==="reviewer";
+}
 
 const DIRECT={{DIRECT_CONFIG}};
 let directMode=Boolean(DIRECT&&DIRECT.enabled&&Array.isArray(DIRECT.actors)&&DIRECT.actors.length);
@@ -351,6 +360,7 @@ function syncLayoutWidth(){
 }
 
 function reset(){
+  browserContext="";
   seq++;token="";view=null;working=false;activeScopeFilter="";selectedRowKey="";selectedItem=null;rsiCache=null;
   closeEditor();
   $("listing").replaceChildren();$("who").textContent="本机工作台";$("who").className="who-pill";
@@ -359,14 +369,31 @@ function reset(){
   document.body.classList.remove("is-authed");
   $("credential").value="";$("query").value="";$("login").querySelector("button").disabled=false;$("credential").focus();
 }
-$("signout").onclick=()=>{reset();notice("已退出。可以登录另一位成员。")};
+$("signout").onclick=async()=>{
+  try{
+    if(browserContext)await send("/auth/logout",{},{"X-Workbench-Context":browserContext},true);
+    reset();notice("已退出。可以登录另一位成员。");
+  }catch(err){failed(err)}
+};
+$("enterpriseLogin").onclick=async()=>{
+  if(!$("enterprise").value.trim())return $("enterprise").focus();
+  try{
+    const result=await send("/auth/start",{enterprise:$("enterprise").value.trim()},{},true);
+    location.assign(result.url);
+  }catch(err){failed(err)}
+};
 
 async function post(action,data,t,actorIdx=directActorIdx){
   const headers={"Content-Type":"application/json"};
-  if(directMode&&!t){headers["X-Bridge-Actor-Index"]=String(actorIdx)}
-  else{headers.Authorization="Bearer "+t}
+  const cookieAuth=Boolean(browserContext && t===browserContext);
+  if(cookieAuth)headers["X-Workbench-Context"]=browserContext;
+  else if(directMode&&!t){headers["X-Bridge-Actor-Index"]=String(actorIdx)}
+  else if(t){headers.Authorization="Bearer "+t}
   const path=action==="knowledge_memory"?"/api/memory":action==="catalog-attach"?"/api/attachment":"/api";
-  const r=await fetch(path,{method:"POST",headers,body:JSON.stringify({action,data}),cache:"no-store",credentials:"omit",redirect:"error"});
+  return send(path,{action,data},headers,cookieAuth);
+}
+async function send(path,data,headers={},cookies=false){
+  const r=await fetch(path,{method:"POST",headers:{"Content-Type":"application/json",...headers},body:JSON.stringify(data),cache:"no-store",credentials:cookies?"same-origin":"omit",redirect:"error"});
   const v=await r.json();
   if(!r.ok){const err=Error(translations[v.error]||v.error||"请求失败");err.status=r.status;throw err}
   return v;
@@ -425,13 +452,16 @@ $("login").onsubmit=async e=>{
   const id=++seq;working=true;$("login").querySelector("button").disabled=true;notice("正在确认成员身份…");
   try{
     const v=indexView(await post("view",{},key));if(id!==seq)return;
+    openAccount(v,key);
+  }catch(err){if(id===seq)failed(err)}
+  finally{if(id===seq){working=false;$("login").querySelector("button").disabled=false}}
+};
+function openAccount(v,key){
     token=key;view=v;pageNum=1;selectedRowKey="";selectedItem=null;$("credential").value="";
     $("loginShell").hidden=true;$("desk").hidden=false;$("topKpis").hidden=false;$("scopeBox").hidden=false;$("kbdSearchBtn").hidden=false;$("signout").hidden=false;
     document.body.classList.add("is-authed");
     switchTab(v.role==="agent"?"rules":"catalog");notice("已登录。");
-  }catch(err){if(id===seq)failed(err)}
-  finally{if(id===seq){working=false;$("login").querySelector("button").disabled=false}}
-};
+}
 
 async function refresh(){
   if(working||(!directMode&&!token))return;
@@ -532,7 +562,7 @@ function rowBtn(label,fn,accent=false){
 /* Populate Topbar SCOPE Selector & Left Rail Compact Widgets */
 function renderChrome(v){
   const isAgent=v.role==="agent";
-  $("who").textContent=v.member+" · "+(v.role==="reviewer"?"审核人":isAgent?"代理 · "+v.scope:"成员");
+  $("who").textContent=[v.team,v.unit,v.member].filter(Boolean).join(" / ")+" · "+(positionNames[v.position]||(v.role==="reviewer"?"审核人":isAgent?"代理 · "+v.scope:"成员"));
   $("who").className="who-pill"+(isAgent?" is-agent":"");
   if(directMode){$("who").hidden=true;$("actorSwitch").hidden=false;$("actorSwitch").className="actor-select"+(isAgent?" is-agent":"")}
 
@@ -614,6 +644,7 @@ function render(){
   $("propose").hidden=centerMode!=="list"||tab!=="rules"||isAgent;
   document.querySelector('[data-tab="results"]').hidden=isAgent;
   for(const id of studioTabs)document.querySelector('[data-tab="'+id+'"]').hidden=isAgent;
+  document.querySelector('[data-tab="organization"]').hidden=!v.roster;
 
   const custom=centerMode==="list"&&studioTabs.includes(tab);
   $("query").hidden=custom||centerMode!=="list";
@@ -647,7 +678,8 @@ function render(){
       try{const res=await post(action,params,key,idx);if(generation!==seq||!child.isConnected)throw Error("成员或工作区已切换。");return res}
       catch(e){if(e.status===401&&generation===seq)failed(e);throw e}
     };
-    if(tab==="catalog")window.mountVaultCatalog(child,act,activeScopeFilter,directMode&&v.role==="reviewer");
+    if(tab==="organization")window.mountEnterprise(child,act,v);
+    else if(tab==="catalog")window.mountVaultCatalog(child,act,activeScopeFilter,directMode&&v.role==="reviewer");
     else if(tab==="knowledge")window.mountOrgKnowledge(child,act);
     else window.mountOrgWorkflow(child,act,v);
     return;
@@ -745,11 +777,11 @@ function renderTable(v){
       const meta=el("div",undefined,"cell-meta");
       meta.append(el("strong",x.scope),el("span",x.source));
       const acts=el("div",undefined,"cell-acts");
-      if(!isAgent&&["active","withdrawn"].includes(x.status)&&x.version===baseFor(x.rule))acts.append(rowBtn("基于此版修订",()=>openForm("propose",x)));
-      if(x.status==="proposed"&&v.role==="reviewer"&&x.author!==v.member)acts.append(rowBtn("审核发布",()=>openForm("publish",x),true));
-      if(x.status==="active"){
+      if(!isAgent&&may(x.scope,"write")&&["active","withdrawn"].includes(x.status)&&x.version===baseFor(x.rule))acts.append(rowBtn("基于此版修订",()=>openForm("propose",x)));
+      if(x.status==="proposed"&&may(x.scope,"review")&&x.author!==v.member)acts.append(rowBtn("审核发布",()=>openForm("publish",x),true));
+      if(x.status==="active"&&may(x.scope,"write")){
         acts.append(rowBtn("记录使用",()=>openForm("use",x)));
-        if(v.role==="reviewer")acts.append(rowBtn("撤回规则",()=>openForm("withdraw",x)));
+        if(may(x.scope,"review"))acts.append(rowBtn("撤回规则",()=>openForm("withdraw",x)));
       }
       art.append(main,meta,el("span",x.author,"cell-plain"),badgeNode(x.status),acts);
     }else if(tab==="reviews"){
@@ -762,7 +794,7 @@ function renderTable(v){
       meta.append(el("strong",x.rule+" · v"+x.version),el("span",pathText));
       const imp=el("span",reviewImpactLabel(x),"cell-plain");
       const acts=el("div",undefined,"cell-acts");
-      if(x.status==="open"&&(v.role==="reviewer"||v.member===x.owner||v.uses.some(u=>u.rule===x.rule&&u.version===x.version&&u.task===x.task&&u.result===x.result&&u.member===v.member))){
+      if(x.status==="open"&&may(x.scope,"write")&&(may(x.scope,"review")||v.member===x.owner||v.uses.some(u=>u.rule===x.rule&&u.version===x.version&&u.task===x.task&&u.result===x.result&&u.member===v.member))){
         acts.append(rowBtn("填写复核结论",()=>openForm("resolve",x),true));
       }
       art.append(main,meta,imp,badgeNode(x.status),acts);
@@ -774,7 +806,7 @@ function renderTable(v){
       const meta=el("div",undefined,"cell-meta");
       meta.append(el("strong",x.scope),el("span",edges.length?edges.map(e=>e.parent_task+" / "+e.parent_result).join("；"):"独立上游成果"));
       const acts=el("div",undefined,"cell-acts");
-      if(v.role==="reviewer"||v.member===x.owner)acts.append(rowBtn("登记上游",()=>openForm("derive",x)));
+      if(may(x.scope,"write")&&(may(x.scope,"review")||v.member===x.owner))acts.append(rowBtn("登记上游",()=>openForm("derive",x)));
       art.append(main,meta,el("span",x.owner,"cell-plain"),acts);
     }else if(tab==="uses"){
       art.append(el("span",String(startIdx+i+1).padStart(2,"0"),"cell-id"));
@@ -1292,7 +1324,7 @@ function renderInspectorDock(dock,x,kind,isAgent){
 
   // In-Place Review Commit Dock (matches kf1_list.png!)
   if(kind==="reviews"&&x.status==="open"){
-    const canClose=(view.role==="reviewer"||view.member===x.owner||view.uses.some(u=>u.rule===x.rule&&u.version===x.version&&u.task===x.task&&u.result===x.result&&u.member===view.member));
+    const canClose=may(x.scope,"write")&&(may(x.scope,"review")||view.member===x.owner||view.uses.some(u=>u.rule===x.rule&&u.version===x.version&&u.task===x.task&&u.result===x.result&&u.member===view.member));
     if(canClose){
       const a=activeFor(x.rule);
       const hasSame=Boolean(a&&a.scope===x.scope);
@@ -1369,10 +1401,11 @@ function openForm(mode,x={}){
   $("editor").hidden=false;
   $("formTitle").textContent={result:"登记成果",derive:"登记上游依据",propose:x.rule?"修订 "+x.rule:"新建规则提案",publish:"审核发布",withdraw:"撤回当前规则",use:"登记结果所用规则",resolve:"复核交付结果"}[mode];
   const f=field;
+  const scopeOptions=view.permissions?{options:Object.keys(view.permissions).filter(s=>may(s,"write")).map(s=>[s,s==="@enterprise"?"企业级规则与治理":s])}:{};
   if(mode==="propose"){
     $("formHelp").textContent="注明依据的文件位置与适用范围；首版填写原文后即自动建立可核对溯源。";
     f("rule","规则名称 / 编号",{value:x.rule||"",ph:"例如 采购凭证核验",ro:!!x.rule,max:240});
-    f("scope","适用范围",{value:x.scope||activeScopeFilter||"",ph:"例如 采购部 / 设备报销",max:240});
+    f("scope","适用范围",{...scopeOptions,value:x.scope||activeScopeFilter||"",ph:"例如 采购部 / 设备报销",max:240});
     f("text","规则正文",{value:x.text||"",ph:"说明何时使用，以及具体要求",multi:true,max:4000});
     f("source","来源及位置",{value:x.source||"",ph:"填写已登记的原文标识，或为下方的新原文命名",max:240});
     f("quote","支持此条款的原句",{multi:true,max:2000});
@@ -1383,7 +1416,7 @@ function openForm(mode,x={}){
     f("fact_at","新原文的事实时间（含时区）",{ph:"2026-12-01T09:00:00+08:00",required:false,max:64});
   }else if(mode==="result"){
     $("formHelp").textContent="使用能指向某一版交付的标识。相同名称的不同版本应使用不同定位符。";
-    f("scope","适用范围",{value:activeScopeFilter||"",max:240});f("task","任务标识",{max:240});f("result","结果标识或位置",{ph:"例如 汇报材料@2 或提交链接",max:240});
+    f("scope","适用范围",{...scopeOptions,value:activeScopeFilter||"",max:240});f("task","任务标识",{max:240});f("result","结果标识或位置",{ph:"例如 汇报材料@2 或提交链接",max:240});
   }else if(mode==="derive"){
     const available=(view.results||[]).filter(y=>y.scope===x.scope&&(y.task!==x.task||y.result!==x.result));
     $("formHelp").textContent=available.length?"为 "+x.task+" / "+x.result+" 选择实际引用的上游版本。":"先在相同业务范围登记另一份成果，再选择上游。";
@@ -1461,7 +1494,7 @@ window.addEventListener("keydown",e=>{
   }
 });
 
-if(directMode){
+function openDirectPicker(){
   const sel=$("actorSwitch");
   sel.replaceChildren(...DIRECT.actors.map((a,i)=>{
     const roleTxt=a.role==="reviewer"?"审核人":a.role==="agent"?"代理":"成员";
@@ -1470,9 +1503,23 @@ if(directMode){
   sel.onchange=()=>enterDirect(Number(sel.value));
   enterDirect(0);
 }
+window.addEventListener("DOMContentLoaded",async()=>{
+  const id=seq;
+  try{
+    const v=await send("/api",{action:"view",data:{}},{},true);
+    if(id!==seq)return;
+    if(v.browser_context){
+      browserContext=v.browser_context;directMode=false;
+      document.body.classList.remove("is-direct");
+      openAccount(indexView(v),browserContext);return;
+    }
+  }catch(err){if(id!==seq)return;if(err.status!==401){failed(err);return}}
+  if(directMode)openDirectPicker();
+});
   </script>
   <script nonce="{{NONCE}}">{{KNOWLEDGE_JS}}</script>
   <script nonce="{{NONCE}}">{{VAULT_JS}}</script>
   <script nonce="{{NONCE}}">{{WORKFLOW_JS}}</script>
+  <script nonce="{{NONCE}}">{{ENTERPRISE_JS}}</script>
 </body>
 </html>

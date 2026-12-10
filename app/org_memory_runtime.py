@@ -13,6 +13,7 @@ import org_native_evolution as native
 import org_coevo
 import org_memory_freshness as freshness
 import org_task_bridge
+import org_model_budget
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS kn_memory_records (
@@ -37,24 +38,25 @@ OPS = (
 STEP = re.compile(r"step-[0-9]{4,12}\Z")
 
 
-def completion(messages, structured=True, temperature=0):
+def completion(messages, structured=True, temperature=0, *, endpoint=None):
     import org_knowledge as k
     from org_rules import RegistryError
 
-    base = os.environ.get("BRIDGE_MEMORY_MODEL_URL", "").rstrip("/")
-    model = os.environ.get("BRIDGE_MEMORY_MODEL")
+    base, model, token = endpoint or (
+        os.environ.get("BRIDGE_MEMORY_MODEL_URL", "").rstrip("/"),
+        os.environ.get("BRIDGE_MEMORY_MODEL"), os.environ.get("BRIDGE_MEMORY_MODEL_KEY"))
     if not base or not model:
         k.fail(
             503,
             "Configure BRIDGE_MEMORY_MODEL_URL and BRIDGE_MEMORY_MODEL or supply structured compiler output",
         )
     headers = {"Content-Type": "application/json"}
-    token = os.environ.get("BRIDGE_MEMORY_MODEL_KEY")
     if token:
         headers["Authorization"] = "Bearer " + token
     body = {"model": model, "temperature": temperature, "messages": messages, "max_tokens":4096}
     if structured:
         body["response_format"] = {"type": "json_object"}
+    org_model_budget.reserve(body,output=True)
     try:
         result = org_memory_budget.send(base + "/chat/completions",body,headers,owner="org_completion",timeout=90)
         return result["choices"][0]["message"]["content"], result.get("usage", {})
@@ -64,14 +66,14 @@ def completion(messages, structured=True, temperature=0):
         k.fail(502, "The configured memory model returned no usable structured result")
 
 
-def chat(instruction, payload):
+def chat(instruction, payload, *, endpoint=None):
     import org_knowledge as k
 
     content, _ = completion(
         [
             {"role": "system", "content": instruction},
             {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
-        ]
+        ], endpoint=endpoint
     )
     try:
         return json.loads(content)
@@ -79,18 +81,19 @@ def chat(instruction, payload):
         k.fail(502, "Model output is not a JSON document")
 
 
-def embedding(text, name):
+def embedding(text, name, *, endpoint=None):
     import org_knowledge as k
     from org_rules import RegistryError
 
-    base = os.environ.get("BRIDGE_MEMORY_MODEL_URL", "").rstrip("/")
+    base, token = endpoint or (os.environ.get("BRIDGE_MEMORY_MODEL_URL", "").rstrip("/"),
+                               os.environ.get("BRIDGE_MEMORY_MODEL_KEY"))
     headers = {"Content-Type": "application/json"}
-    token = os.environ.get("BRIDGE_MEMORY_MODEL_KEY")
     if token:
         headers["Authorization"] = "Bearer " + token
     if not base:
         k.fail(503, "Configure the embedding endpoint with BRIDGE_MEMORY_MODEL_URL")
     data = {"model": name, "input": text}
+    org_model_budget.reserve(data)
     try:
         vec = org_memory_budget.send(base + "/embeddings",data,headers,owner="org_embedding",timeout=45)["data"][0]["embedding"]
     except RegistryError:
@@ -120,6 +123,7 @@ class Corpus:
         self.db, self.key = db, (team, scope)
         self.stale = {r[0] for r in db.execute("SELECT step FROM kn_dirty_steps WHERE team=? AND scope=?", self.key)}
         self.insight_floor=0
+        self.excluded, self.decayed, self.active, self.epoch = set(), set(), {}, 0
 
     def get(self, kind, identity, required=True):
         import org_knowledge as k
@@ -135,7 +139,7 @@ class Corpus:
             k.fail(404, "The memory record is unavailable in this scope")
 
     def all(self, kind):
-        return [
+        values = [
             json.loads(r[0])
             for r in self.db.execute(
                 """SELECT r.body FROM kn_memory_records r WHERE r.team=? AND r.scope=? AND r.kind=?
@@ -144,6 +148,17 @@ class Corpus:
                 (*self.key, kind),
             )
         ]
+
+        if kind in ("raw", "compilation", "insight_id") or kind.startswith("provider_index_"):
+            return [v for v in values if v.get("step") not in self.excluded]
+        if kind == "feedback":
+            return [v for v in values if not (set(v["relevant"]) & self.excluded)
+                    and (not self.excluded or v["relevant"])]
+        return values
+
+    def program(self, kind, default):
+        generation = self.active.get(kind, 0)
+        return self.get(kind, str(generation))["program"] if generation else default
 
     def put(self, kind, identity, doc):
         import org_knowledge as k
@@ -229,8 +244,7 @@ def compile_trace(c, raw, doc, confidence=True):
 def index_current(c, program=None):
     import org_fused_recall
     if program is None:
-        history = c.all("generation")
-        program = history[-1]["program"] if history else evo.BASE
+        program = c.program("generation", evo.BASE)
     rows = org_fused_recall.grounded(c.rows())
     count=max([c.insight_floor]+[int(r["id"][8:]) for r in c.all("insight_id") if r["id"][8:].isdigit()])
     for row in sorted(rows, key=lambda row: row["step"]):
@@ -264,10 +278,10 @@ def recall(c, d):
     rows = org_fused_recall.grounded(c.rows())
     if mode == "provider":
         history = c.all("generation")
-        program = history[-1]["program"] if history else evo.BASE
+        program = c.program("generation", evo.BASE)
         if "generation" in d:
             gen = k.num(d["generation"], 0)
-            if gen > len(history):
+            if gen != c.active.get("generation", 0):
                 k.fail(404, "Memory generation unavailable")
             program = history[gen - 1]["program"] if gen else evo.BASE
         by_id = {r["step"]: r for r in rows}
@@ -280,6 +294,7 @@ def recall(c, d):
         ids = evo.select(program, bank, query)
         rows = [by_id[s] for s in ids if s in by_id]
         packet["provider"] = evo.ident(program)
+    rows.sort(key=lambda row: row["step"] in c.decayed)
     for r in rows:
         for i, insight in enumerate(r["compilation"]["insights"], 1):
             packet["insights"].append(
@@ -317,10 +332,10 @@ def recall(c, d):
         norm = math.sqrt(sum(x * x for x in emb) * sum(y * y for y in rv)) or 1
         return -sum(a * b for a, b in zip(emb, rv)) / norm, r["step"]
 
-    ordered = rows if mode == "provider" else sorted(rows, key=key)[:3]
+    ordered = rows if mode == "provider" else sorted(rows, key=lambda r:(r["step"] in c.decayed,key(r)))[:3]
     if mode != "kinj":
         packet["recommended"] = [
-            {key: r[key] for key in ("step", "task", "outcome")} for r in ordered
+            {**{key: r[key] for key in ("step", "task", "outcome")}, **({"decayed":True} if r["step"] in c.decayed else {})} for r in ordered
         ]
     if d.get("render") is True:
         from org_wikitrace_native import wiki
@@ -378,7 +393,11 @@ def execute(db, team, member, d):
                 },
             },
         )
-    return operate(corpus, op, d)
+    result=operate(corpus, op, d)
+    if op not in READ:
+        from org_intelligence import enforce_quota
+        enforce_quota(db,team)
+    return result
 
 
 def run_scoped(registry, token, external, d, *, direct_identity=None):
@@ -420,9 +439,21 @@ def scoped(registry, token, external, d, *, direct_identity=None):
     op = k.enum(d.get("op"), OPS)
     mode = "read" if op in READ else "write"
 
-    def authorize(db, principal):
+    import org_leases
+    import org_lifecycle as lifecycle
+    leased = token.startswith("lease.")
+    refs = d.get("rules", []) if op == "record" else []
+    submitted = d
+    if op == "record":
+        d = {name:value for name,value in d.items() if name not in ("rules","receipts")}
+
+    def authorize(db, principal, consume=False):
         team, member, role = registry.identity(db, token, principal, direct_identity=direct_identity)
-        if role not in ("member", "reviewer"):
+        if leased:
+            org_leases.authorize(db,token,"knowledge_memory",submitted,consume)
+            if op in ("native_read","recall") and ("generation" in d or "provider" in d):
+                k.fail(403,"Agent must use the approved generation")
+        elif role not in ("member", "reviewer"):
             k.fail(403, "Member credential required")
         k.scope_access(db, team, member, scope, mode)
         return team, member
@@ -432,7 +463,7 @@ def scoped(registry, token, external, d, *, direct_identity=None):
     try:
         scratch.executescript(SCHEMA)
         with registry.transaction() as db:
-            team, member = authorize(db, external)
+            team, member = authorize(db, external, True)
             key = (team, scope)
             freshness.recheck(db,key)
             note_versions={}
@@ -443,7 +474,14 @@ def scoped(registry, token, external, d, *, direct_identity=None):
             insight_floor=db.execute("""SELECT coalesce(max(n),0) FROM (
                 SELECT CAST(substr(id,9) AS INTEGER) n FROM kn_derived_retirement WHERE team=? AND scope=? AND kind='insight_id'
                 UNION ALL SELECT CAST(substr(id,9) AS INTEGER) FROM kn_retired_versions WHERE team=? AND scope=? AND kind='insight_id')""",(*key,*key)).fetchone()[0]
+            excluded = lifecycle.blocked(db,key)
+            decayed={r[0] for r in db.execute("SELECT step FROM memory_state WHERE team=? AND scope=? AND reason='decayed'",key)}
+            epoch = lifecycle.revision(db,key)
+            active = {kind:lifecycle.active(db,key,kind) for kind in ("generation","native_generation")}
+            if leased and op in ("coevo_begin","coevo_finish"):
+                d = {**d, "event":k.enc([org_leases.lookup(db,token)["id"],k.text(d.get("event"))])}
             records = freshness.visible_records(db, key)
+            record_count = db.execute('SELECT count(*) FROM kn_memory_records WHERE team=? AND scope=?',key).fetchone()[0]
             scratch.executemany(
                 "INSERT INTO kn_memory_records VALUES(?,?,?,?,?)", records
             )
@@ -454,6 +492,9 @@ def scoped(registry, token, external, d, *, direct_identity=None):
         ]
         staging = Corpus(scratch, team, scope)
         staging.insight_floor=insight_floor
+        staging.active, staging.epoch, staging.decayed = active, epoch, decayed
+        if op not in ("read","history","corpus_export"):
+            staging.excluded = excluded
         checkpoint = None
         if op in ("evolve", "native_evolve") and "run" in d:
             run = k.text(d["run"])
@@ -469,7 +510,8 @@ def scoped(registry, token, external, d, *, direct_identity=None):
                 "generation" if op == "evolve" else "native_generation", str(base + 1)
             )
         else:
-            result = operate(staging, op, d)
+            with org_model_budget.task(registry,token,scope,op):
+                result = operate(staging, op, d)
             if op in ("evolve", "native_evolve") and "run" in d:
                 staging.put(
                     "evolution_checkpoint", k.enc([op, run, base]), {"input": d}
@@ -483,11 +525,41 @@ def scoped(registry, token, external, d, *, direct_identity=None):
                 if note_versions!=freshness.bind_notes(db,key,d.get("note_sources",[])):
                     k.fail(409,"Source note changed before publication")
             freshness.recheck(db,key)
-            if freshness.clock(db,key) != revision:
+            count = db.execute(
+                "SELECT count(*) FROM kn_memory_records WHERE team=? AND scope=?", key
+            ).fetchone()[0]
+            if leased:
+                org_leases.charge(db,org_leases.lookup(db,token),0,len(k.enc(result).encode()))
+            if count != record_count or freshness.clock(db,key) != revision or lifecycle.revision(db,key) != epoch:
                 k.fail(
                     409,
                     "Memory changed while processing. Retry against the current corpus.",
                 )
+            if op == "record":
+                explicit=list(k.seq(refs,0,32))
+                if "receipts" in submitted:
+                    from org_intelligence import receipt
+                    if not leased: k.fail(403,"Trace receipts require the task credential")
+                    lease=org_leases.lookup(db,token)
+                    for value in k.seq(submitted["receipts"],0,32):
+                        ref=receipt(db,value,*key,member,lease["task"],lease)
+                        if "rule" in ref: explicit.append(ref)
+                        else:
+                            if ref["step"] in excluded: k.fail(409,"Cited memory changed")
+                            deps=db.execute("SELECT rule,version FROM memory_rule_links WHERE team=? AND scope=? AND step=?",(*key,ref["step"]))
+                            explicit.extend(dict(r) for r in deps)
+                owner=db.execute("SELECT member,lease,refs FROM org_trace_owners WHERE team=? AND scope=? AND step=?",(*key,result["step"])).fetchone()
+                principal=org_leases.lookup(db,token)["id"] if leased else None
+                frozen=k.enc(sorted(set(map(k.enc,explicit))))
+                if owner and (member,principal,frozen)!=tuple(owner): k.fail(409,"Trace dependencies or actor changed")
+                if not owner and db.execute("SELECT 1 FROM kn_memory_records WHERE team=? AND scope=? AND kind='raw' AND id=?",(*key,result["step"])).fetchone():
+                    if explicit or leased: k.fail(409,"Trace was previously recorded without this task binding")
+                else:
+                    db.execute("INSERT OR IGNORE INTO org_trace_owners VALUES(?,?,?,?,?,?)",(*key,result["step"],member,principal,frozen))
+                lifecycle.link(db,key,result["step"],explicit)
+                db.execute("INSERT OR IGNORE INTO memory_samples VALUES(?,?,?,unixepoch())",(*key,result["step"]))
+            if op in ("evolve","native_evolve"):
+                lifecycle.candidate(db,key,"generation" if op=="evolve" else "native_generation",result,member)
             for record in scratch.execute(
                     "SELECT * FROM kn_memory_records WHERE rowid>? ORDER BY rowid",
                     (version,),
@@ -496,6 +568,9 @@ def scoped(registry, token, external, d, *, direct_identity=None):
             if op=="record" and note_versions:
                 db.executemany("INSERT OR IGNORE INTO kn_step_files VALUES(?,?,?,?,?)",
                     ((*key,d["step"],s,v) for s,v in note_versions.items()))
+            if mode=="write":
+                from org_intelligence import enforce_quota
+                enforce_quota(db,team)
         return result
     finally:
         scratch.close()
@@ -737,7 +812,7 @@ def operate(c, op, d):
     ]
     if len(cases) < 2:
         k.fail(409, "Record at least two independent retrieval outcomes")
-    parent = generations[-1]["program"] if generations else evo.BASE
+    parent = c.program("generation", evo.BASE)
     # Hold out complete query groups so repeating a query cannot train and validate itself.
     grouped={}
     for case in cases:
@@ -779,9 +854,11 @@ def operate(c, op, d):
         )
     except (ValueError, TypeError):
         k.fail(400, "Invalid provider candidate")
-    baseline=generations[-1].get("fusion",{}).get("weights",org_fused_recall.BASE) if generations else org_fused_recall.BASE
+    active = c.active.get("generation", 0)
+    policy = c.get("generation", str(active)).get("fusion", {}) if active else {}
+    baseline = policy.get("weights", org_fused_recall.BASE)
     run["fusion"]=org_fused_recall.train(c,rows,training,validation,baseline,parent,run["program"],
-                                         generations[-1].get("fusion",{}) if generations else {})
+                                         policy)
     if not run["fusion"]["promoted"]:
         run["program"],run["winner"]=parent,evo.ident(parent)
     index_current(c, run["program"])

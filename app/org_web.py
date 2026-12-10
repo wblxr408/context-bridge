@@ -2,6 +2,9 @@
 
 import argparse
 import json
+from html import escape
+from http.cookies import SimpleCookie, CookieError
+from org_browser_oauth import BrowserOAuth
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import secrets
@@ -9,6 +12,9 @@ import sqlite3
 import time
 from concurrent.futures import ThreadPoolExecutor
 import logging
+import threading
+from urllib.parse import urlsplit, parse_qs
+import org_federation
 
 from org_rules import OrgRegistry, RegistryError, ALL_ACTIONS
 
@@ -23,9 +29,11 @@ class Workbench(BaseHTTPRequestHandler):
         # Request URLs supplied by clients must never enter local logs.
         pass
 
-    def reply(self, status, value, html=False, nonce=None):
+    def reply(self, status, value, html=False, nonce=None, cookies=()):
         body = value.encode("utf-8") if html else json.dumps(value, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
+        for cookie in cookies:
+            self.send_header('Set-Cookie', cookie)
         self.send_header("Content-Type", ("text/html" if html else "application/json") + "; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
@@ -43,9 +51,51 @@ class Workbench(BaseHTTPRequestHandler):
         suffix = "" if port == 80 else f":{port}"
         return self.headers.get_all("Host", []) in ([f"127.0.0.1{suffix}"], [f"localhost{suffix}"])
 
+    def cookie_name(self, kind):
+        return f"cb_{kind}_{self.server.server_port}"
+
+    def cookie_value(self, kind):
+        cookies = SimpleCookie()
+        try:
+            cookies.load(self.headers.get("Cookie", ""))
+        except CookieError:
+            return ""
+        item = cookies.get(self.cookie_name(kind))
+        return item.value if item else ""
+
+    def cookie(self, kind, value, age):
+        site = "Lax" if kind == "flow" else "Strict"
+        return f"{self.cookie_name(kind)}={value}; Path=/; HttpOnly; SameSite={site}; Max-Age={age}"
+
+    def callback_url(self):
+        return "http://" + self.headers["Host"] + "/auth/callback"
+
+    def callback(self):
+        try:
+            session = self.server.oauth.finish(self.cookie_value("flow"),
+                parse_qs(urlsplit(self.path).query, max_num_fields=12), self.callback_url())
+        except (RegistryError, ValueError, sqlite3.Error) as exc:
+            status = exc.status if isinstance(exc, RegistryError) else 400
+            message = str(exc) if isinstance(exc, RegistryError) else "授权回调无效。"
+            return self.reply(status, '<html lang="zh-CN"><meta charset="utf-8"><title>登录未完成</title><h1>登录未完成</h1><p>'
+                              + escape(message) + '</p><a href="/">返回工作台</a></html>', True,
+                              cookies=(self.cookie("flow", "", 0),))
+        self.server.oauth.logout(self.cookie_value("session"))
+        self.send_response(303)
+        self.send_header("Location", "/")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Set-Cookie", self.cookie("session", session, 28800))
+        self.send_header("Set-Cookie", self.cookie("flow", "", 0))
+        self.end_headers()
+
     def do_GET(self):
         if not self.valid_host():
             return self.reply(403, {"error": "当前工作台仅可从本机访问"})
+        if urlsplit(self.path).path == "/auth/callback":
+            return self.callback()
+        if urlsplit(self.path).path == "/events":
+            return self.event_stream()
         route = self.path.split("?", 1)[0]
         if route.startswith("/reconcile/"):
             from vault_reconcile import handle
@@ -67,10 +117,61 @@ class Workbench(BaseHTTPRequestHandler):
                 direct_cfg = {"enabled": True, "actors": actors}
         direct_json = json.dumps(direct_cfg, ensure_ascii=False).replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
         body_class = "is-direct is-authed" if direct_cfg["enabled"] else ""
-        for marker,source in (("{{UI_CSS}}","org_ui.css"),("{{KNOWLEDGE_JS}}","org_knowledge_ui.js"),("{{WORKFLOW_JS}}","org_workflow_ui.js"),("{{VAULT_JS}}","org_vault_ui.js")):
+        for marker,source in (("{{UI_CSS}}","org_ui.css"),("{{KNOWLEDGE_JS}}","org_knowledge_ui.js"),("{{WORKFLOW_JS}}","org_workflow_ui.js"),("{{VAULT_JS}}","org_vault_ui.js"),("{{ENTERPRISE_JS}}","org_enterprise_ui.js")):
             page=page.replace(marker,PAGE.with_name(source).read_text(encoding="utf-8"))
         page=page.replace("{{DIRECT_CONFIG}}", direct_json).replace("{{BODY_CLASS}}", body_class)
         self.reply(200,page.replace("{{NONCE}}",nonce),True,nonce)
+
+    def event_stream(self):
+        auth=self.headers.get_all("Authorization",[])
+        session = self.server.oauth.sessions.get(self.cookie_value("session")) if not auth else None
+        if session:
+            token = session[0]
+        elif len(auth) == 1 and auth[0].startswith("Bearer "):
+            token = auth[0][7:]
+        else:
+            return self.reply(401, {"error":"请登录企业账号。"})
+        scope=parse_qs(urlsplit(self.path).query).get("scope",[""])[0]
+        cursor=self.headers.get("Last-Event-ID","0")
+        if not cursor.isascii() or not cursor.isdecimal() or len(cursor)>18: return self.reply(400,{"error":"Invalid cursor"})
+        if not self.server.stream_slots.acquire(False): return self.reply(429,{"error":"Stream capacity reached"})
+        started=False
+        try:
+            self.connection.settimeout(2)
+            until=time.monotonic()+60
+            after=int(cursor)
+            while time.monotonic()<until:
+                page=self.server.registry.execute(token,"events-page",{"scope":scope,"after":after})
+                if not started:
+                    self.send_response(200)
+                    self.send_header("Content-Type","text/event-stream")
+                    self.send_header("Cache-Control","no-store")
+                    self.end_headers()
+                    self.wfile.write(b": connected\n\n")
+                    self.wfile.flush()
+                    started=True
+                for item in page["events"]:
+                    # Acquire a short transaction at egress; revocation and delivery are serialized.
+                    reg=self.server.registry
+                    from org_access import introspect,require_scope
+                    principal=introspect(token[5:]) if token.startswith("oidc:") else None
+                    with reg.transaction() as db:
+                        team,member,role=reg.identity(db,token,principal)
+                        if role=="agent":
+                            from org_leases import authorize
+                            authorize(db,token,"events-page",{"scope":scope})
+                        require_scope(db,team,member,scope,"read")
+                        after=item["id"]
+                        self.wfile.write(f"id: {after}\ndata: {json.dumps(item)}\n\n".encode())
+                        self.wfile.flush()
+                if not page["events"]: time.sleep(0.25)
+        except RegistryError as exc:
+            if not started: self.reply(exc.status,{"error":str(exc)})
+        except OSError:
+            pass
+        finally:
+            self.close_connection=True
+            self.server.stream_slots.release()
 
     def do_POST(self):
         if not self.valid_host():
@@ -78,7 +179,20 @@ class Workbench(BaseHTTPRequestHandler):
         if self.path.startswith("/reconcile/"):
             from vault_reconcile import handle
             return handle(self)
-        if self.path not in ("/api","/api/memory","/api/attachment"):
+        if self.path=="/federation":
+            auth=self.headers.get_all("Authorization",[])
+            if len(auth)!=1 or not auth[0].startswith("Bearer "): return self.reply(401,{"error":"Peer credential required"})
+            lengths=self.headers.get_all("Content-Length",[])
+            if self.headers.get("Transfer-Encoding") or len(lengths)!=1 or not lengths[0].isascii() or not lengths[0].isdecimal() or len(lengths[0])>4:
+                return self.reply(400,{"error":"Invalid envelope size"})
+            try:
+                d=json.loads(self.rfile.read(int(lengths[0])))
+                if not isinstance(d,dict): raise ValueError
+                result=org_federation.serve(self.server.registry,auth[0][7:],d)
+            except RegistryError as exc: return self.reply(exc.status,{"error":str(exc)})
+            except (ValueError,RecursionError): return self.reply(400,{"error":"Invalid envelope"})
+            return self.reply(200,result)
+        if self.path not in ("/api","/api/memory","/api/attachment","/auth/start","/auth/logout"):
             return self.reply(404, {"error": "未知接口"})
         if self.headers.get_all("Origin", []) != ["http://" + self.headers["Host"]]:
             return self.reply(403, {"error": "请从本机工作台提交"})
@@ -86,20 +200,6 @@ class Workbench(BaseHTTPRequestHandler):
             return self.reply(403, {"error": "请从本机工作台提交"})
         auth = self.headers.get_all("Authorization", [])
         direct_identity = None
-        if len(auth) == 1 and auth[0].startswith("Bearer ") and auth[0][7:]:
-            bearer = auth[0][7:]
-        elif getattr(self.server, "direct", False) and not auth:
-            idx_vals = self.headers.get_all("X-Bridge-Actor-Index", ["0"])
-            if len(idx_vals) != 1 or not idx_vals[0].isascii() or not idx_vals[0].isdecimal() or len(idx_vals[0]) > 4:
-                return self.reply(400, {"error": "本地身份编号无效"})
-            idx = int(idx_vals[0])
-            actors = self.server.registry.list_local_actors()
-            if not actors or idx >= len(actors):
-                return self.reply(401, {"error": "当前账本暂无可用的本地成员"})
-            direct_identity = (actors[idx]["team"], actors[idx]["member"])
-            bearer = ""
-        else:
-            return self.reply(401, {"error": "请输入成员口令"})
         if self.headers.get_content_type() != "application/json":
             return self.reply(415, {"error": "请求必须为 JSON"})
         lengths = self.headers.get_all("Content-Length", [])
@@ -111,6 +211,17 @@ class Workbench(BaseHTTPRequestHandler):
             return self.reply(413, {"error": "请求超过该接口限额"})
         try:
             msg = json.loads(self.rfile.read(length).decode("utf-8"))
+            if self.path == "/auth/start":
+                flow, url = self.server.oauth.start(msg, self.callback_url())
+                return self.reply(200, {"url":url}, cookies=(self.cookie("flow",flow,300),))
+            cookie = self.cookie_value("session")
+            session = self.server.oauth.sessions.get(cookie) if cookie and not auth else None
+            context = self.headers.get("X-Workbench-Context", "")
+            if self.path == "/auth/logout":
+                if session and context != session[1]:
+                    return self.reply(403, {"error":"当前登录账号已切换，请刷新工作台。"})
+                self.server.oauth.logout(cookie)
+                return self.reply(200, {"signed_out":True}, cookies=(self.cookie("session","",0),))
             if (not isinstance(msg, dict) or set(msg) != {"action", "data"}
                     or not isinstance(msg["action"], str) or msg["action"] not in ACTIONS
                     or not isinstance(msg["data"], dict)):
@@ -119,7 +230,29 @@ class Workbench(BaseHTTPRequestHandler):
                 return self.reply(400,{"error":"此接口只接受附件写入"})
             if self.path=="/api/memory" and msg["action"]!="knowledge_memory":
                 return self.reply(400, {"error":"此接口只接受记忆操作"})
-            result = self.server.registry.execute(bearer, msg["action"], msg["data"], direct_identity=direct_identity)
+            if msg["action"] == "enterprise-login":
+                return self.reply(403, {"error":"请使用企业 OAuth 登录。"})
+            if session:
+                if (msg["action"] != "view" or context) and context != session[1]:
+                    return self.reply(403, {"error":"当前登录账号已切换，请刷新工作台。"})
+                credential = session[0]
+            elif len(auth) == 1 and auth[0].startswith("Bearer ") and auth[0][7:]:
+                credential = auth[0][7:]
+            elif not cookie and not context and getattr(self.server, "direct", False) and not auth:
+                idx_vals = self.headers.get_all("X-Bridge-Actor-Index", ["0"])
+                if len(idx_vals) != 1 or not idx_vals[0].isascii() or not idx_vals[0].isdecimal() or len(idx_vals[0]) > 4:
+                    return self.reply(400, {"error": "本地身份编号无效"})
+                idx = int(idx_vals[0])
+                actors = self.server.registry.list_local_actors()
+                if not actors or idx >= len(actors):
+                    return self.reply(401, {"error": "当前账本暂无可用的本地成员"})
+                direct_identity = (actors[idx]["team"], actors[idx]["member"])
+                credential = ""
+            else:
+                return self.reply(401, {"error":"请登录企业账号。"})
+            result = self.server.registry.execute(credential, msg["action"], msg["data"], direct_identity=direct_identity)
+            if session and msg["action"] == "view":
+                result["browser_context"] = session[1]
         except RegistryError as exc:
             return self.reply(exc.status, {"error": str(exc)})
         except (ValueError, UnicodeError, RecursionError):
@@ -144,6 +277,8 @@ class MemoryWorkbenchServer(ThreadingHTTPServer):
         super().server_close()
 
     def service_actions(self):
+        self.maintain_leases()
+
         if time.monotonic()>=self.next_collection:
             from org_memory_freshness import maintain
             self.next_collection=time.monotonic()+60
@@ -161,11 +296,26 @@ class MemoryWorkbenchServer(ThreadingHTTPServer):
                 logging.getLogger(__name__).warning("Deferred memory maintenance: %s",exc)
 
 
+    def maintain_leases(self):
+        if time.monotonic() < self.next_maintenance: return
+        self.next_maintenance=time.monotonic()+30
+        self.oauth.sessions.prune()
+        self.oauth.flows.prune()
+        from org_leases import reclaim
+        with self.registry.transaction() as db:
+            for (team,) in db.execute("SELECT DISTINCT team FROM org_leases WHERE revoked=0").fetchall():
+                reclaim(db,team)
+            db.execute("DELETE FROM org_exposures WHERE expires<=unixepoch()")
+
+
 def make_server(db_path, port=8764, direct=False):
     registry = OrgRegistry(db_path)
     server = MemoryWorkbenchServer(("127.0.0.1", port), Workbench)
     server.registry = registry
     server.direct = bool(direct)
+    server.oauth = BrowserOAuth(registry)
+    server.next_maintenance=time.monotonic()+30
+    server.stream_slots = threading.BoundedSemaphore(16)
     return server
 
 

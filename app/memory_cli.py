@@ -101,6 +101,10 @@ def main():
     try:
         if args.action=='hook':
             payload=json.load(sys.stdin)
+            import os
+            if os.environ.get("BRIDGE_ORG_DB") and payload.get("hook_event_name") in ("Stop","TaskCompleted"):
+                from org_mcp import Task
+                Task().complete(payload)
             result=hook_context(memory,payload)
         elif args.action=='recall':result=memory.recall(args.query,scope=args.scope)
         elif args.action=='reflect':

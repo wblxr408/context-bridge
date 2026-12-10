@@ -336,11 +336,7 @@ def execute(c, op, d):
     import org_knowledge as k
 
     history = c.all("native_generation")
-    parent = (
-        history[-1]["program"]
-        if history
-        else {"provider": k.enum(d.get("provider", "agent_kb"), PROVIDERS)}
-    )
+    parent = c.program("native_generation", {"provider": k.enum(os.environ.get("BRIDGE_ORG_BASE_PROVIDER","agent_kb"), PROVIDERS)})
     if op == "native_catalog":
         return {
             "providers": list(PROVIDERS),
@@ -354,12 +350,12 @@ def execute(c, op, d):
     if op in ("native_read", "native_write", "native_tool"):
         if "generation" in d:
             gen = k.num(d["generation"])
-            if gen > len(history):
+            if gen != c.active.get("native_generation", 0):
                 k.fail(404, "Native generation unavailable")
             parent = history[gen - 1]["program"]
         if "provider" in d:
             parent = {"provider": k.enum(d["provider"], PROVIDERS)}
-        key = "native_bank_" + evo.ident(parent)
+        key = "native_bank_" + evo.ident(parent) + (f"_r{c.epoch}" if c.epoch else "")
         request_id = None
         if op == "native_write" and "query" in d:
             request_id = k.text(d.get("event"))
@@ -476,6 +472,7 @@ def execute(c, op, d):
         {
             "generation": generation + 1,
             "parent": evo.ident(parent),
+            "baseline": parent,
             "winner": winner,
             "diagnosis": diagnosis,
             "program": programs[winner],
@@ -484,5 +481,6 @@ def execute(c, op, d):
             "failures": failures,
             "finalists": finalists,
             "evaluation_events": [case["event"] for case in cases],
+            "holdout": completed,
         },
     )

@@ -11,6 +11,7 @@ ROOT=Path(__file__).resolve().parents[2]
 sys.path.insert(0,str(ROOT/'app'))
 from org_rules import OrgRegistry
 from org_web import make_server
+from workbench_keycloak import realm, login
 
 def run(screenshot=None):
     with tempfile.TemporaryDirectory() as td, sync_playwright() as pw:
@@ -31,7 +32,7 @@ def run(screenshot=None):
         thread=threading.Thread(target=server.serve_forever,daemon=True)
         thread.start()
         try:
-            with pw.chromium.launch(headless=True,channel=os.getenv("BRIDGE_BROWSER_CHANNEL")) as browser:
+            with realm(server, '归档组', ['乙']) as people, pw.chromium.launch(headless=True,channel=os.getenv("BRIDGE_BROWSER_CHANNEL")) as browser:
                 page=browser.new_page(viewport={'width':1260,'height':860},locale='zh-CN')
                 page.set_default_timeout(7000)
                 page.goto(f'http://127.0.0.1:{server.server_port}/')
@@ -40,8 +41,7 @@ def run(screenshot=None):
                 def saved(name):
                     button(name).click()
                     expect(page.get_by_role('status')).to_contain_text('已保存')
-                page.get_by_label('成员口令').fill(b)
-                button('进入工作台').click()
+                login(page, page.url, '归档组', people['乙'])
                 expect(page.get_by_role('heading',name='规则版本',exact=True)).to_be_visible()
                 target=button('成果与派生')
                 expect(target,'成员必须能登记没有直接用规则的下游交付并追到其上游').to_be_visible()

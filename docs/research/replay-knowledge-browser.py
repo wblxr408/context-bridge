@@ -4,15 +4,16 @@ import argparse,json,os,sys,tempfile,threading
 from playwright.sync_api import expect,sync_playwright
 ROOT=Path(__file__).resolve().parents[2];sys.path.insert(0,str(ROOT/'app'))
 from org_web import make_server
+from workbench_keycloak import realm, login
 def run():
     with tempfile.TemporaryDirectory() as d,sync_playwright() as pw:
-        server=make_server(Path(d)/'demo.db',0);member=server.registry.enroll('采购研究小组','提案成员')['token']
+        server=make_server(Path(d)/'demo.db',0);server.registry.enroll('采购研究小组','提案成员')
         thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
         try:
-            with pw.chromium.launch(headless=True,executable_path=os.getenv('BRIDGE_BROWSER_BINARY')) as browser:
+            with realm(server, '采购研究小组', ['提案成员']) as people, pw.chromium.launch(headless=True,executable_path=os.getenv('BRIDGE_BROWSER_BINARY')) as browser:
                 page=browser.new_page(viewport={'width':1450,'height':1100},locale='zh-CN')
                 page.set_default_timeout(10000);page.goto(f'http://127.0.0.1:{server.server_port}/')
-                page.get_by_label('成员口令').fill(member);page.get_by_role('button',name='进入工作台',exact=True).click()
+                login(page, page.url, '采购研究小组', people['提案成员'])
                 page.get_by_role('button',name='提案与依据',exact=True).click()
                 expect(page.get_by_role('heading',name='案例、依据与规则判定')).to_be_visible()
                 select=page.get_by_label('知识操作');scope=page.get_by_label('知识项目范围');scope.fill('采购研究')

@@ -220,8 +220,8 @@ def recall(c, d):
     if limit > 32:
         k.fail(400, "Recall limit exceeds 32")
     rows = grounded(c.rows())
-    history = c.all("generation")
-    head = history[-1] if history else {}
+    generation = c.active.get("generation", 0)
+    head = c.get("generation", str(generation)) if generation else {}
     policy = head.get("fusion", {})
     signals, mode = channels(
         rows,
@@ -230,7 +230,8 @@ def recall(c, d):
         policy.get("graph_utilities", {}),
         examples=policy.get("native_examples", []),
     )
-    ids = rank(signals, head.get("fusion", {}).get("weights", BASE))[:limit]
+    ids = rank(signals, policy.get("weights", BASE))
+    ids = sorted(ids, key=lambda step: step in c.decayed)[:limit]
     by_id = {r["step"]: r for r in rows}
     selected = [by_id[i] for i in ids]
     packet = {

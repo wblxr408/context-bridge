@@ -130,6 +130,9 @@ def add_source(db,t,m,p):
                 VALUES(?,?,?,?,?,?,'open')""",(t,s,key,first,second,when)).rowcount
         db.execute('INSERT INTO kn_claims VALUES(?,?,?,?,?,?)',(t,s,sid,key,val,quote))
         db.execute('INSERT INTO kn_claim_details VALUES(?,?,?,?,?,?)',(t,s,sid,key,kind,unit))
+    if added:
+        from org_federation import signal
+        signal(db,t,s,'conflict')
     ev=audit(db,t,m,'knowledge_sources',detail=enc({'scope':s,'source':sid,'conflicts':added}))
     db.execute('INSERT INTO org_event_scopes VALUES(?,?)',(ev,s))
     return {'source_id':sid,'new':True,'claims':len(assertions),'conflicts_created':added}
@@ -151,6 +154,8 @@ def dispose_conflict(db,t,m,role,p):
     closed=now()
     db.execute('UPDATE kn_conflicts SET status=?,resolver=?,note=?,resolved_at=?,linked_rule=?,linked_version=?,effective_at=? WHERE id=?',
                (disposition,m,reason,closed,rule,version,effective,f['id']))
+    from org_federation import signal
+    signal(db,t,f['scope'],'conflict',rule,version)
     ev=audit(db,t,m,'knowledge_conflict',rule,version,enc({'id':f['id'],'disposition':disposition}))
     db.execute('INSERT INTO org_event_scopes VALUES(?,?)',(ev,f['scope']))
     return {'id':f['id'],'disposition':disposition,'effective_at':effective,

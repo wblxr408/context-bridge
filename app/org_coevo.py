@@ -21,14 +21,26 @@ def run(c, op, d):
     except ImportError:
         k.fail(503, "Install the ContextRail revision pinned in requirements.txt")
     from org_memory_runtime import chat, embedding
+    route_url = os.getenv("CONTEXTRAIL_COEVO_MODEL_URL", "").rstrip("/")
+    route_key = os.getenv("CONTEXTRAIL_COEVO_KEY")
     def model(role,prompt,payload):
         if os.environ.get("BRIDGE_MEMORY_MODEL") and os.environ.get("BRIDGE_MEMORY_MODEL_URL"):
             return chat(prompt,payload)
+        name = os.getenv("CONTEXTRAIL_COEVO_" + role + "_MODEL") or os.getenv("CONTEXTRAIL_COEVO_MODEL")
+        if route_url and name:
+            return chat(prompt,payload,endpoint=(route_url,name,route_key))
         return None
-    model_name=os.environ.get("BRIDGE_MEMORY_EMBEDDING_MODEL")
+    def embed(text):
+        name = os.getenv("BRIDGE_MEMORY_EMBEDDING_MODEL")
+        if name and os.getenv("BRIDGE_MEMORY_MODEL_URL"):
+            return embedding(text,name)
+        name = os.getenv("CONTEXTRAIL_COEVO_EMBEDDING_MODEL")
+        if route_url and name:
+            return embedding(text,name,endpoint=(route_url,route_key))
+        return rt.offline_embed(text)
     if not hasattr(rt,"inference_backend"):
         k.fail(503,"Install the ContextRail shared inference adapter before running CoEvo")
-    with rt.inference_backend(model,lambda s: embedding(s,model_name) if model_name else rt.offline_embed(s)):
+    with rt.inference_backend(model,embed):
         return _run(c,op,d,alg,rt,k)
 
 
@@ -36,6 +48,9 @@ def _run(c,op,d,alg,rt,k):
     history = c.all("coevo_state")
     g = history[-1]["graph"] if history else alg.empty()
     generation = len(history)
+    if c.excluded:
+        g["nodes"] = {i:v for i,v in g["nodes"].items() if i not in c.excluded}
+        g["edges"] = [edge for edge in g["edges"] if not c.excluded.intersection(edge[:2])]
 
     def save():
         c.put("coevo_state", str(generation + 1), {"graph": g})
@@ -45,6 +60,8 @@ def _run(c,op,d,alg,rt,k):
     pending = (
         last if last and c.get("coevo_close", last["event"], False) is None else None
     )
+    if pending and op in {"coevo_finish", "coevo_begin"} and any(h["id"] in c.excluded for h in pending["hits"]):
+        k.fail(409,"Exposed memory changed; cancel this interaction")
     if op in {"coevo_finish", "coevo_begin", "coevo_cancel"}:
         event = k.text(d.get("event"))
         closed = c.get("coevo_close", event, False)
@@ -129,6 +146,7 @@ def _run(c,op,d,alg,rt,k):
         return {"phase": "router", "steps": len(g["nodes"])}
     if not pending or pending["event"] != event:
         k.fail(409, "Begin this interaction before recording the outcome")
+    if d.get("step") in c.excluded: k.fail(409,"Stale trace cannot reinforce a route")
     raw = c.get("raw", k.text(d.get("step")))
     if raw["step"] in c.stale or not raw.get("task_case"):
         k.fail(409,"This task cannot provide a current terminal observation")
@@ -172,7 +190,8 @@ def _run(c,op,d,alg,rt,k):
         )
         alg.insert(g, step, meta, q=q, content=content, trajectory=trajectory)
         alg.link(g, step, rt.time_links(g, step, d.get("previous")), {"time"})
-        rt.refresh(g, d.get("repairs"))
+        if not current.get():
+            rt.refresh(g, d.get("repairs"))
     save()
     c.put("coevo_close", event, {"input": d, "result": result})
     return result
