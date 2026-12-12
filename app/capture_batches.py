@@ -252,28 +252,50 @@ def publish(service, batch):
     return False
 
 
+def _replace_cancelled(db, batch, active):
+    """Retire the frozen request, preserving its journal and all prior receipts."""
+    now = time.time()
+    db.execute("UPDATE memory_capture_batches SET state='cancelled',updated=? WHERE id=?", (now, batch['id']))
+    if not active:return None
+    identity = 'capture-' + uuid4().hex
+    request = json.loads(batch['request'])
+    selected = {e['id'] for e in active}
+    request['batch'] = [e for e in request['batch'] if e['id'] in selected]
+    request['_gateway_operation_id'] = identity
+    db.execute('INSERT INTO memory_capture_batches(id,request,entries,routing,contract,estimate,policy,state,created,updated) '
+               "VALUES(?,?,?,?,?,?,?,'prepared',?,?)", (identity, encoded(request), encoded(active), batch['routing'],
+               batch['contract'], batch_estimate(request), batch['policy'], now, now))
+    db.executemany("UPDATE memory_capture_batch_members SET batch_id=? WHERE batch_id=? AND job_id=?",
+                   [(identity, batch['id'], jid) for jid in selected])
+    return db.execute('SELECT * FROM memory_capture_batches WHERE id=?', (identity,)).fetchone()
+
+
 def execute(service, batch):
     if batch['state'] == 'returned':return publish(service, batch)
     if batch['state'] != 'prepared':return False
     db = service.store.db
-    entries = json.loads(batch['entries'])
     with db:
         db.execute('BEGIN IMMEDIATE')
+        batch = db.execute("SELECT * FROM memory_capture_batches WHERE id=? AND state='prepared'", (batch['id'],)).fetchone()
+        if batch is None:return False
+        entries = json.loads(batch['entries'])
         active = cancel_members(db, entries)
-        if not active:
-            db.execute("UPDATE memory_capture_batches SET state='cancelled',updated=? WHERE id=?", (time.time(), batch['id']))
-    if not active:return False
-    try:
-        call = reserve_call(db, service.config, estimate=batch['estimate'], operation_id=batch['id'],
-                            owner=encoded([e['id'] for e in entries]))
-    except BudgetExceeded:
-        transition(service, batch, 'prepared', job_state='retry', error='model_budget_exhausted', delay=300)
-        return False
-    with db:
+        if len(active) != len(entries):
+            batch = _replace_cancelled(db, batch, active)
+        if not active:return False
+        try:
+            call = reserve_call(db, service.config, estimate=batch['estimate'], operation_id=batch['id'],
+                                owner=encoded([e['id'] for e in active]), join_transaction=True)
+        except BudgetExceeded:
+            db.execute("UPDATE memory_capture_batches SET error='model_budget_exhausted',updated=? WHERE id=?",
+                       (time.time(),batch['id']))
+            db.executemany("UPDATE jobs SET state='retry',available=?,error='model_budget_exhausted' WHERE id=?",
+                           [(time.time()+300,e['id']) for e in active])
+            return False
         db.execute("UPDATE memory_capture_batches SET state='dispatching',call_id=?,updated=? WHERE id=?",
                    (call, time.time(), batch['id']))
         db.execute("UPDATE memory_call_ledger SET phase='dispatching' WHERE call_id=?", (call,))
-        for entry in entries:
+        for entry in active:
             db.execute("UPDATE jobs SET state='processing',attempts=attempts+1 WHERE id=? AND state!='cancelled'", (entry['id'],))
     try:
         from listener import judge

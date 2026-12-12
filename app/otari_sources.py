@@ -73,7 +73,7 @@ def extract_html_text(raw):
     return '\n\n'.join(parser.parts)
 
 
-def fetch_public_source(url):
+def fetch_public_source(url,*,start=0,revision=None):
     """Pin a public address; no redirects, proxy, credentials or cookies."""
     try:
         parsed = urlsplit(url)
@@ -105,7 +105,12 @@ def fetch_public_source(url):
                 text = extract_html_text(text)
             if not text.strip():
                 raise SourceError('Source has no readable text')
-            return {'url': url, 'title': host + (parsed.path or '/'), 'text': text[:60000]}
+            from otari_evidence import bounded_document
+            current=response.getheader('ETag') or response.getheader('Last-Modified')
+            if (start and not revision) or (revision is not None and current!=revision):
+                raise SourceError('Continuation requires the original web revision')
+            return {'url':url, 'title':host + (parsed.path or '/'),
+                    **bounded_document(text,url,revision=current,start=start)}
         finally:
             connection.close()
     except (OSError, http.client.HTTPException, ValueError) as exc:

@@ -93,7 +93,7 @@ window.mountOrgKnowledge = function mountOrgKnowledge(container, act) {
       field("amends", "可选：修订哪一份未发布提案"), field("reason", "修订理由"), field("advanced", "可选：完整案例、证据和政策对象（JSON，覆盖上面简单示例）", "", "area")]],
     object: ["提交针对冻结版本的异议", [rule, ver, source, quote, field("note", "异议理由", "", "area")]],
     decide: ["审核人决定如何处理异议", [field("objection_id", "异议编号", "", "number"), field("disposition", "决定（incorporate 纳入修订 / dismiss 驳回）", "incorporate"), field("reason", "决定依据", "", "area")]],
-    publish: ["审核后发布冻结版本", [rule, ver, field("review_policy", "追溯模式（historical 或 future_only）", "historical")]],
+    publish: ["审核后发布冻结版本", [rule, ver, field("review_policy", "追溯模式（historical 或 future_only）", "historical"), field("reason", "接受案例差异的理由（原本正确的案例变为错误时必填）", "", "area")]],
     conflict: ["人工核实来源冲突", [field("id", "候选编号", "", "number"), field("disposition", "处置（different_period / contradiction / not_conflict / insufficient）", "different_period"), field("note", "依据和结论", "", "area"), field("rule", "可选：已生效的关联规则"), field("version", "与规则同时填写的版本")]],
     policy_diff: ["比较两版政策的案例判定", [rule, field("old", "旧版", "1", "number"), field("new", "新版", "2", "number"), field("cases", "可选：独立留出案例 JSON 数组", "", "area")]],
     evaluate: ["按当前版本判定并登记决定", [rule, ver, field("facts", "业务属性 JSON（不填个人资料）", '{"operation":"submit"}', "area"), field("engine", "判定器（builtin / opa，后者需主机已配置）", "builtin")]],

@@ -110,7 +110,7 @@ def _legacy_candidates(db, payload, source, legacy_ids):
 
 
 def admit_event(db, event, payload, source, *, legacy_ids=(), state='queued', available=None,
-                container=False, normalize_workspace=workspace_key):
+                container=False, normalize_workspace=workspace_key, legacy_candidates=None):
     if not db.in_transaction:
         raise ValueError('Source event admission requires the caller transaction')
     processed = sanitize_capture(payload, 'memory')
@@ -127,7 +127,9 @@ def admit_event(db, event, payload, source, *, legacy_ids=(), state='queued', av
             return record_conflict(db, event, content, source, offset, 'content_changed', existing['content'])
         return {'outcome': 'duplicate', 'event_id': event['id'], 'job_id': existing['job_id']}
 
-    candidates = [] if container else _legacy_candidates(db, payload, source, legacy_ids)
+    candidates = [] if container else legacy_candidates
+    if candidates is None:
+        candidates = _legacy_candidates(db, payload, source, legacy_ids)
     compatible = []
     for row, old in candidates:
         if workspace_key(normalize_workspace(old.get('cwd', ''))) != workspace:

@@ -5,13 +5,19 @@ import subprocess
 import time
 from canonical import canonical_path
 from capture_sanitizer import sanitize_capture, require_safe_identity
-from event_identity import source_identity, admit_event, record_conflict, semantic_content
+from event_identity import source_identity, admit_event, record_conflict, semantic_content, workspace_key
 from capture_policy import claim_owner, receipt
 from learning_origin import project_candidate
 from capture_rules import load_policy,decide
 
+class SourceRevisionConflict(ValueError):
+    def __init__(self, event_id, reason):
+        super().__init__('Source revision conflicts with its existing capture; inspect source event diagnostics')
+        self.event_id=event_id
+        self.reason=reason
+
+
 def enqueue(store,source,scope,event_key,content,occurred_at,kind):
-    from listener import digest
     require_safe_identity(str(source));require_safe_identity(str(scope));require_safe_identity(event_key)
     policy=load_policy(str(scope))
     disposition=decide(policy,'tool','tool.call',{'tool':'Read','arguments':{'file_path':str(source)}},str(scope)) if kind=='document' else {'mode':'metadata_only' if policy['invalid'] else policy['default_mode'],'reason':'invalid_policy' if policy['invalid'] else 'explicit_git_import'}
@@ -38,14 +44,16 @@ def enqueue(store,source,scope,event_key,content,occurred_at,kind):
         owner=claim_owner(store.db,str(scope),kind,'explicit-import',domain='import')
         # Older versions had only part IDs. A shorter replay must not silently
         # orphan the already-bound tail when creating the new container mapping.
-        old_positions=set()
-        for row in store.db.execute('SELECT payload FROM jobs WHERE source=?',(str(source),)):
-            try:old=json.loads(row[0])
+        # Imported legacy identities require this exact source, scope, revision and part.
+        # Index existing parts once, before admitting any new parts in this transaction.
+        legacy={}
+        for row in store.db.execute('SELECT id,payload FROM jobs WHERE source=?',(str(source),)):
+            try:old=json.loads(row['payload'])
             except ValueError:continue
             if isinstance(old,dict) and old.get('kind')==kind and old.get('marker')==event_key and store.event_workspace(old.get('cwd'))==store.event_workspace(str(scope)):
                 position=old.get('offset')
-                if type(position) is int:old_positions.add(position)
-        if old_positions and old_positions!=set(range(len(pieces))):conflict='legacy_part_set_changed'
+                if type(position) is int:legacy.setdefault(position,[]).append((row,old))
+        if legacy and set(legacy)!=set(range(len(pieces))):conflict='legacy_part_set_changed'
         if not conflict:
             admitted=admit_event(store.db,root,source_payload,str(source),container=True)
             if admitted['outcome']=='identity_conflict':conflict=admitted['reason']
@@ -53,7 +61,7 @@ def enqueue(store,source,scope,event_key,content,occurred_at,kind):
             for i,text in enumerate(pieces):
                 payload={**source_payload,'final':text,'offset':i}
                 event=source_identity('import/'+kind,store.event_workspace(str(scope)),'explicit-import',event_key,str(source),i,part=i,imported=True)
-                admitted=admit_event(store.db,event,payload,str(source),legacy_ids=(digest('import:'+kind+':'+event_key+':'+str(i)),),normalize_workspace=store.event_workspace)
+                admitted=admit_event(store.db,event,payload,str(source),legacy_candidates=legacy.get(i,()),normalize_workspace=store.event_workspace)
                 if admitted['outcome']=='identity_conflict':conflict=admitted['reason'];break
                 count+=int(admitted['outcome']=='inserted')
         if not conflict:
@@ -63,8 +71,66 @@ def enqueue(store,source,scope,event_key,content,occurred_at,kind):
             previous=store.db.execute('SELECT content FROM source_events WHERE id=?',(root['id'],)).fetchone()
             record_conflict(store.db,root,semantic_content(source_payload,store.event_workspace(str(scope))),str(source),0,conflict,previous[0] if previous else None)
         store.db.execute('RELEASE source_import')
-    if conflict:raise ValueError('Source revision conflicts with its existing capture; inspect source event diagnostics')
+    if conflict:raise SourceRevisionConflict(root['id'],conflict)
     return count
+
+def import_sources(store, workspace, *, limit=20, offset=0, source=None):
+    """Read exact historical revisions without granting current-knowledge status."""
+    if not isinstance(workspace,str) or not workspace.strip() or type(limit) is not int or not 1<=limit<=100 or type(offset) is not int or offset<0:
+        raise ValueError('Source review requires a workspace and bounded page')
+    require_safe_identity(workspace)
+    db=store.db
+    db.create_function('import_scope',1,workspace_key)
+    where="""json_extract(payload,'$.kind') IN ('document','git')
+             AND import_scope(json_extract(payload,'$.cwd'))=?"""
+    args=[workspace_key(workspace)]
+    if source is not None:
+        require_safe_identity(source)
+        where+=' AND source=?'
+        args.append(source)
+    rows=db.execute('SELECT id,source,payload,state,result FROM jobs WHERE '+where+
+                    ' ORDER BY created,rowid LIMIT ? OFFSET ?',(*args,limit+1,offset))
+    entries=[]
+    for row in rows:
+        if len(entries)==limit:break
+        p=json.loads(row['payload'])
+        entry={'id':row['id'],'source':row['source'],'kind':p['kind'],'revision':p['marker'],
+               'part':p['offset'],'content':p['final'],'state':row['state']}
+        if row['state'] in {'reviewed_reference','review_rejected'} and row['result']:
+            entry['review']=json.loads(row['result'])
+        entries.append(entry)
+    else:
+        return {'entries':entries,'next_offset':None}
+    return {'entries':entries,'next_offset':offset+limit}
+
+
+def review_imports(store, workspace, ids, decision, reason):
+    if not isinstance(workspace,str) or not workspace.strip() or not isinstance(ids,list) or not 1<=len(ids)<=100:
+        raise ValueError('An exact workspace and selected source parts are required')
+    if decision not in ('reference','rejected') or not isinstance(reason,str) or not reason.strip():
+        raise ValueError('An independent disposition and its evidence are required')
+    require_safe_identity(workspace)
+    for identity in ids:require_safe_identity(identity)
+    reason=sanitize_capture(reason,'lifecycle').value[:1000]
+    state='reviewed_reference' if decision=='reference' else 'review_rejected'
+    db=store.db
+    with db:
+        db.execute('BEGIN IMMEDIATE')
+        for jid in dict.fromkeys(ids):
+            row=db.execute('SELECT payload,state FROM jobs WHERE id=?',(jid,)).fetchone()
+            p=json.loads(row['payload']) if row else {}
+            if (p.get('kind') not in ('document','git') or workspace_key(p.get('cwd'))!=workspace_key(workspace)
+                    or row['state'] not in {'import_review_required','queued','filtered'}
+                    or db.execute('SELECT 1 FROM memory_capture_batch_members WHERE job_id=?',(jid,)).fetchone()):
+                raise ValueError('Review must bind an outstanding historical source in this workspace')
+            review={'decision':decision,'reason':reason,'revision':p['marker'],'part':p['offset'],
+                    'source':p['source'],'reviewed_at':time.time(),'grants_current_authority':False}
+            db.execute('UPDATE jobs SET state=?,result=?,error=NULL WHERE id=?',
+                       (state,json.dumps(review,ensure_ascii=False),jid))
+            db.execute('INSERT INTO job_actions(job_id,action,prior_state,reason,at) VALUES(?,?,?,?,?)',
+                       (jid,state,row['state'],reason,review['reviewed_at']))
+    return {'state':state,'reviewed':list(dict.fromkeys(ids))}
+
 
 def import_document(store,path,scope):
     path=canonical_path(path);scope=canonical_path(scope)

@@ -29,16 +29,24 @@ def main_aliases(vault,database=None):
 def target_identity(value):
     return str(value).replace('\\','/').removeprefix('memory://').removeprefix('local/').removeprefix('main/').strip('/').removesuffix('.md').casefold()
 
-def target_aliases(vault):
+def target_aliases(vault, wanted=None):
     aliases={}
     try:
         db=sqlite3.connect(default_database().resolve().as_uri()+'?mode=ro',uri=True,timeout=2)
         try:
-            for path,title,file,permalink,external in db.execute('SELECT p.path,e.title,e.file_path,e.permalink,e.external_id FROM entity e JOIN project p ON p.id=e.project_id WHERE p.is_active=1'):
-                if canonical_path(path)!=canonical_path(vault):continue
-                canonical=target_identity(file)
-                for value in (title,file,permalink,external):
-                    if value:aliases.setdefault(target_identity(value),set()).add(canonical)
+            root=canonical_path(vault)
+            sql='SELECT title,file_path,permalink,external_id FROM entity WHERE project_id=?'
+            if wanted is not None:
+                db.create_function('selected_alias',1,lambda value: int(value is not None and target_identity(value) in wanted))
+                sql+=' AND (selected_alias(title) OR selected_alias(file_path) OR selected_alias(permalink) OR selected_alias(external_id))'
+            for project,path in db.execute('SELECT id,path FROM project WHERE is_active=1'):
+                try:
+                    if canonical_path(path)!=root:continue
+                except OSError:continue
+                for title,file,permalink,external in db.execute(sql,(project,)):
+                    canonical=target_identity(file)
+                    for value in (title,file,permalink,external):
+                        if value:aliases.setdefault(target_identity(value),set()).add(canonical)
         finally:db.close()
     except (OSError,sqlite3.Error):pass
     return aliases

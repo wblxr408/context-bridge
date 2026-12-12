@@ -84,7 +84,8 @@ def page(memory,name,query,scope,identity,*,refresh=False,generator=None,history
         authority=rule_inputs(memory.state,previous['citations'])
         sources_current=sources_current and not authority["blocked"] and previous.get('rule_bindings',[])==authority["rules"]
         if not sources_current:
-            with db:db.execute("UPDATE memory_page_current SET invalid_reason=coalesce(invalid_reason,'source_changed') WHERE name=?",(identity,))
+            with db:db.execute("UPDATE memory_page_current SET invalid_reason=coalesce(invalid_reason,'source_changed') WHERE name=? AND version=?",
+                               (identity,current['version']))
     inputs = scoped_inputs(memory, scope)
     generation=memory._generation()
     input_change = previous and (previous['scoped_inputs'] != inputs if 'scoped_inputs' in previous
@@ -144,7 +145,9 @@ def page(memory,name,query,scope,identity,*,refresh=False,generator=None,history
                      'validation':getattr(exc,'report',None),'reflection_attempt':reflection}
             with db:
                 db.execute('INSERT INTO memory_page_attempts VALUES(?,?,?,?,?,?)',(attempt,identity,'rejected',json.dumps(candidate,ensure_ascii=False),json.dumps(failure,ensure_ascii=False),datetime.now(timezone.utc).isoformat()))
-                db.execute('UPDATE memory_page_current SET invalid_reason=? WHERE name=?',(failure['kind'],identity))
+                if current and failure['kind']!='page_changed_during_generation':
+                    db.execute('UPDATE memory_page_current SET invalid_reason=? WHERE name=? AND version=?',
+                               (failure['kind'],identity,current['version']))
             stale=True
         if failure:
             return {'name':name,'query':query,'scope':scope or 'global','status':'refresh_rejected','stale':True,'content':None,

@@ -2,11 +2,15 @@
 import json
 import time
 import threading
+from contextlib import nullcontext
 
 _lock=threading.Lock()
 
 class BudgetExceeded(RuntimeError):
     pass
+
+class UnconfirmedReservation(BudgetExceeded):
+    kind = 'reconciliation_required'
 
 def gateway_call_history(db, limit=100):
     """Gateway records exposed to the competition workbench."""
@@ -43,16 +47,20 @@ def _not_inferred(error):
             getattr(error, 'kind', None) in {'authentication', 'budget_exceeded', 'permission_denied', 'rate_limited'})
 
 
-def settle_call(db, call, usage=None, error=None):
+def settle_call(db, call, usage=None, error=None, *, join_transaction=False):
     """Reconcile one reservation; incomplete usage remains unknown, including after errors."""
     if call is None:
         return
+    if usage is None:
+        usage = getattr(error, 'usage', None)
     usage = usage if isinstance(usage, dict) else {}
     incoming, outgoing = usage.get('input_tokens'), usage.get('output_tokens')
     known = all(isinstance(n, int) and not isinstance(n, bool) and n >= 0 for n in (incoming, outgoing))
     metadata = usage.get('otari') or getattr(error, 'metadata', None)
-    with db:
-        db.execute('BEGIN IMMEDIATE')
+    if join_transaction and not db.in_transaction:
+        raise ValueError('Settlement requires the owning transaction')
+    with nullcontext() if join_transaction else db:
+        if not join_transaction:db.execute('BEGIN IMMEDIATE')
         _tables(db)
         prior = db.execute('SELECT c.tokens,l.phase,l.actual FROM calls c LEFT JOIN memory_call_ledger l '
                            'ON l.call_id=c.id WHERE c.id=?', (call,)).fetchone()
@@ -104,19 +112,40 @@ def _recent(db,now):
                       "WHERE c.started>? AND coalesce(l.phase,'legacy')!='released' ORDER BY c.started",(now-86400,)).fetchall()
 
 
-def reserve_call(db,config,estimate=None,operation_id=None,*,owner=None):
+def _release_legacy_refusal(db,call_id,operation_id):
+    """Only the old Otari transport's unambiguous HTTP rejections qualify."""
+    _gateway_table(db)
+    row=db.execute("SELECT metadata FROM memory_gateway_calls WHERE call_id=? AND state='failed'",
+                   (call_id,)).fetchone()
+    receipt=json.loads(row[0]) if row else {}
+    # The legacy adapter produced these kinds only on the specific status.
+    # budget_exceeded could also mean an ambiguous 5xx response.
+    codes={'authentication':401,'permission_denied':403,'rate_limited':429}
+    code=codes.get(receipt.get('error_kind'))
+    if (not code or receipt.get('operation_id')!=operation_id or receipt.get('status',code)!=code
+            or any(receipt.get(key) is not None for key in ('cost_usd','input_tokens','output_tokens'))):
+        raise UnconfirmedReservation('Legacy operation needs reconciliation before dispatch')
+    db.execute("INSERT INTO memory_call_ledger VALUES(?,NULL,'released',NULL,0,?)",
+               (call_id,'legacy_http_refusal_'+str(code)))
+
+
+def reserve_call(db,config,estimate=None,operation_id=None,*,owner=None,join_transaction=False):
     now=time.time()
     reserve=max(config.get('reserve_tokens_per_call',12000),estimate or 0)
-    with db:
-        db.execute('BEGIN IMMEDIATE')
+    if join_transaction and not db.in_transaction:
+        raise ValueError('A reservation requires an active caller transaction')
+    with nullcontext() if join_transaction else db:
+        if not join_transaction:db.execute('BEGIN IMMEDIATE')
         _tables(db)
-        prior = db.execute('SELECT c.id,l.phase FROM memory_model_operations o JOIN calls c ON c.id=o.call_id '
+        prior = db.execute('SELECT c.id,l.phase,c.tokens,l.call_id FROM memory_model_operations o JOIN calls c ON c.id=o.call_id '
                            'LEFT JOIN memory_call_ledger l ON l.call_id=c.id WHERE o.operation_id=?',
                            (operation_id,)).fetchone() if operation_id else None
         # An ambiguous dispatch already owns its reservation, even if the task
         # journal was interrupted before storing call_id. Both bindings commit
         # in this transaction rather than relying on an in-memory assignment.
-        if prior and prior[1] != 'released':
+        if prior and prior[3] is None and prior[2]==0 and operation_id.startswith('bridge-'):
+            _release_legacy_refusal(db,prior[0],operation_id)
+        elif prior and prior[1] != 'released':
             return prior[0]
         if not _capacity(_recent(db,now),now,reserve,config,owner):
             raise BudgetExceeded('Existing shared memory model budget exhausted; use evidence-only recall or cached pages')

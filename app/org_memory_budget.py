@@ -1,6 +1,7 @@
 """Budget external organization inference against the personal listener's atomic ledger."""
 
-from contextlib import closing
+from contextlib import closing, ExitStack
+import org_model_budget
 from functools import lru_cache
 import importlib.util
 import json
@@ -21,6 +22,13 @@ def load_ledger(module_path):
 
 
 def send(url, body, headers, *, owner, timeout):
+    with ExitStack() as pending:
+        ticket = org_model_budget.reserve(body, output="max_tokens" in body)
+        pending.callback(org_model_budget.settle, ticket, sent=False)
+        return _dispatch(url, body, headers, owner, timeout, pending, ticket)
+
+
+def _dispatch(url, body, headers, owner, timeout, pending, ticket):
     from org_knowledge import fail
 
     installed = Path.home() / ".codex" / "services" / "engineering-memory"
@@ -31,6 +39,7 @@ def send(url, body, headers, *, owner, timeout):
         )
     )
     data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+    outbound = request.Request(url, data=data, headers=headers)
     try:
         ledger = load_ledger(module_path)
         limits = json.loads((home / "config.json").read_text(encoding="utf-8-sig"))
@@ -49,9 +58,9 @@ def send(url, body, headers, *, owner, timeout):
         except ledger.BudgetExceeded:
             fail(429, "Shared inference budget exhausted")
         try:
-            with request.urlopen(
-                request.Request(url, data=data, headers=headers), timeout=timeout
-            ) as response:
+            org_model_budget.settle(ticket, sent=True)
+            pending.pop_all()
+            with request.urlopen(outbound, timeout=timeout) as response:
                 result = json.loads(response.read(1024 * 1024))
             usage = result.get("usage") or {}
             ledger.settle_call(

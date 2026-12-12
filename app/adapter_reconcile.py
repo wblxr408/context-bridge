@@ -57,25 +57,54 @@ def replace(path,text,home,backup=None):
 def reconcile(home,package=None,plugins=None,backup=None):
     home=Path(home);package=Path(package or Path.home()/'AppData/Roaming/uv/tools/basic-memory/Lib/site-packages/basic_memory')
     result={'changed':[],'blocked':[],'at':time.time()}
+    pending=[]
     for module,name in TARGETS.items():
         path=package/'mcp/tools'/(module+'.py')
         try:
             text=instrument(path.read_text(encoding='utf-8'),name)
             if ',compatible=False' in text:result['blocked'].append({'path':str(path),'reason':'Native parameters changed; calls withheld until contract reviewed'})
-            if replace(path,text,home,backup):result['changed'].append(str(path))
+            pending.append((path,text))
         except (OSError,ValueError,SyntaxError) as exc:result['blocked'].append({'path':str(path),'reason':str(exc)})
     bridge=('"""Host-owned admission adapter; no autonomous service."""\nimport os, sys\n'
             'from pathlib import Path\nfrom functools import partial\n'
             'home=Path(os.environ.get("ENGINEERING_MEMORY_HOME") or '+json.dumps(str(home.absolute()))+')\n'
             'sys.path.insert(0,str(home/"app"))\nfrom sdk_admission import governed as _governed\n'
             'governed=partial(_governed,service_home=home)\n')
-    try:
-        if replace(package/'engineering_memory_admission.py',bridge,home,backup):result['changed'].append('sdk_bridge')
-    except OSError as exc:result['blocked'].append({'path':str(package),'reason':str(exc)})
+    pending.insert(0,(package/'engineering_memory_admission.py',bridge))
     hook=package/'cli/commands/hook.py'
     try:
-        if replace(hook,instrument_hook(hook.read_text(encoding='utf-8')),home,backup):result['changed'].append(str(hook))
+        pending.append((hook,instrument_hook(hook.read_text(encoding='utf-8'))))
     except (OSError,ValueError,SyntaxError) as exc:result['blocked'].append({'path':str(hook),'reason':str(exc)})
+    if result['blocked']:
+        result['sdk_state']='blocked_before_commit'
+        return result
+    applied=[]
+    try:
+        for path,text in pending:
+            old=path.read_text(encoding='utf-8') if path.exists() else None
+            if replace(path,text,home,backup):
+                applied.append((path,old,text))
+    except (ValueError,OSError) as exc:
+        result['blocked'].append({'path':str(path),'reason':str(exc)})
+        if backup is not None:
+            # The deployment owns a durable rollback journal. Reverting here
+            # as well would look like a manual edit to its installed entries.
+            result['sdk_state']='rollback_required'
+            return result
+        result['sdk_state']='reverted'
+        for path,old,text in reversed(applied):
+            try:
+                if path.read_text(encoding='utf-8')!=text:
+                    raise ValueError('Newer manual change during SDK repair')
+                if old is None:path.unlink()
+                else:replace(path,old,home)
+            except (ValueError,OSError) as rollback_error:
+                result['blocked'].append({'path':str(path),'reason':str(rollback_error)})
+                result['sdk_state']='recovery_required'
+        return result
+    result['changed'].extend('sdk_bridge' if path.name=='engineering_memory_admission.py' else str(path)
+                             for path,_,_ in applied)
+    result['sdk_state']='reconnect_required' if applied else 'current'
     roots=plugins if plugins is not None else [Path.home()/'.codex/plugins/cache/basic-memory',Path.home()/'.claude/plugins/cache/basicmachines-co/basic-memory']
     for root in roots:
         for path in Path(root).glob('**/hooks/hooks.json'):

@@ -5,7 +5,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import sys
 import tempfile
 
@@ -72,7 +71,7 @@ def load(root):
         if row["lifecycle"] == "deleted":
             continue
         for dep in row["depends_on"]:
-            need(dep in entries and entries[dep]["lifecycle"] not in {"deleted", "trash"}, "Missing/isolated dependency for " + name)
+            need(dep in entries and entries[dep]["lifecycle"] != "deleted" and (row["lifecycle"] == "trash" or entries[dep]["lifecycle"] != "trash"), "Missing/isolated dependency for " + name)
     return data, entries, policy
 
 
@@ -91,6 +90,16 @@ def location(root, row):
     return resolved
 
 
+def inventory(path):
+    """Record reviewed descendants, including empty directories and same-size edits."""
+    revisions = {}
+    for child in sorted(path.rglob('*')):
+        need(not linked(child) and canonical_path(child).is_relative_to(path), "Unsafe checkpoint entry")
+        s = child.stat()
+        revisions[child.relative_to(path).as_posix()] = [s.st_mode, s.st_ino, s.st_size, s.st_mtime_ns]
+    return revisions
+
+
 def inspect(root, row, task_id):
     path = location(root, row)
     ledger = check(path)
@@ -107,6 +116,7 @@ def make_plan(root, now=None):
     protected = {}
     paths = {}
     sizes = {}
+    manifests = {}
     warnings = []
     def protect(name, why):
         if name is not None:
@@ -120,6 +130,10 @@ def make_plan(root, now=None):
     for name, row in entries.items():
         if row["lifecycle"] == "deleted":
             continue
+        # Keep the full dependency chain available until every dependent is
+        # permanently retired. A partially completed plan stays readable.
+        for dependency in row["depends_on"]:
+            protect(dependency, "required-by:" + name)
         if row["pinned"] or row["in_use"]:
             protect(name, "pinned-or-in-use")
         if row["lifecycle"] not in {"retired", "trash"}:
@@ -136,6 +150,8 @@ def make_plan(root, now=None):
                 protect(name, "unknown-quarantine-time")
         try:
             paths[name], sizes[name] = inspect(root, row, data["task_id"])
+            manifests[name] = inventory(paths[name])
+
         except (OSError, ValueError, KeyError, TypeError) as exc:
             protect(name, "verification-failed")
             warnings.append({"id": name, "reason": str(exc)})
@@ -167,8 +183,13 @@ def make_plan(root, now=None):
             protect(name, "replacement-coverage-failed")
             warnings.append({"id": name, "reason": str(exc)})
     closure()
-    actions = [{"action": "purge" if row["lifecycle"] == "trash" else "quarantine",
-                "id": name, "snapshot_id": row['snapshot_id'], "bytes": sizes[name]}
+    def next_action(row):
+        if row['lifecycle'] != 'trash':
+            return 'quarantine'
+        # A legacy or edited quarantine needs its own approval and grace period.
+        return 'purge' if row.get('quarantined_entries') == manifests[row['id']] else 'review_quarantine'
+    actions = [{"action": next_action(row),
+                "id": name, "snapshot_id": row['snapshot_id'], "bytes": sizes[name], "entries": manifests[name]}
                for name, row in sorted(entries.items()) if row["lifecycle"] != "deleted" and name not in protected]
     occupied = sum(sizes.values())
     unmanaged = sorted(p.name for p in root.iterdir() if p.is_dir() and p.name != ".trash" and p.name not in entries)
@@ -205,7 +226,7 @@ def apply_plan(root, plan_file, expected, now=None):
         fresh = make_plan(root, now)
         need(plan.get("root") == str(root) and plan.get("task_id") == fresh["task_id"], "Plan targets another task root")
         need(plan.get('index_revision')==fresh['index_revision'] and plan.get('registration')==fresh['registration'], 'Registration changed; create a fresh plan')
-        need([{k:v for k,v in a.items() if k!='bytes'} for a in plan.get('actions',[])] == [{k:v for k,v in a.items() if k!='bytes'} for a in fresh['actions']], 'Candidates changed; create a fresh plan')
+        need(plan.get("actions") == fresh["actions"], "Candidates changed; create a fresh plan")
         need(not fresh["warnings"], "Resolve verification warnings before cleanup")
         data, entries, _ = load(root)
         if not fresh["actions"]:
@@ -218,8 +239,14 @@ def apply_plan(root, plan_file, expected, now=None):
         for action in fresh["actions"]:
             row = entries[action["id"]]
             path, _ = inspect(root, row, data["task_id"])
+            if inventory(path) != action["entries"]:
+                (root / PENDING).unlink()
+                raise ValueError("Checkpoint changed before transfer; review again")
             # Resolved source and destination are rechecked immediately before mutation.
-            if action["action"] == "quarantine":
+            if action["action"] == "review_quarantine":
+                row["quarantined_entries"] = action["entries"]
+                row["trashed_utc"] = now.isoformat()
+            elif action["action"] == "quarantine":
                 trash = root / ".trash"
                 need(not linked(trash), "Quarantine directory became a link")
                 trash.mkdir(exist_ok=True)
@@ -227,11 +254,28 @@ def apply_plan(root, plan_file, expected, now=None):
                 need(not target.exists() and not linked(target) and canonical_path(target.parent)==canonical_path(trash)
                      and canonical_path(target.parent).is_relative_to(root), "Unsafe quarantine destination")
                 os.rename(path, target)
+                if inventory(target) != action["entries"]:
+                    need(not path.exists(), "Source recreated during quarantine; reconcile pending transfer")
+                    os.rename(target, path)
+                    (root / PENDING).unlink()
+                    raise ValueError("Checkpoint changed during quarantine; review again")
+                row["quarantined_entries"] = action["entries"]
                 row["lifecycle"] = "trash"
                 row["trashed_utc"] = now.isoformat()
             else:
                 need(path.parent == canonical_path(root / '.trash') and path.is_relative_to(root), "Unsafe purge target")
-                shutil.rmtree(path)
+                # Never recursively consume new, unreviewed descendants.
+                for relative, revision in sorted(action['entries'].items(), reverse=True):
+                    item = path / relative
+                    need(not linked(item) and canonical_path(item).is_relative_to(path), "Unsafe purge entry")
+                    s = item.stat()
+                    need([s.st_mode, s.st_ino] == revision[:2], "Purge entry replaced")
+                    if item.is_dir():
+                        item.rmdir()
+                    else:
+                        need([s.st_size, s.st_mtime_ns] == revision[2:], "Purge entry changed")
+                        item.unlink()
+                path.rmdir()
                 row["lifecycle"] = "deleted"
                 row["deleted_utc"] = now.isoformat()
             data['revision']+=1

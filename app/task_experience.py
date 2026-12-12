@@ -111,6 +111,23 @@ def retain_turn(db, client, session, event, payload):
     )
 
 
+def bind_terminal_outcome(db,event,job_id,case):
+    """Attach a later task receipt to its existing message without republishing it."""
+    if case.get('outcome') not in {'success','failure'} or not job_id:return
+    row=db.execute('SELECT state,error,payload FROM jobs WHERE id=?',(job_id,)).fetchone()
+    if not row:return
+    payload=json.loads(row['payload'])
+    if payload.get('task_case',{}).get('outcome') in {'success','failure'}:return
+    payload['task_case']=case
+    db.execute('UPDATE jobs SET payload=? WHERE id=?',(json.dumps(payload,ensure_ascii=False),job_id))
+    if payload.get('cwd') and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_task_turns'").fetchone():
+        db.execute("UPDATE memory_task_turns SET task=?,outcome=?,authority=? WHERE event=? AND outcome='unknown'",
+                   (case['id'],case['outcome'],case['outcome_source'],event))
+    if row['state']=='filtered' and row['error']=='task_outcome_unconfirmed':
+        db.execute("DELETE FROM memory_job_triage WHERE job_id=?",(job_id,))
+        db.execute("UPDATE jobs SET state='queued',available=0,error=NULL WHERE id=?",(job_id,))
+
+
 def task_turns(db,event):
     if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_task_turns'").fetchone():
         return []

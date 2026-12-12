@@ -17,9 +17,29 @@ from memory_integration import append_hook_config
 EMBEDDING='sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2'
 RERANKER='BAAI/bge-reranker-base'
 
-def patch_toml(raw,python):
+def patch_toml(raw,python,bridge=None):
+    server=tomllib.loads(raw).get('mcp_servers',{}).get('basic-memory')
+    if not isinstance(server,dict) or 'url' in server or server.get('type','stdio')!='stdio':
+        raise ValueError('The existing Codex Basic Memory server must be a local stdio route')
+    current=server.get('args',[])
+    target=str(bridge or Path.home()/'.codex/bin/basic-memory-mcp-bridge.py')
+    if current==['mcp'] or current==[target]:
+        arguments=[target]
+    elif bridge is None and (not current or current==['bridge.py']):
+        # Legacy library callers may only be changing an existing interpreter.
+        arguments=current
+    else:
+        raise ValueError('Unsupported Codex basic-memory args; expected mcp or the installed bridge without extra options')
     lines=raw.splitlines();out=[];table='';command=False;hooks=False;has_feature_table=False
+    pending=None
     for line in lines:
+        if pending is not None:
+            pending+='\n'+line
+            try:tomllib.loads(pending)
+            except tomllib.TOMLDecodeError:continue
+            pending=None
+            out.append('args = '+json.dumps(arguments))
+            continue
         header=re.fullmatch(r'\s*\[([^\[\]]+)\]\s*(?:#.*)?',line)
         if header:
             if table=='features' and not hooks:out.append('hooks = true');hooks=True
@@ -27,6 +47,12 @@ def patch_toml(raw,python):
             has_feature_table|=table=='features'
         if table=='mcp_servers.basic-memory' and re.match(r'\s*command\s*=',line):
             line='command = '+json.dumps(str(python));command=True
+        if table=='mcp_servers.basic-memory' and re.match(r'\s*args\s*=',line):
+            try:tomllib.loads(line)
+            except tomllib.TOMLDecodeError:
+                pending=line
+                continue
+            line='args = '+json.dumps(arguments)
         if table=='features' and re.match(r'\s*(hooks|codex_hooks)\s*=',line):
             # Prefer the current native key and avoid two conflicting aliases.
             if hooks:continue
@@ -37,7 +63,8 @@ def patch_toml(raw,python):
     if not command:raise ValueError('Existing basic-memory command is missing; cannot infer server configuration')
     result='\n'.join(out)+'\n'
     parsed=tomllib.loads(result)
-    if parsed['mcp_servers']['basic-memory']['command']!=str(python) or parsed['features']['hooks'] is not True:raise ValueError('Configuration transform did not preserve target contract')
+    if (parsed['mcp_servers']['basic-memory']!={**server,'command':str(python),**({'args':arguments} if 'args' in server else {})}
+            or parsed['features']['hooks'] is not True):raise ValueError('Configuration transform did not preserve target contract')
     return result
 
 def patch_service(config,cache):
@@ -60,8 +87,10 @@ def patch_basic_memory(config,cache):
             'semantic_embedding_parallel':1,'semantic_embedding_batch_size':16,'reranker_enabled':True,
             'reranker_provider':'fastembed','reranker_model':RERANKER,'reranker_candidates':20}
 
-def hook_command(python,service):
-    return '"'+str(python)+'" "'+str(service/'app/memory_cli.py')+'" hook'
+def hook_command(python,service,kind=None):
+    if kind not in (None,'codex','claude'):raise ValueError('Unknown native Hook client')
+    command='"'+str(python)+'" "'+str(service/'app/memory_cli.py')+'" hook'
+    return command if kind is None else command+' --kind '+kind
 
 class Backup:
     def __init__(self,folder,allowed):
@@ -89,11 +118,24 @@ class Backup:
             else:shutil.copy2(path,saved)
             entry['backup']=saved.name
         self.entries.append(entry);self.flush()
-    def flush(self): (self.folder/'restore.json').write_text(json.dumps({'allowed':[str(p) for p in self.allowed],'files':self.entries},ensure_ascii=False,indent=2),encoding='utf-8')
+    def flush(self):
+        temp=self.folder/(uuid4().hex+'.tmp')
+        try:
+            with temp.open('w',encoding='utf-8') as stream:
+                json.dump({'allowed':[str(p) for p in self.allowed],'files':self.entries},stream,ensure_ascii=False,indent=2)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temp,self.folder/'restore.json')
+        finally:
+            temp.unlink(missing_ok=True)
     def write(self,path,content):
         self.remember(path);path=Path(path);path.parent.mkdir(parents=True,exist_ok=True)
         temporary=path.with_name(path.name+'.'+uuid4().hex+'.tmp')
-        temporary.write_text(content,encoding='utf-8');os.replace(temporary,path)
+        try:
+            temporary.write_text(content,encoding='utf-8')
+            os.replace(temporary,path)
+        finally:
+            temporary.unlink(missing_ok=True)
     def copy(self,source,target):
         self.remember(target);target=Path(target);target.parent.mkdir(parents=True,exist_ok=True);shutil.copy2(source,target)
 
@@ -108,6 +150,12 @@ def restore(folder):
                 destination=sqlite3.connect(target)
                 try:source.backup(destination)
                 finally:source.close();destination.close()
-            else:shutil.copy2(folder/entry['backup'],target)
+            else:
+                temp=target.with_name(target.name+'.'+uuid4().hex+'.restore')
+                try:
+                    shutil.copy2(folder/entry['backup'],temp)
+                    os.replace(temp,target)
+                finally:
+                    temp.unlink(missing_ok=True)
         elif target.is_file():target.unlink()
     return {'status':'restored','files':len(data['files'])}

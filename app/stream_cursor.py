@@ -29,6 +29,12 @@ def ingest(store,path,kind,*,baseline=False,history=False,stats=None,line_bytes=
         db.execute('BEGIN IMMEDIATE');stat=os.fstat(stream.fileno());physical=identity(stat)
         row=db.execute('SELECT * FROM cursors WHERE path=?',(key,)).fetchone();archived=None
         if rotated:
+            alias=db.execute('SELECT logical_key,client FROM stream_aliases WHERE read_path=?',(logical,)).fetchone()
+            if alias:
+                if alias['client']!=kind:raise ValueError('Rotation client mismatch')
+                prior_path=logical
+                logical=key=alias['logical_key']
+                row=db.execute('SELECT * FROM cursors WHERE path=?',(key,)).fetchone()
             archived=db.execute("SELECT * FROM cursor_generations WHERE logical_key=? AND json_extract(context,'$._file.identity')=? ORDER BY updated DESC LIMIT 1",(key,canonical(physical))).fetchone()
             if archived is None:
                 incident(db,key,'unknown','rotation_identity_unavailable',0);return 0
@@ -36,7 +42,7 @@ def ingest(store,path,kind,*,baseline=False,history=False,stats=None,line_bytes=
         else:context=json.loads(row['context']) if row else {};offset=row['offset'] if row else 0
         prior=context.get('_file');epoch=prior.get('epoch',0) if prior else 0;reason='append'
         if prior and prior['identity']==physical and stat.st_size==prior['size'] and stat.st_mtime_ns==prior['mtime_ns'] and (offset==stat.st_size or prior['state']=='partial_line'):
-            if not rotated or db.execute('SELECT 1 FROM stream_aliases WHERE read_path=?',(str(path),)).fetchone():return 0
+            if not rotated or not alias and db.execute('SELECT 1 FROM stream_aliases WHERE read_path=? AND logical_key=? AND generation=?',(str(path),key,archived['generation'])).fetchone():return 0
         changed=bool(prior and (prior['identity']!=physical or stat.st_size<prior['size'] or
                       stat.st_size==prior['size'] and stat.st_mtime_ns!=prior['mtime_ns']))
         if changed:
@@ -97,7 +103,9 @@ def ingest(store,path,kind,*,baseline=False,history=False,stats=None,line_bytes=
         if not rotated or row is not None and json.loads(row['context']).get('_file',{}).get('generation')==generation:
             db.execute('INSERT OR REPLACE INTO cursors VALUES(?,?,?)',(key,offset,raw))
         db.execute('INSERT OR REPLACE INTO cursor_generations VALUES(?,?,?,?,?,?,?)',(key,gen,offset,raw,str(path),meta['state'],time.time()))
-        if rotated:db.execute('INSERT OR REPLACE INTO stream_aliases VALUES(?,?,?,?)',(str(path),logical,gen,kind))
+        if rotated:
+            if alias:db.execute('DELETE FROM stream_aliases WHERE read_path=? AND logical_key=?',(prior_path,key))
+            db.execute('INSERT OR REPLACE INTO stream_aliases VALUES(?,?,?,?)',(str(path),logical,gen,kind))
     return count
 
 

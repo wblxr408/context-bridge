@@ -56,7 +56,6 @@ def completion(messages, structured=True, temperature=0, *, endpoint=None):
     body = {"model": model, "temperature": temperature, "messages": messages, "max_tokens":4096}
     if structured:
         body["response_format"] = {"type": "json_object"}
-    org_model_budget.reserve(body,output=True)
     try:
         result = org_memory_budget.send(base + "/chat/completions",body,headers,owner="org_completion",timeout=90)
         return result["choices"][0]["message"]["content"], result.get("usage", {})
@@ -93,7 +92,6 @@ def embedding(text, name, *, endpoint=None):
     if not base:
         k.fail(503, "Configure the embedding endpoint with BRIDGE_MEMORY_MODEL_URL")
     data = {"model": name, "input": text}
-    org_model_budget.reserve(data)
     try:
         vec = org_memory_budget.send(base + "/embeddings",data,headers,owner="org_embedding",timeout=45)["data"][0]["embedding"]
     except RegistryError:
@@ -119,10 +117,11 @@ def vector(v):
 
 
 class Corpus:
-    def __init__(self, db, team, scope):
+    def __init__(self, db, team, scope, *, point_read=False):
         self.db, self.key = db, (team, scope)
-        self.stale = {r[0] for r in db.execute("SELECT step FROM kn_dirty_steps WHERE team=? AND scope=?", self.key)}
+        self.stale = set() if point_read else {r[0] for r in db.execute("SELECT step FROM kn_dirty_steps WHERE team=? AND scope=?", self.key)}
         self.insight_floor=0
+        self.generation_floor={}
         self.excluded, self.decayed, self.active, self.epoch = set(), set(), {}, 0
 
     def get(self, kind, identity, required=True):
@@ -277,13 +276,12 @@ def recall(c, d):
     import org_fused_recall
     rows = org_fused_recall.grounded(c.rows())
     if mode == "provider":
-        history = c.all("generation")
         program = c.program("generation", evo.BASE)
         if "generation" in d:
             gen = k.num(d["generation"], 0)
             if gen != c.active.get("generation", 0):
                 k.fail(404, "Memory generation unavailable")
-            program = history[gen - 1]["program"] if gen else evo.BASE
+            program = c.get("generation",str(gen))["program"] if gen else evo.BASE
         by_id = {r["step"]: r for r in rows}
         stored = c.all("provider_index_" + evo.ident(program))
         bank = (
@@ -411,9 +409,10 @@ def run_scoped(registry, token, external, d, *, direct_identity=None):
     start = k.num(d.get("generation"), 0)
     run = k.text(d.get("run"))
     results = []
+    cursor = start
     for index in range(rounds):
         payload = {key: value for key, value in d.items() if key != "rounds"}
-        payload.update(generation=start + index, run=run)
+        payload.update(generation=cursor, run=run)
         if "seed" in d:
             payload["seed"] = k.num(d["seed"], 0) + index
         principal = None
@@ -422,9 +421,10 @@ def run_scoped(registry, token, external, d, *, direct_identity=None):
 
             principal = org_access.introspect(token[5:])
         results.append(scoped(registry, token, principal, payload, direct_identity=direct_identity))
+        cursor = results[-1]["generation"]
     return {
         "run": run,
-        "generation": start + rounds,
+        "generation": cursor,
         "generations": results,
         "winner": results[-1]["winner"],
     }
@@ -458,6 +458,30 @@ def scoped(registry, token, external, d, *, direct_identity=None):
         k.scope_access(db, team, member, scope, mode)
         return team, member
 
+    if op == "read" and d.get("layer") != "index" and not leased:
+        # Human point reads use a consistent snapshot. The raw audit trail remains
+        # readable when a dependent compilation has been retired.
+        with registry.transaction(False) as db:
+            team, member = authorize(db, external)
+            key = (team, scope)
+            corpus = Corpus(db, *key, point_read=True)
+            target = k.text(d.get("step")) if "step" in d else None
+            if d.get("layer") == "insight" and "id" in d:
+                target = corpus.get("insight_id", k.text(d["id"]))["step"]
+            dirty = target is not None and freshness.recheck(db,key,step=target,detect_only=True)
+        if dirty:
+            with registry.transaction() as db:
+                if authorize(db, external) != (team, member):
+                    k.fail(403, "Scope changed during read")
+                freshness.recheck(db,key,step=target)
+        principal = org_access.introspect(token[5:]) if direct_identity is None and external else external
+        with registry.transaction(False) as db:
+            if authorize(db,principal) != (team, member):
+                k.fail(403, "Scope changed during read")
+            if target is not None and freshness.recheck(db,key,step=target,detect_only=True):
+                k.fail(409, "Source changed during read")
+            return operate(Corpus(db,*key,point_read=True),op,d)
+
     # Scope rows are append-only. Stage expensive model work outside a registry transaction.
     scratch = sqlite3.connect(":memory:")
     try:
@@ -478,6 +502,8 @@ def scoped(registry, token, external, d, *, direct_identity=None):
             decayed={r[0] for r in db.execute("SELECT step FROM memory_state WHERE team=? AND scope=? AND reason='decayed'",key)}
             epoch = lifecycle.revision(db,key)
             active = {kind:lifecycle.active(db,key,kind) for kind in ("generation","native_generation")}
+            floors = dict(db.execute("""SELECT kind,max(generation) FROM org_generations
+                                       WHERE team=? AND scope=? GROUP BY kind""",key))
             if leased and op in ("coevo_begin","coevo_finish"):
                 d = {**d, "event":k.enc([org_leases.lookup(db,token)["id"],k.text(d.get("event"))])}
             records = freshness.visible_records(db, key)
@@ -492,6 +518,7 @@ def scoped(registry, token, external, d, *, direct_identity=None):
         ]
         staging = Corpus(scratch, team, scope)
         staging.insight_floor=insight_floor
+        staging.generation_floor=floors
         staging.active, staging.epoch, staging.decayed = active, epoch, decayed
         if op not in ("read","history","corpus_export"):
             staging.excluded = excluded
@@ -507,14 +534,14 @@ def scoped(registry, token, external, d, *, direct_identity=None):
             checkpoint = previous
         if checkpoint:
             result = staging.get(
-                "generation" if op == "evolve" else "native_generation", str(base + 1)
+                "generation" if op == "evolve" else "native_generation", str(checkpoint.get("result_generation",base+1))
             )
         else:
             with org_model_budget.task(registry,token,scope,op):
                 result = operate(staging, op, d)
             if op in ("evolve", "native_evolve") and "run" in d:
                 staging.put(
-                    "evolution_checkpoint", k.enc([op, run, base]), {"input": d}
+                    "evolution_checkpoint", k.enc([op, run, base]), {"input": d, "result_generation": result["generation"]}
                 )
         fresh = org_access.introspect(token[5:]) if (direct_identity is None and external) else None
         with registry.transaction() as db:
@@ -802,7 +829,7 @@ def operate(c, op, d):
     if op == "history":
         return {"generations": generations, "citations": c.all("citation")}
     base = k.num(d.get("generation"), 0)
-    if base != len(generations):
+    if base != max((g["generation"] for g in generations),default=0):
         k.fail(409, "Evolution must start at the current generation")
     import org_fused_recall
     rows=org_fused_recall.grounded(c.rows())
@@ -862,4 +889,5 @@ def operate(c, op, d):
     if not run["fusion"]["promoted"]:
         run["program"],run["winner"]=parent,evo.ident(parent)
     index_current(c, run["program"])
-    return c.put("generation", str(base + 1), {"generation": base + 1, **run})
+    next_id = max(base,c.generation_floor.get("generation",0))+1
+    return c.put("generation", str(next_id), {"generation": next_id, **run})

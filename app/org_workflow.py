@@ -6,7 +6,8 @@ import time
 from urllib.parse import quote, urlsplit
 import uuid
 
-ACTIONS=frozenset({'draft-create','draft-edit','draft-submit','workflow-import','workflow-enqueue'})
+ACTIONS=frozenset({'draft-create','draft-edit','draft-submit','workflow-import','workflow-enqueue',
+                   'workflow-detail','workflow-page'})
 SCHEMA="""
 CREATE TABLE IF NOT EXISTS wf_drafts(team TEXT,draft TEXT,rule TEXT,scope TEXT,head INTEGER,
  PRIMARY KEY(team,draft));
@@ -24,6 +25,7 @@ CREATE TABLE IF NOT EXISTS wf_jobs(id INTEGER PRIMARY KEY,team TEXT,member TEXT,
  UNIQUE(team,opkey));
 CREATE TABLE IF NOT EXISTS wf_limits(job_id INTEGER PRIMARY KEY REFERENCES wf_jobs(id),expires_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS wf_started(job_id INTEGER PRIMARY KEY REFERENCES wf_jobs(id),receipt TEXT NOT NULL,finish_time TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS wf_completion_budget(job_id INTEGER PRIMARY KEY REFERENCES wf_jobs(id),start_attempt INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS wf_external(id INTEGER PRIMARY KEY,team TEXT,scope TEXT,adapter TEXT,space TEXT,
  external_id TEXT,edition TEXT,record TEXT,member TEXT,via TEXT,at TEXT,UNIQUE(team,scope,adapter,space,external_id,edition));
 CREATE TABLE IF NOT EXISTS wf_availability(team TEXT,scope TEXT,adapter TEXT,space TEXT,external_id TEXT,state TEXT,
@@ -286,6 +288,17 @@ def execute(db,team,member,role,action,data):
     if role=='agent':fail(403,'Agent cannot manage collaborative or external workflow')
     if action.startswith('draft-'):return change_draft(db,team,member,role,action,data)
     if action=='workflow-enqueue':return enqueue(db,team,member,data)
+    if action=='workflow-page':
+        obj(data,('external_limit',),('external_before',))
+        return external_page(db,team,member,data)
+    if action=='workflow-detail':
+        obj(data,('id',))
+        identity=integer(data['id'],1)
+        item=db.execute('SELECT scope FROM wf_external WHERE team=? AND id=?',(team,identity)).fetchone()
+        if not item:fail(404,'Unknown external record')
+        scope_access(db,team,member,item['scope'],'read')
+        record=db.execute('SELECT record FROM wf_external WHERE team=? AND id=?',(team,identity)).fetchone()
+        return {'id':identity,'record':json.loads(record[0])}
     if action=='workflow-import':
         obj(data,('scope','adapter','record'));scope=string(data['scope'])
         scope_access(db,team,member,scope,'write');cfg=binding(db,team,scope,data['adapter'])
@@ -293,7 +306,7 @@ def execute(db,team,member,role,action,data):
     fail(400,'Unknown workflow action')
 
 
-def view(db,team,member,role):
+def view(db,team,member,role,options=None):
     from org_rules import RegistryError
     out={'drafts':[],'jobs':[],'external_records':[]}
     if role=='agent':return out
@@ -305,16 +318,34 @@ def view(db,team,member,role):
         return allowed[scope]
     for r in db.execute('SELECT draft,scope FROM wf_drafts WHERE team=? ORDER BY draft',(team,)):
         if can(r['scope']):out['drafts'].append(draft_at(db,team,r['draft']))
-    for r in db.execute(f'SELECT {JOB_PUBLIC} FROM wf_jobs WHERE team=? ORDER BY id DESC',(team,)):
-        if can(r['scope']):
-            extra=db.execute('SELECT expires_at FROM wf_limits WHERE job_id=?',(r['id'],)).fetchone()
-            out['jobs'].append({**dict(r),'expires_at':extra[0] if extra else None})
-    rows=db.execute("""SELECT x.id,x.scope,x.adapter,x.space,x.external_id,COALESCE(o.display_edition,x.edition) AS edition,
-                       x.record,x.member,x.via,x.at,a.state,o.endpoint,o.generation
+    for r in db.execute(f"""SELECT {JOB_PUBLIC},l.expires_at FROM wf_jobs j
+                           LEFT JOIN wf_limits l ON l.job_id=j.id WHERE team=? ORDER BY id DESC""",(team,)):
+        if can(r['scope']):out['jobs'].append(dict(r))
+    out.update(external_page(db,team,member,options or {}))
+    return out
+
+
+def external_page(db,team,member,options):
+    import org_access
+    limit=integer(options['external_limit'],1) if 'external_limit' in options else None
+    if (limit and limit>100) or ('external_before' in options and not limit):
+        fail(400,'Use pages of 1-100 records')
+    before=integer(options['external_before'],1) if 'external_before' in options else 2**63-1
+    projection="" if limit else "x.record,"
+    rows=db.execute(f"""SELECT x.id,x.scope,x.adapter,x.space,x.external_id,COALESCE(o.display_edition,x.edition) AS edition,
+                       {projection}x.member,x.via,x.at,a.state,o.endpoint,o.generation
                        FROM wf_external x LEFT JOIN wf_origins o ON o.id=x.id JOIN wf_availability a ON
                        a.team=x.team AND a.scope=x.scope AND a.adapter=x.adapter AND a.space=x.space AND
                        a.external_id=COALESCE(o.availability_key,x.external_id)
-                       WHERE x.team=? ORDER BY x.id DESC""",(team,))
+                       WHERE x.team=? AND x.id<? ORDER BY x.id DESC""",(team,before))
+    result=[]
+    allowed={}
     for r in rows:
-        if can(r['scope']):out['external_records'].append({**dict(r),'record':json.loads(r['record'])})
-    return out
+        scope=r['scope']
+        if scope not in allowed:
+            allowed[scope]=org_access.allowed(db,team,member,scope,'read')
+        if not allowed[scope]:continue
+        if limit and len(result)==limit:
+            return {'external_records':result,'next_external':result[-1]['id']}
+        result.append(dict(r) if limit else {**dict(r),'record':json.loads(r['record'])})
+    return {'external_records':result,**({'next_external':None} if limit else {})}

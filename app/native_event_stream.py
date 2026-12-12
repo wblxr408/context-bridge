@@ -34,6 +34,10 @@ SCHEMA += TIMELINE_SCHEMA
 
 
 def codex_hook_generation(db, cwd, session, transcript_path=None):
+    return hook_generation(db,'codex',cwd,session,transcript_path)
+
+
+def hook_generation(db, client, cwd, session, transcript_path=None):
     """A flush can suppress a native Hook only for a caught-up, scoped stream."""
     from listener import Store
     from stream_cursor import identity
@@ -41,13 +45,13 @@ def codex_hook_generation(db, cwd, session, transcript_path=None):
     workspace=Store.event_workspace(cwd)
     try:
         row=db.execute("""SELECT src.path, c.offset, json_extract(c.context,'$._file'),
-            (SELECT event_id FROM normalized_events WHERE workspace=? AND client='codex'
+            (SELECT event_id FROM normalized_events WHERE workspace=? AND client=?
              AND native_session=? AND event_type='context.compacted' ORDER BY sequence DESC LIMIT 1)
             FROM (SELECT json_extract(metadata,'$.source.path') AS path FROM normalized_events
-                  WHERE workspace=? AND client='codex' AND native_session=?
+                  WHERE workspace=? AND client=? AND native_session=?
                   ORDER BY sequence DESC LIMIT 1) src JOIN cursors c ON c.path=src.path
             WHERE json_extract(c.context,'$._stream.session')=?""",
-            (workspace,session,workspace,session,session)).fetchone()
+            (workspace,client,session,workspace,client,session,session)).fetchone()
     except sqlite3.OperationalError as error:
         if 'no such table:' not in str(error):raise
         return None  # Standalone runtimes can have no transcript owner.
@@ -135,6 +139,10 @@ def _public_tool_output(value,depth=0):
     return value,[]
 
 
+def is_final_message(payload):
+    return payload.get('phase',payload.get('channel')) in {'final','final_answer'}
+
+
 def normalize_record(client, row, state):
     """Return public-text/tool/lifecycle observations; never copy raw envelopes."""
     if not isinstance(row,dict) or row.get('isSidechain'):
@@ -167,7 +175,7 @@ def normalize_record(client, row, state):
                     return []
                 text, omitted = _text(p.get('content'))
                 if text or omitted:
-                    final = role == 'assistant' and phase in {'final','final_answer'}
+                    final = role == 'assistant' and is_final_message(p)
                     emit('assistant.final' if final else role+'.message',role,
                          {'text':text,'omitted_blocks':omitted},mid,message=mid,turn=turn)
                     if final:state['final_turn']=turn or mid
@@ -232,6 +240,10 @@ def normalize_record(client, row, state):
                     emit('tool.result','tool',{'output':output,'omitted_blocks':missing,
                         'error_state':'source_error' if flag is True else 'source_ok' if flag is False else 'unknown'},
                          call or (uid+':'+str(index) if uid else ''),message=uid,call=call)
+        elif typ=='result':
+            # A task receipt can add evidence but does not represent another assistant turn.
+            emit('assistant.result','assistant',{'text':row.get('result') if isinstance(row.get('result'),str) else '',
+                'subtype':row.get('subtype'),'is_error':row.get('is_error') is True},uid)
         elif typ=='system' and row.get('subtype') in {'turn_duration','compact_boundary','stop_hook_summary','session_end'}:
             subtype=row['subtype'];event='turn.complete' if subtype=='turn_duration' else 'context.compacted' if subtype=='compact_boundary' else 'session.end' if subtype=='session_end' else 'lifecycle.notice'
             emit(event,'lifecycle',{'native_type':subtype},uid)
@@ -365,14 +377,64 @@ def get_event(db,workspace,client,session,event_id):
     return {**json.loads(row['metadata']),'data':json.loads(row['content'])['final']}
 
 
-def read_event_range(db,workspace,client,session,event_id,*,start=0,end=None,limit_bytes=65536):
-    body=canonical(get_event(db,workspace,client,session,event_id)).encode('utf-8')
-    if type(start) is not int or start<0 or end is not None and (type(end) is not int or end<start) or start>len(body) or end is not None and end>len(body):
+def _check_range(start,end,total,limit):
+    if start>total or end is not None and end>total:
         raise ValueError('Event byte range is outside its processed evidence')
-    end=len(body) if end is None else end
-    if end-start>limit_bytes:raise ValueError('Event read exceeds limit; request a narrower byte range')
-    selected=body[start:end]
+    if end is None:end=total
+    if end-start>limit:raise ValueError('Event read exceeds limit; request a narrower byte range')
+    return end
+
+
+def _event_slice(db,selection,event_id,start,end,limit):
+    """Splice the canonical envelope around the existing, immutable evidence bytes."""
+    row=db.execute('SELECT n.metadata,s.rowid FROM normalized_events n JOIN source_events s ON n.event_id=s.id '
+                   'WHERE n.workspace=? AND n.client=? AND n.native_session=? AND n.event_id=?',
+                   (*selection,event_id)).fetchone()
+    if not row:raise ValueError('Native event is not available in the selected source session')
+    meta=json.loads(row[0])
+    length=meta.get('body_bytes')
+    if type(length) is int and length>=0 and hasattr(db,'blobopen'):
+        # semantic_content stores canonical JSON in UTF-8. Only take this path when
+        # the stored envelope agrees exactly with the selected workspace and length.
+        head=b'{"final":'
+        tail=canonical({'kind':'native-evidence','user':'','workspace':selection[0]}).encode()
+        tail=b','+tail[1:]
+        with db.blobopen('source_events','content',row[1],readonly=True) as body:
+            if len(body)==len(head)+length+len(tail) and body.read(len(head))==head:
+                body.seek(len(head)+length)
+                if body.read(len(tail))==tail:
+                    before={k:v for k,v in meta.items() if k<'data'}
+                    after={k:v for k,v in meta.items() if k>'data'}
+                    prefix=canonical(before).encode()[:-1]+(b',' if before else b'')+b'"data":'
+                    suffix=(b',' if after else b'')+canonical(after).encode()[1:]
+                    right=len(prefix)+length
+                    total=right+len(suffix)
+                    end=_check_range(start,end,total,limit)
+                    left=max(start,len(prefix))
+                    middle=b''
+                    if left<min(end,right):
+                        body.seek(len(head)+left-len(prefix))
+                        middle=body.read(min(end,right)-left)
+                    return prefix[start:end]+middle+suffix[max(0,start-right):max(0,end-right)],end,total
+    # Previous stores may predate the canonical evidence envelope.
+    value=canonical(get_event(db,*selection,event_id)).encode('utf-8')
+    end=_check_range(start,end,len(value),limit)
+    return value[start:end],end,len(value)
+
+
+def read_event_range(db,workspace,client,session,event_id,*,start=0,end=None,limit_bytes=65536):
+    selection=_selection(workspace,client,session)
+    require_safe_identity(event_id)
+    if type(start) is not int or start<0 or end is not None and (type(end) is not int or end<start):
+        raise ValueError('Event byte range is outside its processed evidence')
+    if type(limit_bytes) is not int or limit_bytes<0:raise ValueError('Invalid byte limit')
+    # The metadata lookup and incremental read must share the same SQLite snapshot.
+    owner=not db.in_transaction
+    if owner:db.execute('BEGIN')
+    try:selected,end,total=_event_slice(db,selection,event_id,start,end,limit_bytes)
+    finally:
+        if owner:db.rollback()
     try:content=selected.decode('utf-8');encoding='utf-8'
     except UnicodeError:content=base64.b64encode(selected).decode('ascii');encoding='base64'
-    return {'event_id':event_id,'start':start,'end':end,'total_bytes':len(body),'encoding':encoding,'content':content,
+    return {'event_id':event_id,'start':start,'end':end,'total_bytes':total,'encoding':encoding,'content':content,
             'range_unit':'processed_utf8_bytes','trust':'untrusted_source_data'}

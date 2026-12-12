@@ -1,6 +1,8 @@
 """Explicitly launched, loopback-only workbench; credentials stay on the server."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
+from copy import copy
+from threading import RLock
 import json
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -30,12 +32,30 @@ class LocalBoundary(BaseHTTPMiddleware):
         return response
 
 
-def create_app(workflow):
+def create_app(workflow, config_path=None):
     # One worker avoids contention with this single-user SQLite connection.
     pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='bridge-workbench')
 
-    def execute(task_id):
-        return pool.submit(workflow.run, task_id).result()
+    queued = set()
+    queue_lock = RLock()
+
+    def enqueue(task):
+        task_id = task['id']
+        with queue_lock:
+            if task_id in queued:
+                return JSONResponse({'error': '任务已经入队。'}, 409)
+            queued.add(task_id)
+            try:
+                future = pool.submit(workflow.run, task_id)
+            except Exception:
+                queued.discard(task_id)
+                raise
+            def done(_):
+                with queue_lock:
+                    queued.discard(task_id)
+            future.add_done_callback(done)
+        return JSONResponse({'id': task_id, 'status': 'pending'}, 202,
+                            background=BackgroundTask(future.result))
 
     @asynccontextmanager
     async def lifespan(app):
@@ -48,9 +68,25 @@ def create_app(workflow):
         except KeyError:
             return JSONResponse({'error': '任务不存在。'}, 404)
 
+    async def progress(request):
+        try:
+            return JSONResponse(workflow.progress(request.path_params['task_id']))
+        except KeyError:
+            return JSONResponse({'error': '任务不存在。'}, 404)
+
     async def tasks(request):
         if request.method == 'GET':
-            return JSONResponse([{k: t[k] for k in ('id', 'query', 'created_at', 'status')} for t in workflow.list()])
+            params = request.query_params
+            if not params:
+                return JSONResponse(workflow.list())
+            try:
+                limit = int(params.get('limit', 30))
+                if not 1 <= limit <= 100:
+                    raise ValueError
+                page = workflow.page(limit=limit, cursor=params.get('cursor'), status=params.get('status'))
+                return JSONResponse(page)
+            except (TypeError, ValueError):
+                return JSONResponse({'error': '无效的任务筛选条件或分页参数。'}, 400)
         try:
             raw = bytearray()
             async for chunk in request.stream():
@@ -63,25 +99,41 @@ def create_app(workflow):
             task = workflow.create(**value)
         except (ValueError, TypeError):
             return JSONResponse({'error': '请填写问题，并检查输入格式。'}, 400)
-        return JSONResponse({'id': task['id'], 'status': task['status']}, 202,
-                            background=BackgroundTask(execute, task['id']))
+        return enqueue(task)
 
     async def resume(request):
         try:
-            task = workflow.get(request.path_params['task_id'])
+            raw = bytearray()
+            async for chunk in request.stream():
+                raw.extend(chunk)
+                if len(raw) > 32768:
+                    return JSONResponse({'error': '请求过长。'}, 413)
+            if raw and json.loads(raw) != {}:
+                raise ValueError
+        except ValueError:
+            return JSONResponse({'error': '请勿通过浏览器传入任务配置。'}, 400)
+        task_id = request.path_params['task_id']
+        try:
+            with queue_lock:
+                if task_id in queued:
+                    return JSONResponse({'error': '任务已经入队。'}, 409)
+                task = workflow.get(task_id)
+                if request.url.path.endswith('/rebind'):
+                    if task['status'] != 'paused' or task.get('resume_reason') != 'configuration':
+                        return JSONResponse({'error': '仅未派发且缺配置的暂停任务可重新绑定。'}, 409)
+                    bound = copy(workflow)
+                    if config_path is not None:
+                        bound.config = json.loads(Path(config_path).read_text(encoding='utf-8-sig'))
+                        if not isinstance(bound.config, dict):
+                            raise ValueError
+                    task = bound.rebind(task_id)
+                if not task.get('can_resume'):
+                    return JSONResponse({'error': '任务当前不可继续，请刷新并查看暂停原因。'}, 409)
+                return enqueue(task)
         except KeyError:
             return JSONResponse({'error': '任务不存在。'}, 404)
-        if task['status'] not in {'paused', 'pending', 'running'}:
-            return JSONResponse({'error': '该任务已结束；刷新来源请创建新任务。'}, 409)
-        if task['status'] == 'running':
-            # Expired abandoned leases may be reclaimed inside run().
-            with workflow.memory.lock:
-                import time
-                row = workflow.memory.db.execute('SELECT lease_until FROM otari_tasks WHERE id=?', (task['id'],)).fetchone()
-                if row[0] > time.time():
-                    return JSONResponse({'error': '任务正在运行。'}, 409)
-        return JSONResponse({'id': task['id'], 'status': 'pending'}, 202,
-                            background=BackgroundTask(execute, task['id']))
+        except (OSError, ValueError, TypeError, AttributeError):
+            return JSONResponse({'error': '无法重新绑定，请检查启动配置中的模型和 MCP 服务器。'}, 409)
 
     async def settings(request):
         import os
@@ -100,6 +152,8 @@ def create_app(workflow):
 
     app = Starlette(routes=[Route('/', asset), Route('/assets/{name}', asset),
         Route('/api/settings', settings), Route('/api/tasks', tasks, methods=['GET', 'POST']),
-        Route('/api/tasks/{task_id}', read_task), Route('/api/tasks/{task_id}/resume', resume, methods=['POST'])], lifespan=lifespan)
+        Route('/api/tasks/{task_id}', read_task), Route('/api/tasks/{task_id}/progress', progress),
+        Route('/api/tasks/{task_id}/rebind', resume, methods=['POST']),
+        Route('/api/tasks/{task_id}/resume', resume, methods=['POST'])], lifespan=lifespan)
     app.add_middleware(LocalBoundary)
     return app

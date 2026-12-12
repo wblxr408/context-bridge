@@ -23,27 +23,79 @@ def powershell(script):
     if result.returncode:raise RuntimeError(result.stderr.decode('utf-8',errors='replace')[-1200:])
     return result.stdout.decode('utf-8',errors='replace')
 
-def quiesce():
+def quiesce(*,runtime_restore=None):
     import msvcrt
     # Disabling a task can hide a still-running writer behind State=Disabled.
     # Own the existing listener's byte lock before backing up or replacing data.
-    state=powershell("(Get-ScheduledTask -TaskName 'EngineeringMemoryListener').State.ToString()").strip()
-    (SERVICE/'stop').touch()
+    from runtime_deployment import atomic_json,schedule_receipt
+    from uuid import uuid4
+    journal=SERVICE/'schedule-recovery.json'
+    stop=SERVICE/'stop'
+    current=powershell("(Get-ScheduledTask -TaskName 'EngineeringMemoryListener').State.ToString()").strip()
+    if journal.exists():
+        schedule_receipt(SERVICE,runtime_restore)
+        intent=json.loads(journal.read_text(encoding='utf-8'))
+        if current not in {'Disabled',intent['previous']} and intent['state']!='resuming':
+            raise RuntimeError('Scheduler was changed externally during recovery')
+    else:
+        intent={'previous':current,'state':'preparing','marker':None if stop.exists() else uuid4().hex}
+        atomic_json(journal,intent)
+    state=intent['previous']
+    if intent['marker']:
+        if not stop.exists():
+            with stop.open('x',encoding='utf-8') as stream:stream.write(intent['marker'])
+        elif stop.read_text(encoding='utf-8')!=intent['marker']:
+            raise RuntimeError('Stop marker belongs to another operation')
     powershell("Disable-ScheduledTask -TaskName 'EngineeringMemoryListener' | Out-Null")
+    intent['state']='waiting_for_lock'
+    atomic_json(journal,intent)
     ownership=(SERVICE/'listener.lock').open('a+b')
     deadline=time.monotonic()+180
     while time.monotonic()<deadline:
         ownership.seek(0)
         try:
             msvcrt.locking(ownership.fileno(),msvcrt.LK_NBLCK,1)
-            return state,ownership
+            break
         except OSError:
             pass
         time.sleep(2)
-    ownership.close()
-    raise RuntimeError('Listener is still completing a model call; it remains stopped from restarting. No files were replaced.')
+    else:
+        ownership.close()
+        raise RuntimeError('Listener remains stopped until the recorded schedule recovery is resumed.')
+    try:
+        schedule_receipt(SERVICE,runtime_restore,bind=bool(runtime_restore))
+    except BaseException:
+        ownership.close()
+        raise
+    return state,ownership
+
+
+def resume_schedule(previous):
+    from runtime_deployment import atomic_json
+    journal=SERVICE/'schedule-recovery.json'
+    stop=SERVICE/'stop'
+    intent=json.loads(journal.read_text(encoding='utf-8'))
+    if intent['previous']!=previous:
+        raise ValueError('Schedule recovery owner mismatch')
+    intent['state']='resuming'
+    atomic_json(journal,intent)
+    if intent['marker'] and stop.exists():
+        if stop.read_text(encoding='utf-8')!=intent['marker']:
+            raise RuntimeError('Preserving an external stop request')
+        stop.unlink()
+    if previous!='Disabled':
+        command="Enable-ScheduledTask -TaskName 'EngineeringMemoryListener' | Out-Null"
+        if previous in {'Running','Queued'} and intent['marker']:
+            command+="; Start-ScheduledTask -TaskName 'EngineeringMemoryListener'"
+        powershell(command)
+    journal.unlink()
 
 def install():
+    # Validate both launch contracts before stopping the listener or changing
+    # any configuration. Preserve unsupported user options for explicit review.
+    bridge=USER/'.codex/bin/basic-memory-mcp-bridge.py'
+    codex=patch_toml((USER/'.codex/config.toml').read_text(encoding='utf-8-sig'),PYTHON,bridge)
+    claude=patch_claude(json.loads((USER/'.claude.json').read_text(encoding='utf-8-sig')),PYTHON,bridge)
     stamp=datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
     backup=Backup(ROOT/('backup-'+stamp),ALLOWED)
     previous,ownership=quiesce()
@@ -75,16 +127,18 @@ def install():
                 cases.append({'query':case['query'],'rank':pids.index(case['gold'])+1 if case['gold'] in pids else None,'sources':pids})
             (ROOT/'installation-retrieval.json').write_text(json.dumps(cases,ensure_ascii=False,indent=2),encoding='utf-8')
         finally:memory.close()
-        raw=(USER/'.codex/config.toml').read_text(encoding='utf-8-sig')
-        backup.write(USER/'.codex/config.toml',patch_toml(raw,PYTHON))
-        claude=json.loads((USER/'.claude.json').read_text(encoding='utf-8-sig'))
-        backup.write(USER/'.claude.json',json.dumps(patch_claude(claude,PYTHON,USER/'.codex/bin/basic-memory-mcp-bridge.py'),ensure_ascii=False,indent=2))
+        backup.write(USER/'.codex/config.toml',codex)
+        backup.write(USER/'.claude.json',json.dumps(claude,ensure_ascii=False,indent=2))
         bm=json.loads((USER/'.basic-memory/config.json').read_text(encoding='utf-8-sig'))
         backup.write(USER/'.basic-memory/config.json',json.dumps(patch_basic_memory(bm,SERVICE/'models'),ensure_ascii=False,indent=2))
-        command=hook_command(PYTHON,SERVICE)
-        for path in [USER/'.codex/hooks.json',USER/'.claude/settings.json']:
+        previous_command=hook_command(PYTHON,SERVICE)
+        for kind,path in [('codex',USER/'.codex/hooks.json'),('claude',USER/'.claude/settings.json')]:
             try:current=json.loads(path.read_text(encoding='utf-8-sig'))
             except FileNotFoundError:current={}
+            command=hook_command(PYTHON,SERVICE,kind)
+            for group in current.get('hooks',{}).get('UserPromptSubmit',[]):
+                for hook in group.get('hooks',[]):
+                    if hook.get('command')==previous_command:hook['command']=command
             updated=append_hook_config(current,command)
             backup.write(path,json.dumps(updated,ensure_ascii=False,indent=2))
         for skill,targets in [('context-bridge',[USER/'.codex/skills/context-bridge',USER/'.agents/skills/context-bridge']),
@@ -102,8 +156,7 @@ def install():
         result=subprocess.run([str(PYTHON),'-c','from basic_memory.cli.main import app; app()','reindex','--project','main','--embeddings','--full'],timeout=1800,env=environment)
         if result.returncode:raise RuntimeError('Native multilingual index migration failed; deployment stays stopped for review')
         ownership.close()
-        (SERVICE/'stop').unlink(missing_ok=True)
-        powershell("Enable-ScheduledTask -TaskName 'EngineeringMemoryListener' | Out-Null; Start-ScheduledTask -TaskName 'EngineeringMemoryListener'")
+        resume_schedule(previous)
         result={'status':'installed','backup':str(backup.folder),'task_previous_state':previous,'remaining':'Reconnect the existing Codex/Claude MCP connection, then run the frozen functional evaluations.'}
         (ROOT/'installation-result.json').write_text(json.dumps(result,ensure_ascii=False,indent=2),encoding='utf-8')
         return result

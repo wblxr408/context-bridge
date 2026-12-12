@@ -3,6 +3,7 @@
 Retries retain exact prepared requests, operation keys and budget reservations.
 Completed tool results are journaled before subsequent business effects.
 """
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 import json
@@ -11,7 +12,8 @@ import time
 from uuid import uuid4
 
 from memory_runtime import atomic_text, canonical_path, markdown
-from model_synthesis import BudgetExceeded, reserve_call, settle_call
+import otari_journal
+from model_synthesis import BudgetExceeded, reserve_call, settle_call, _not_inferred, _tables, _gateway_table
 from otari_gateway import GatewayClient, GatewayError
 from otari_sources import SourceError, fetch_public_source, approved_url
 
@@ -61,6 +63,10 @@ def supported_answer(response, sources, observations=()):
     return response
 
 
+class LostLease(RuntimeError):
+    pass
+
+
 class ResearchWorkflow:
     def __init__(self, memory, config, gateway_factory=None, source_loader=None):
         self.memory, self.config = memory, config
@@ -72,7 +78,18 @@ class ResearchWorkflow:
                 lease TEXT, lease_until REAL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS otari_sources(url TEXT, revision INTEGER,
                 source_id TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(url,revision));
+            CREATE TABLE IF NOT EXISTS otari_pending_sources(url TEXT,revision INTEGER,PRIMARY KEY(url,revision));
             ''')
+            _tables(memory.db)
+            _gateway_table(memory.db)
+            otari_journal.install(memory.db)
+            memory.db.execute("CREATE INDEX IF NOT EXISTS otari_gateway_operation ON memory_gateway_calls(json_extract(metadata,'$.operation_id'))")
+        # Commit the legacy projection before filesystem recovery. An unrelated
+        # worker must be able to submit research while a mirror is being written.
+        with memory.lock:
+            pending=memory.db.execute('SELECT body FROM otari_pending_sources JOIN otari_sources USING(url,revision)').fetchall()
+            for row in pending:
+                self._materialize(json.loads(row[0]))
 
     def create(self, query, *, scope=None, web=False, analyze=False, event=None, mcp=False,
                source_policy='all', evidence_task_id=None):
@@ -99,9 +116,12 @@ class ResearchWorkflow:
                 any(not isinstance(event.get(k, ''), str) for k in ('user', 'final')) or
                 len(event.get('user', '') + event.get('final', '')) > 50000):
             raise ValueError('Conversation must contain bounded user/final text')
-        gateway = {k: v for k, v in (self.config.get('otari') or {}).items() if k in {
-            'base_url', 'api_key_env', 'models', 'timeout_seconds', 'max_output_tokens',
-            'max_request_bytes', 'max_response_bytes', 'max_tool_iterations', 'allow_loopback_http', 'reasoning_effort', 'tool_transport', 'response_modes'}}
+        if source_policy == 'remote_only':
+            if event or web:
+                raise ValueError('Remote-only tasks cannot capture a local event or search the web')
+            if not mcp and not (prior and any(s.get('kind')=='remote_mcp' for s in prior['sources'])):
+                raise ValueError('Remote-only queries require a remote MCP source')
+        gateway = otari_journal.gateway_settings(self.config)
         task = {'id': uuid4().hex, 'query': query.strip(), 'scope': scope,
                 'web': bool(web), 'analyze': bool(analyze), 'mcp': bool(mcp),
                 'event': ({'user': event.get('user', ''), 'final': event.get('final', '')} if event else None),
@@ -113,6 +133,12 @@ class ResearchWorkflow:
                 'status': 'pending', 'steps': [], 'sources': [], 'source_warnings': [], 'answer': None}
         if prior is not None:
             task.update(sources=prior['sources'], observations=prior.get('observations', []), retrieved=True)
+            task['incomplete_sources'] = [item for item in prior.get('incomplete_sources', [])
+                                          if source_policy!='remote_only' or item.get('kind')=='remote_mcp']
+            if task['incomplete_sources']:
+                task['source_warnings'].append('复用的来源仍缺少部分原文，请按版本补齐后重新提问。')
+        if task['source_policy']=='remote_only':
+            self._remote_view(task)
         with self.memory.lock, self.memory.db:
             self.memory.db.execute('INSERT INTO otari_tasks(id,body) VALUES(?,?)',
                                    (task['id'], json.dumps(task, ensure_ascii=False)))
@@ -120,25 +146,110 @@ class ResearchWorkflow:
 
     def get(self, task_id):
         with self.memory.lock:
-            row = self.memory.db.execute('SELECT body,lease_until FROM otari_tasks WHERE id=?', (task_id,)).fetchone()
-        if not row:
-            raise KeyError('Unknown task')
-        task = json.loads(row[0])
-        task['can_resume'] = not any(s.get('replay_blocked') for s in task['steps']) and (
-            task['status'] in {'pending', 'paused'} or (task['status'] == 'running' and row[1] < time.time()))
+            db = self.memory.db
+            # The progress version is the client's cache key for this whole
+            # response. Read all three projections from a single WAL snapshot.
+            with nullcontext() if db.in_transaction else db:
+                if not db.in_transaction:
+                    db.execute('BEGIN')
+                row = db.execute('SELECT body FROM otari_tasks WHERE id=?', (task_id,)).fetchone()
+                if not row:
+                    raise KeyError('Unknown task')
+                task = json.loads(row[0])
+                task.update(otari_journal.progress(db,task_id))
+                task['billing_attempts'] = otari_journal.attempts(db,task)
+        if task.get('source_policy')=='remote_only':
+            self._remote_view(task)
         return task
 
-    def list(self, limit=30):
-        with self.memory.lock:
-            rows = self.memory.db.execute('SELECT body FROM otari_tasks ORDER BY rowid DESC LIMIT ?',
-                                          (min(100, max(1, int(limit))),)).fetchall()
-        return [json.loads(r[0]) for r in rows]
+    @staticmethod
+    def _remote_view(task):
+        task['sources'] = [s for s in task['sources'] if s.get('kind')=='remote_mcp']
+        if 'incomplete_sources' in task:
+            task['incomplete_sources'] = [s for s in task['incomplete_sources'] if s.get('kind')=='remote_mcp']
+        task.update(observations=[],event=None,retrieved=True,web=False)
+        task.pop('retained',None)
+        # Old remote-only journals could contain local extract or discovery
+        # messages. Do not re-expose their raw payloads on read or replay.
+        task['steps'] = [s for s in task['steps'] if s['name'] not in {'extract','discover'}]
+        context = task.get('answer_context') or {}
+        if context.get('observations') or any(s.get('kind')!='remote_mcp' for s in context.get('sources',[])):
+            task.pop('answer_context',None)
+            task['answer'] = None
+            for step in task['steps']:
+                if step['name']!='mcp':
+                    step.pop('result',None)
+                    step['messages']=[]
+                    step['replay_blocked']=True
+                    step['state']='blocked'
+            task.update(can_resume=False,resume_reason='reconciliation_required')
 
-    def _save(self, task):
-        task['updated_at'] = now()
-        with self.memory.lock, self.memory.db:
-            self.memory.db.execute('UPDATE otari_tasks SET body=?,lease_until=? WHERE id=?',
-                                   (json.dumps(task, ensure_ascii=False), time.time() + 900, task['id']))
+    def page(self, limit=30, cursor=None, status=None):
+        with self.memory.lock:
+            return otari_journal.page(self.memory.db,limit,cursor,status)
+
+    def list(self, limit=30):
+        return self.page(limit)['items']
+
+    def progress(self, task_id):
+        with self.memory.lock:
+            return otari_journal.progress(self.memory.db,task_id)
+
+    def rebind(self,task_id):
+        with self.memory.lock, self.memory.db as db:
+            db.execute('BEGIN IMMEDIATE')
+            task = self.get(task_id)
+            if task['status']!='paused' or task['resume_reason']!='configuration':
+                raise ValueError('Only undispatched configuration pauses may be rebound')
+            research=self.config.get('research',{})
+            servers=list(research.get('mcp_server_ids',[]))
+            if task['mcp'] and not task.get('mcp_evidence') and not servers:
+                raise ValueError('Configure an MCP server before rebinding')
+            task['gateway']=otari_journal.gateway_settings(self.config)
+            task['mcp_server_ids']=servers
+            for step in task['steps']:
+                if step['state']=='completed':
+                    continue
+                if step.get('dispatched_at') or step.get('replay_blocked'):
+                    raise ValueError('Dispatched requests must be reconciled')
+                if step['name']=='mcp':
+                    step['arguments']['mcp_server_ids']=servers
+            task.update(status='pending',error=None,updated_at=now())
+            db.execute('UPDATE otari_tasks SET body=? WHERE id=?',(self._body(task),task_id))
+        return self.get(task_id)
+
+    @staticmethod
+    def _body(task):
+        private={'_owner','billing_attempts','version','can_resume','resume_reason'}
+        return json.dumps({k:v for k,v in task.items() if k not in private},ensure_ascii=False)
+
+    def _own(self,task):
+        db=self.memory.db
+        if not task.get('_owner') or not db.execute(
+                "SELECT 1 FROM otari_tasks WHERE id=? AND lease=? AND lease_until>? "
+                "AND json_extract(body,'$.updated_at')=?",
+                (task['id'],task['_owner'],time.time(),task['updated_at'])).fetchone():
+            raise LostLease('Worker no longer owns this revision')
+
+    def _commit(self,task, *, release=False):
+        self._own(task)
+        stamp=now()
+        self.memory.db.execute('UPDATE otari_tasks SET body=?,lease=?,lease_until=? WHERE id=?',
+            (self._body(dict(task,updated_at=stamp)),None if release else task['_owner'],
+             0 if release else time.time()+900,task['id']))
+        task['updated_at']=stamp
+
+    def _save(self,task, *, release=False):
+        with self.memory.lock, self.memory.db as db:
+            db.execute('BEGIN IMMEDIATE')
+            self._commit(task,release=release)
+
+    def _settle(self,task,call,usage=None,error=None):
+        with self.memory.lock, self.memory.db as db:
+            db.execute('BEGIN IMMEDIATE')
+            self._own(task)
+            settle_call(db,call,usage=usage,error=error,join_transaction=True)
+            self._commit(task)
 
     def _step(self, task, name, messages, *, role, schema=None, tools=None, mcp_server_ids=None):
         step = next((s for s in task['steps'] if s['name'] == name), None)
@@ -150,8 +261,7 @@ class ResearchWorkflow:
             task['steps'].append(step)
             self._save(task)
         if step['state'] == 'completed':
-            with self.memory.lock:
-                settle_call(self.memory.db, step['call_id'], step['result']['usage'])
+            self._settle(task,step['call_id'],step['result']['usage'])
             return step['result']
         native_stream = task['gateway'].get('tool_transport') == 'messages' and (
             bool(step['arguments'].get('mcp_server_ids')) or any(t.get('type') == 'otari_code_execution'
@@ -163,82 +273,118 @@ class ResearchWorkflow:
         if step.get('dispatched_at') and time.time() - step['dispatched_at'] > 23 * 3600:
             raise GatewayError('replay_expired', '该请求的安全重放窗口已结束。请先在 Otari 活动记录中核对原请求；本任务不会自动重新计费。')
         if not step.get('call_id'):
-            with self.memory.lock:
-                step['call_id'] = reserve_call(self.memory.db, self.config,
+            with self.memory.lock, self.memory.db as db:
+                db.execute('BEGIN IMMEDIATE')
+                self._own(task)
+                step['call_id'] = reserve_call(db, self.config,
                     len(json.dumps(step['messages'], ensure_ascii=False)) + 2000,
-                    operation_id=step['arguments']['operation_id'])
-            self._save(task)
+                    operation_id=step['arguments']['operation_id'],join_transaction=True)
+                self._commit(task)
         step.setdefault('dispatched_at', time.time())
         self._save(task)
         try:
             reply = self.gateway_factory({'otari': task['gateway']}).complete(step['messages'], **step['arguments'])
         except Exception as exc:
-            with self.memory.lock:
-                settle_call(self.memory.db, step['call_id'], error=exc)
-            refused = not getattr(exc, 'dispatched', True) or getattr(exc, 'kind', '') in {
-                    'budget_exceeded', 'authentication', 'permission_denied', 'rate_limited'}
+            call=step['call_id']
+            refused=_not_inferred(exc) and not getattr(exc,'usage',None)
             if refused:
                 step.pop('call_id', None)
                 step.pop('dispatched_at', None)
             elif native_stream:
                 step['replay_blocked'] = True
-            self._save(task)
+            try:
+                self._settle(task,call,usage=getattr(exc,'usage',None),error=exc)
+            except LostLease as lost:
+                lost.receipt = dict(phase='settle',step=name,call_id=call,outcome='failed')
+                raise
             raise
         step['result'] = {'content': reply.content, 'value': reply.value,
                           'usage': reply.usage, 'tool_calls': list(reply.tool_calls)}
         step['state'], step['completed_at'] = 'completed', now()
-        self._save(task)
-        with self.memory.lock:
-            settle_call(self.memory.db, step['call_id'], reply.usage)
+        try:
+            self._settle(task,step['call_id'],reply.usage)
+        except LostLease as lost:
+            lost.receipt = dict(phase='settle',step=name,call_id=step['call_id'],outcome='succeeded')
+            raise
         return step['result']
 
-    def _source(self, url, domains):
+    def _materialize(self,source):
+        source_id=source['source_id']
+        target=self.memory.vault/'.otari-sources'/source_id/(str(source['revision'])+'.md')
+        for folder in (self.memory.vault/'.otari-sources',target.parent):
+            folder.mkdir(exist_ok=True)
+            if not canonical_path(folder).is_relative_to(self.memory.vault):
+                raise SourceError('Source snapshot destination escapes the vault')
+        if target.exists() and not canonical_path(target).is_relative_to(self.memory.vault):
+            raise SourceError('Source snapshot destination escapes the vault')
+        body=markdown({'title':source['title'],'permalink':source['permalink'],
+                       'source_url':source['url'],'revision':source['revision'],
+                       'retrieved_at':source['retrieved_at']},source['excerpt'])
+        atomic_text(target,body)
+        with self.memory.db as db:
+            db.execute('DELETE FROM otari_pending_sources WHERE url=? AND revision=?',
+                       (source['url'],source['revision']))
+
+    def _source(self, url, domains, task=None):
         approved_url(url, domains)
         document = self.source_loader(url)
         approved_url(document.get('url', url), domains)
         text = document.get('text')
-        if not isinstance(text, str) or not text.strip() or len(text) > 60000:
+        if document.get('truncated'):
+            if task is not None:
+                task.setdefault('incomplete_sources',[]).append({k:v for k,v in document.items() if k!='text'})
+            raise SourceError('Source text is incomplete')
+        if not isinstance(text, str) or not text.strip() or len(text)>60000:
             raise SourceError('Source has no usable bounded text')
+        # Reserve and commit immutable bytes before publishing the Markdown mirror.
+        # Other instances can only reuse the same bytes or claim a new revision.
         with self.memory.lock:
-            prior = self.memory.db.execute('SELECT body FROM otari_sources WHERE url=? ORDER BY revision DESC LIMIT 1', (url,)).fetchone()
-            previous = json.loads(prior[0]) if prior else None
-            if previous and previous['excerpt'] == text:
-                return previous
-            revision = previous['revision'] + 1 if previous else 1
-            source_id = previous['source_id'] if previous else uuid4().hex
-            citation = 'web/' + source_id + '/r' + str(revision)
-            source = {'source_id': source_id, 'revision': revision, 'url': url,
-                      'permalink': citation, 'title': str(document.get('title') or url)[:300],
-                      'excerpt': text, 'retrieved_at': now(), 'kind': 'official_web'}
-            target = self.memory.vault / '.otari-sources' / source_id / (str(revision) + '.md')
-            for folder in (self.memory.vault / '.otari-sources', target.parent):
-                folder.mkdir(exist_ok=True)
-                if not canonical_path(folder).is_relative_to(self.memory.vault):
-                    raise SourceError('Source snapshot destination escapes the vault')
-            if target.exists() and not canonical_path(target).is_relative_to(self.memory.vault):
-                raise SourceError('Source snapshot destination escapes the vault')
-            atomic_text(target, markdown({'title': source['title'], 'permalink': citation,
-                'source_url': url, 'revision': revision, 'retrieved_at': source['retrieved_at']}, text))
-            with self.memory.db:
-                self.memory.db.execute('INSERT INTO otari_sources VALUES(?,?,?,?)',
-                    (url, revision, source_id, json.dumps(source, ensure_ascii=False)))
+            with self.memory.db as db:
+                db.execute('BEGIN IMMEDIATE')
+                if task is not None:
+                    self._own(task)
+                prior=db.execute('SELECT body FROM otari_sources WHERE url=? ORDER BY revision DESC LIMIT 1',(url,)).fetchone()
+                previous=json.loads(prior[0]) if prior else None
+                if previous and previous['excerpt']==text:
+                    source=previous
+                    if not db.execute('SELECT 1 FROM otari_pending_sources WHERE url=? AND revision=?',
+                                      (url,source['revision'])).fetchone():
+                        return source
+                else:
+                    revision=previous['revision']+1 if previous else 1
+                    source_id=previous['source_id'] if previous else uuid4().hex
+                    source={'source_id':source_id,'revision':revision,'url':url,'kind':'official_web',
+                            'permalink':f'web/{source_id}/r{revision}','title':str(document.get('title') or url)[:300],
+                            'excerpt':text,'retrieved_at':now()}
+                    db.execute('INSERT INTO otari_sources VALUES(?,?,?,?)',
+                               (url,revision,source_id,json.dumps(source,ensure_ascii=False)))
+                    db.execute('INSERT INTO otari_pending_sources VALUES(?,?)',(url,revision))
+            self._materialize(source)
             return source
 
     def run(self, task_id):
-        owner = uuid4().hex
-        with self.memory.lock, self.memory.db:
+        with self.memory.lock, self.memory.db as db:
+            db.execute('BEGIN IMMEDIATE')
             task = self.get(task_id)
-            if task['status'] in {'completed', 'failed'}:
+            if not task['can_resume']:
+                reason=task['resume_reason']
+                if reason=='active_worker':
+                    raise RuntimeError('Task already has an active worker; wait for its lease to expire')
+                if reason in {'replay_expired','reconciliation_required'}:
+                    task['error']={'kind':reason,'message':'请核对既有派发记录，不能自动重放。'}
                 return task
-            claimed = self.memory.db.execute('UPDATE otari_tasks SET lease=?,lease_until=? WHERE id=? AND (lease IS NULL OR lease_until<?)',
-                (owner, time.time() + 900, task_id, time.time())).rowcount
-            if not claimed:
-                raise RuntimeError('Task already has an active worker; wait for its lease to expire')
-        task['status'], task['error'] = 'running', None
-        self._save(task)
+            task['_owner']=uuid4().hex
+            db.execute('UPDATE otari_tasks SET lease=?,lease_until=? WHERE id=?',
+                       (task['_owner'],time.time()+900,task_id))
+            task.update(status='running',error=None)
+            self._commit(task)
         try:
             self._execute(task)
             task['status'] = 'completed'
+        except LostLease as lost:
+            with self.memory.lock:
+                otari_journal.record_late_outcome(self.memory.db,task_id,**getattr(lost,'receipt',{'phase':'execute'}))
+            return self.get(task_id)
         except (BudgetExceeded, GatewayError) as exc:
             kind = getattr(exc, 'kind', 'budget_exceeded')
             task['status'] = 'paused' if kind in {'budget_exceeded', 'transport_error', 'rate_limited', 'gateway_error', 'configuration', 'authentication', 'permission_denied', 'replay_expired', 'reconciliation_required'} else 'failed'
@@ -247,11 +393,13 @@ class ResearchWorkflow:
             task['status'], task['error'] = 'failed', {'kind': 'invalid_evidence', 'message': '模型结果缺少可核对的原文支持；请查看来源后创建新任务。'}
         except Exception as exc:
             task['status'], task['error'] = 'paused', {'kind': 'workflow_error', 'error_type': type(exc).__name__, 'message': '任务未完成，已保存中间结果。修复配置或运行环境后继续。'}
-        finally:
-            self._save(task)
-            with self.memory.lock, self.memory.db:
-                self.memory.db.execute('UPDATE otari_tasks SET lease=NULL,lease_until=0 WHERE id=? AND lease=?', (task_id, owner))
-        return task
+        try:
+            self._save(task,release=True)
+        except LostLease:
+            # A late worker must never change even the winner's lease.
+            with self.memory.lock:
+                otari_journal.record_late_outcome(self.memory.db,task_id,'release')
+        return self.get(task_id)
 
     def _execute(self, task):
         if task.get('event') and not task.get('retained'):
@@ -263,7 +411,9 @@ class ResearchWorkflow:
                 {'role': 'user', 'content': json.dumps({'event': payload, 'existing_notes': []}, ensure_ascii=False)}],
                 role='extract', schema=json.loads((HERE / 'judge-schema.json').read_text(encoding='utf-8')))
             notes = validate_notes(result['value'], payload, [])
-            with self.memory.lock:
+            with self.memory.lock, self.memory.db as db:
+                db.execute('BEGIN IMMEDIATE')
+                self._own(task)
                 task['retained'] = capture_claims(self.memory, 'otari-' + task['id'], payload, notes)
             self._save(task)
         if not task.get('retrieved'):
@@ -288,7 +438,7 @@ class ResearchWorkflow:
                 if any(s.get('url') == url for s in task['sources']):
                     continue
                 try:
-                    task['sources'].append(self._source(url, task['domains']))
+                    task['sources'].append(self._source(url, task['domains'],task))
                 except SourceError:
                     task['source_warnings'].append('Source unavailable or outside the approved domains: ' + url[:300])
                 self._save(task)
@@ -304,13 +454,12 @@ class ResearchWorkflow:
             task['mcp_evidence'] = {'verified': any(t.get('status') == 'completed' for t in records), 'calls': records}
             # A successful tool declaration alone is not answer evidence. Only a
             # complete read_source output becomes an immutable task snapshot.
+            from otari_evidence import mcp_document
             for record in records[:10]:
-                if record.get('name') != 'read_source' or record.get('status') != 'completed' or record.get('truncated'):
+                if record.get('name') != 'read_source' or record.get('status') != 'completed':
                     continue
                 try:
-                    source = json.loads(record.get('output', ''))
-                    if 'structuredContent' in source:
-                        source = source['structuredContent']
+                    source = mcp_document(task,record)
                     if not isinstance(source, dict) or any(not isinstance(source.get(k), str) or not source[k].strip()
                             for k in ('citation', 'title', 'text', 'revision')) or len(source['text']) > 60000:
                         continue
@@ -326,7 +475,10 @@ class ResearchWorkflow:
             if task.get('source_policy') == 'remote_only':
                 task['sources'] = [s for s in task['sources'] if s.get('kind') == 'remote_mcp']
                 task['observations'] = []
-            if not task['sources'] and not task.get('observations'):
+            if task.get('incomplete_sources'):
+                from otari_evidence import insufficient
+                insufficient(task)
+            elif not task['sources'] and not task.get('observations'):
                 task['answer'] = {'status': 'insufficient_evidence', 'answer': '没有足够的相关来源支持回答。', 'citations': [], 'support': []}
             else:
                 allowed = list(dict.fromkeys([s['permalink'] for s in task['sources']] +
@@ -341,17 +493,20 @@ class ResearchWorkflow:
                 self._save(task)
                 audits, issues = [], []
                 reviewed = task.get('review_required', False)
+                from otari_evidence import fit_request, check_visible_support
                 for attempt in range(2 if reviewed else 1):
                     payload = dict(evidence)
                     if issues:
                         payload['review_issues'] = issues
                     suffix = '_revision' if attempt else ''
-                    result = self._step(task, 'answer' + suffix, [
-                        {'role': 'system', 'content': (HERE / 'workbench-reflect-instructions.txt').read_text(encoding='utf-8')},
-                        {'role': 'user', 'content': json.dumps(payload, ensure_ascii=False)}],
-                        role='reflect', schema=json.loads((HERE / 'reflect-schema.json').read_text(encoding='utf-8')))
+                    schema=json.loads((HERE / 'reflect-schema.json').read_text(encoding='utf-8'))
+                    messages,visible=fit_request(task,payload,role='reflect',schema=schema,
+                        instructions=(HERE / 'workbench-reflect-instructions.txt').read_text(encoding='utf-8'))
+                    if messages is None:break
+                    result = self._step(task,'answer'+suffix,messages,role='reflect',schema=schema)
                     try:
                         candidate = supported_answer(result['value'], task['sources'], task.get('observations', []))
+                        check_visible_support(candidate,visible)
                     except ValueError:
                         if not reviewed:
                             raise
@@ -360,10 +515,11 @@ class ResearchWorkflow:
                         if not reviewed:
                             task['answer'] = candidate
                             break
-                        decision = self._step(task, 'review' + suffix, [
-                            {'role': 'system', 'content': (HERE / 'workbench-review-instructions.txt').read_text(encoding='utf-8')},
-                            {'role': 'user', 'content': json.dumps(dict(evidence, candidate=candidate), ensure_ascii=False)}],
-                            role='review', schema=json.loads((HERE / 'answer-review-schema.json').read_text(encoding='utf-8')))['value']
+                        review_schema=json.loads((HERE / 'answer-review-schema.json').read_text(encoding='utf-8'))
+                        review_messages,_=fit_request(task,dict(evidence,candidate=candidate),role='review',
+                            schema=review_schema,instructions=(HERE / 'workbench-review-instructions.txt').read_text(encoding='utf-8'))
+                        if review_messages is None:break
+                        decision=self._step(task,'review'+suffix,review_messages,role='review',schema=review_schema)['value']
                         issues = decision['issues']
                         if decision['approved'] and not issues:
                             audits.append({'candidate_step': 'answer' + suffix, 'approved': True, 'issues': []})

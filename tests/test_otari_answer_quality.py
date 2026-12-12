@@ -95,7 +95,9 @@ class AnswerQuality(unittest.TestCase):
         previous['sources'].append({'permalink': 'remote/demo/policy@1', 'title': 'Published policy',
             'excerpt': 'This fictional policy contains no real customer records.', 'kind': 'remote_mcp', 'revision': '1'})
         flow = self.workflow()
-        flow._save(previous)
+        # Seed a historical mixed-source journal without impersonating an active worker.
+        with self.memory.db:
+            self.memory.db.execute('UPDATE otari_tasks SET body=? WHERE id=?',(json.dumps(previous), previous['id']))
         task = flow.run(flow.create('Does it contain real records?', source_policy='remote_only',
                                    evidence_task_id=previous['id'])['id'])
         self.assertEqual(task['answer']['citations'], ['remote/demo/policy@1'])
@@ -105,9 +107,9 @@ class AnswerQuality(unittest.TestCase):
 
     def test_no_remote_evidence_does_not_substitute_local_memory(self):
         flow = self.workflow()
-        task = flow.run(flow.create('refund policy', source_policy='remote_only')['id'])
-        self.assertEqual(task['answer']['status'], 'insufficient_evidence')
-        self.assertEqual(task['answer']['citations'], [])
+        with self.assertRaises(ValueError):
+            flow.create('refund policy', source_policy='remote_only')
+        self.assertEqual(flow.list(), [])
         self.assertEqual(self.calls, [])
 
     def test_http_can_reuse_immutable_saved_sources_without_reacquiring_them(self):

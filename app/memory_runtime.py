@@ -552,6 +552,9 @@ class MemoryRuntime:
                 by_id[note['permalink']] = note
             notes = list(by_id.values())
             boolean = bool(re.search(r'\b(AND|OR|NOT)\b|"[^\"]+"', query))
+            # Exact phrases and Boolean constraints have a lexical contract.
+            if boolean and mode == 'vector':
+                mode = 'text'
             anchors = literal_anchors(query) if mode == 'adaptive' and not boolean else ()
             patterns = [re.compile(r'(?<![a-z0-9_.-])'+re.escape(anchor)+r'(?![a-z0-9_/-]|\.[a-z0-9])')
                         for anchor in anchors]
@@ -700,11 +703,12 @@ class MemoryRuntime:
             reasons = {pid:{'keyword':rank} for rank,pid in enumerate(order,1)}
             passages.clear()
         page_ids = order[window]
+        from knowledge_lifecycle import governance_summary
         excerpts = {p:self._excerpt(by_id[p],terms,passages) for p in page_ids}
         results = [{'title': by_id[p]['title'], 'permalink': p, 'path': by_id[p]['path'],
                     'excerpt': excerpts[p][1], 'excerpt_start': excerpts[p][0], 'date': by_id[p]['date'],
                     'status': by_id[p]['status'], 'scope': by_id[p]['scope'],
-                    'governance':deepcopy(by_id[p]['governance']),'evidence_sources':list(by_id[p]['evidence_sources']),
+                    'governance':governance_summary(by_id[p]['governance']),'evidence_sources':list(by_id[p]['evidence_sources']),
                     'score': ranks[p], 'retrieval': reasons[p],
                     'time_provenance':deepcopy(by_id[p].get('time_provenance')),
                     'source_session':by_id[p]['meta'].get('session_id'),
@@ -782,15 +786,7 @@ class MemoryRuntime:
             target=self._event_path(event_id)
             if target.is_file() and parse_note(target,self.vault)['meta'].get('memory_event')!=event_id:
                 raise ConflictError('Managed event destination contains a human-authored note')
-            raw = markdown({'title': claims[0]['subject'] + '：' + claims[0]['predicate'],
-                            'type': 'memory_fact', 'knowledge_kind':claims[0].get('kind','fact'), 'status': 'accepted' if all(c['source']=='user' and c.get('authority',True) for c in claims) else 'experimental',
-                            'date': payload.get('source_time', payload['occurred_at']), 'scope': claims[0].get('scope', 'global'),
-                            'permalink': 'main/engineering/memory-facts/' + self._event_path(event_id).stem,
-                            'memory_event': event_id, 'memory_payload': payload,
-                            'source_event':event_id,
-                            'derived_from':list(dict.fromkeys(ref for c in claims for ref in c.get('derived_from',[]) if isinstance(ref,str)))[:32],
-                            'history_origin':'retained_fact'},
-                           '\n\n'.join(c['value'] + '\n\n> ' + c['quote'] for c in claims))
+            raw = self._event_document(event_id,payload)
             # Publish authoritative source before caching; retry rebuilds a missing cache.
             if not target.is_file() or target.read_text(encoding='utf-8')!=raw:
                 atomic_text(target, raw)
@@ -902,16 +898,38 @@ class MemoryRuntime:
         for path in self._managed_path('engineering/observations','.boundary').parent.glob('*.md'):
             if path.name not in keep and canonical_path(path).is_relative_to(self.vault) and parse_note(path,self.vault)['meta'].get('managed_by')=='engineering-memory':path.unlink()
 
+    def _event_document(self, event_id, payload):
+        claims=payload['claims']
+        return markdown({'title': claims[0]['subject'] + '：' + claims[0]['predicate'],
+                            'type': 'memory_fact', 'knowledge_kind':claims[0].get('kind','fact'), 'status': 'accepted' if all(c['source']=='user' and c.get('authority',True) for c in claims) else 'experimental',
+                            'date': payload.get('source_time', payload['occurred_at']), 'scope': claims[0].get('scope', 'global'),
+                            'permalink': 'main/engineering/memory-facts/' + self._event_path(event_id).stem,
+                            'memory_event': event_id, 'memory_payload': payload,
+                            'source_event':event_id,
+                            'derived_from':list(dict.fromkeys(ref for c in claims for ref in c.get('derived_from',[]) if isinstance(ref,str)))[:32],
+                            'history_origin':'retained_fact'},
+                           '\n\n'.join(c['value'] + '\n\n> ' + c['quote'] for c in claims))
+
     def forget_event(self, event_id):
         with self.lock:
-            self._event_path(event_id).unlink(missing_ok=True)
-            self.catalog_changed(self._event_path(event_id))
+            target=self._event_path(event_id)
+            if target.is_file():
+                note=parse_note(target,self.vault)
+                meta=note['meta']
+                payload=meta.get('memory_payload')
+                prior=self.db.execute('SELECT payload FROM memory_events WHERE id=?',(event_id,)).fetchone()
+                if (meta.get('memory_event')!=event_id or not isinstance(payload,dict)
+                        or prior and json.loads(prior[0])!=payload):
+                    raise ConflictError('The original fact no longer owns this document')
+                try:expected=self._event_document(event_id,payload)
+                except (KeyError,IndexError,TypeError,AttributeError) as exc:
+                    raise ConflictError('Fact evidence requires manual review') from exc
+                if target.read_text(encoding='utf-8')!=expected:
+                    raise ConflictError('The fact has been edited since publication')
+                target.unlink()
+            self.catalog_changed(target)
             with self.db:
                 self.db.execute('DELETE FROM memory_events WHERE id=?', (event_id,))
-            # Remove all owned projections and regenerate from remaining authoritative events.
-            for path in (self.vault/'engineering/observations').glob('*.md'):
-                if parse_note(path,self.vault)['meta'].get('managed_by')=='engineering-memory':
-                    path.unlink()
             self._publish_observations()
 
     def reflect(self, query, scope=None, generator=None, *, as_of=None, history=False):
@@ -949,14 +967,18 @@ class MemoryRuntime:
             if row['current_evidence'] and set(tokens(row['subject']+' '+row['predicate']+' '+row['current'])) & query_terms:
                 relevant.append(row)
         citations = list(dict.fromkeys([h['source'] for row in relevant for h in row['current_evidence']] + [r['permalink'] for r in retrieved['results']]))
-        from derived_pages import rule_inputs
+        from derived_pages import rule_inputs, scoped_inputs
         if not citations or rule_inputs(self.state,citations)["blocked"]:
             return {'status':'insufficient_evidence', 'answer':'没有足够的相关来源支持回答。', 'citations':[]}
         evidence = {'observations':relevant, 'sources':retrieved['results'], 'allowed_citations':citations, 'query':query}
-        selected=[]
-        for note in self.notes():
-            if note['permalink'] in citations:
-                selected.append({'source':note['permalink'],'text':sanitize_capture(note['content'],'memory').value})
+        # The exact-quote gate must see the same admitted spans and current facts
+        # as retrieval. Reading raw Markdown here would promote unreviewed text.
+        with self._catalog_read():
+            selected = [{'source':note['permalink'],'text':sanitize_capture(note['content'],'memory').value}
+                        for note in self._selected(scope,None,None,False,None) if note['permalink'] in citations]
+            if generator:
+                bindings = self.source_bindings(citations)
+                inputs = scoped_inputs(self,scope)
         for row in relevant:
             for h in row['current_evidence']:
                 selected.append({'source':h['source'],'text':h['quote']})
@@ -964,6 +986,9 @@ class MemoryRuntime:
         evidence['residue']['source_basis']='processed_note_body_utf8_not_raw_markdown_file'
         if generator:
             response = generator(evidence)
+            if (set(b['source'] for b in bindings)!=set(citations) or
+                    not self.validate_sources(bindings) or scoped_inputs(self,scope)!=inputs):
+                raise ValueError('source_changed_during_generation')
             if response.get('status')=='insufficient_evidence':
                 if response.get('citations') or response.get('support'):raise ValueError('Insufficient evidence response cannot claim supported citations')
                 return {'status':'insufficient_evidence','answer':response.get('answer','没有足够证据。'),'citations':[]}

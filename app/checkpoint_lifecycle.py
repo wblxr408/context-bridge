@@ -112,9 +112,31 @@ class Lifecycle:
                 'version':version(path)})
         return notes
 
+    def release(self, session, owner, evidence):
+        """Release only the reviewed reader, leaving concurrent readers protected."""
+        if not session or not owner or not evidence or not evidence.strip():
+            raise ValueError('Session, operation owner and reader exit evidence required')
+        with gate(self.home):
+            data = self.load()
+            leases = data.get('session_leases', {}).get(session, {})
+            if owner == 'legacy:'+str(data['revision']) and session in data['active_sessions']:
+                data['active_sessions'].remove(session)
+                lease={'legacy':True}
+            elif owner in leases:
+                lease = leases.pop(owner)
+            else:
+                raise ValueError('Session owner changed')
+            data.setdefault('reader_releases', []).append(dict(lease, session=session,
+                owner=owner, evidence=evidence, released=self.clock()))
+            self.save(data)
+            return {'session':session,'remaining':len(leases)}
+
     def protections(self,notes,data,active=()):
         result={};groups=defaultdict(list);dependencies=set()
         active=set(active)|set(data.get('active_sessions',[]))
+        # Expiry allows a fresh review only. It never authorizes deletion.
+        active.update(session for session, leases in data.get('session_leases', {}).items()
+                      if any(lease['expires'] > self.clock() for lease in leases.values()))
         for n in notes:
             groups[n['group']].append(n)
             dep=n['meta'].get('depends_on',[])
@@ -159,10 +181,13 @@ class Lifecycle:
             candidates[-1]['no_readers_confirmed']=True
             candidates[-1]['reader_evidence']=review[pid]['reader_evidence']
             removed[n['group']]+=1;folder_removed[folder]+=1
+        reader_owners={s:list(owners) for s,owners in data.get('session_leases',{}).items() if owners}
+        for session in data['active_sessions']:
+            reader_owners.setdefault(session,[]).append('legacy:'+str(data['revision']))
         target=math.floor(len(notes)*fraction)
         return {'operation_id':uuid4().hex,'revision':data['revision'],'created':self.clock(),'lane':lane,
             'vault':str(self.vault),'total':len(notes),'target':target,'candidates':candidates[:target],
-            'protected':protected,'active_sessions':list(active_sessions),'shortfall':max(0,target-len(candidates)),
+            'protected':protected,'reader_owners':reader_owners,'active_sessions':list(active_sessions),'shortfall':max(0,target-len(candidates)),
             'inventory':{n['path']:n['version'] for n in notes}}
 
     def count(self,text):
@@ -237,7 +262,19 @@ class Lifecycle:
                 self.save(data)
                 self.publish_summaries(data)
                 summary['version']=version(target)
-            data['active_sessions']=sorted(set(data['active_sessions'])|set(plan['active_sessions']))
+            for session in plan['active_sessions']:
+                data.setdefault('session_leases', {}).setdefault(session, {})[op] = {
+                    'created':self.clock(), 'expires':self.clock()+86400}
+            # A new no-reader review is required after expiry, including for
+            # previously registered owners from pre-lease versions.
+            for candidate in plan['candidates']:
+                session = candidate['session']
+                leases = data.get('session_leases', {}).get(session, {})
+                for owner, lease in list(leases.items()):
+                    if lease['expires'] <= self.clock():
+                        data.setdefault('reader_releases', []).append(dict(lease, session=session,
+                            owner=owner, evidence=candidate['reader_evidence'], released=self.clock()))
+                        del leases[owner]
             data['operations'][op]={'state':'applying','created':self.clock(),'lane':plan['lane'],'expected':len(plan['candidates'])}
             self.save(data)
             for c in plan['candidates']:
@@ -280,11 +317,37 @@ class Lifecycle:
         if not state.exists():return
         retired=[r for r in data['records'].values() if r['state']!='restored']
         with closing(sqlite3.connect(state,timeout=30)) as db, db:
+            db.execute('BEGIN IMMEDIATE')
             tables={r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             if 'memory_vectors' in tables:
                 db.executemany('DELETE FROM memory_vectors WHERE path=?',[(r['path'],) for r in retired])
             # Derived text may quote originals. Rebuild pages and per-session injection caches.
-            for table in ('memory_pages','memory_injections','memory_hook_deliveries'):
+            if 'memory_hook_deliveries' in tables:
+                ids = {r['permalink'] for r in retired}
+                paths = {r['path'] for r in retired}
+                columns = {row[1] for row in db.execute('PRAGMA table_info(memory_hook_deliveries)')}
+                if 'bindings' in columns:
+                    stale = []
+                    for receipt, raw in db.execute('SELECT receipt,bindings FROM memory_hook_deliveries'):
+                        try:
+                            bindings = json.loads(raw)
+                            if isinstance(bindings,list) and bindings and all(
+                                    b.get('source') and b['source'] not in ids and b.get('path') not in paths
+                                    for b in bindings):
+                                continue
+                        except (TypeError, ValueError, AttributeError):
+                            pass
+                        stale.append((receipt,))
+                    db.executemany('DELETE FROM memory_hook_deliveries WHERE receipt=?', stale)
+                else:
+                    db.execute('DELETE FROM memory_hook_deliveries')
+            if 'memory_hook_spans' in tables:
+                if 'memory_hook_deliveries' in tables:
+                    db.execute('DELETE FROM memory_hook_spans WHERE NOT EXISTS (SELECT 1 FROM '
+                               'memory_hook_deliveries d WHERE d.receipt=memory_hook_spans.receipt)')
+                else:
+                    db.execute('DELETE FROM memory_hook_spans')
+            for table in ('memory_pages','memory_injections'):
                 if table in tables:db.execute('DELETE FROM '+table)
         pages=self.vault/'engineering/knowledge-pages'
         if pages.exists():
@@ -322,12 +385,22 @@ class Lifecycle:
                 if dest.exists() and not source.exists() and version(dest)==r['version']:r['state']='quarantined';self.save(data)
                 else:raise ValueError('Ambiguous interrupted move; preserve both paths')
             elif r['state']=='restoring':
-                if dest.exists() and not source.exists():dest.rename(source)
-                if source.exists() and not dest.exists():
-                    r['state']='restored';data['pinned']=sorted(set(data['pinned'])|{r['permalink']});self.save(data)
-                else:raise ValueError('Ambiguous interrupted restore')
+                if dest.exists() and not source.exists() and version(dest)==r['version']:
+                    source.parent.mkdir(parents=True,exist_ok=True)
+                    dest.rename(source)
+                if not source.exists() or dest.exists() or version(source)!=r['version']:
+                    raise ValueError('Ambiguous interrupted restore')
+                r.update(state='restore_sync_pending',native_synced=False)
+                data['pinned']=sorted(set(data['pinned'])|{r['permalink']})
+                self.save(data)
             elif r['state']=='purging' and not dest.exists():
                 r['state']='purged';self.save(data)
+            if r['state']=='restore_sync_pending':
+                if not source.exists() or version(source)!=r['version'] or dest.exists():
+                    raise ValueError('Restored source changed before synchronization')
+                self.native_sync()
+                r.update(state='restored',native_synced=True)
+                self.save(data)
         for op,value in data['operations'].items():
             if value['state']=='applying':self.finish(data,op)
 
@@ -340,7 +413,17 @@ class Lifecycle:
     def read(self,identifier):
         key=str(identifier).removeprefix('memory://').strip('/')
         data=self.load()
-        record=next((r for r in data['records'].values() if key in {r['permalink'],r['path'],r['title']}),None)
+        record=data['records'].get(key)
+        if record is None:
+            for field in ('path','title'):
+                choices=[r for r in data['records'].values() if key==r[field]]
+                if len(choices)>1:
+                    return {'state':'ambiguous','candidates':[
+                        {k:r.get(k) for k in ('permalink','title','group','session','path')}
+                        for r in sorted(choices,key=lambda row:row['permalink'])]}
+                if choices:
+                    record=choices[0]
+                    break
         if record is None:return None
         result={k:record[k] for k in ('permalink','title','state','summary','summary_path','purge_after')}
         if record['state'] in {'quarantined','moving','purging'}:
@@ -355,19 +438,24 @@ class Lifecycle:
             if r['state']!='quarantined':raise ValueError('Original is not recoverable from quarantine')
             source=safe_path(self.vault,r['path']);dest=safe_path(self.quarantine,r['quarantine'])
             if source.exists():raise ValueError('Restore would overwrite an existing source')
-            r['state']='restoring';self.save(data);source.parent.mkdir(parents=True,exist_ok=True);dest.rename(source)
-            r['state']='restored';data['pinned']=sorted(set(data['pinned'])|{identifier});self.save(data)
-            self.native_sync();return self.read(identifier)
+            r['state']='restoring'
+            self.save(data)
+            self.recover(data)
+            return self.read(identifier)
 
     def purge(self):
         with gate(self.home):
             data=self.load();self.recover(data);purged=0;blocked={}
-            notes=self.inventory();dependencies={d for n in notes for d in
+            due=any(r['state'] in {'quarantined','purging'} and self.clock()>=r['purge_after']
+                    for r in data['records'].values())
+            notes=self.inventory() if due else []
+            dependencies={d for n in notes for d in
                 (n['meta'].get('depends_on',[]) if isinstance(n['meta'].get('depends_on',[]),list) else [n['meta']['depends_on']])}
             for pid,r in data['records'].items():
                 if r['state'] not in {'quarantined','purging'} or self.clock()<r['purge_after']:continue
                 summary=safe_path(self.vault,r['summary_path']);dest=safe_path(self.quarantine,r['quarantine'])
-                if pid in data['pinned'] or r['session'] in data['active_sessions'] or pid in dependencies or r['title'] in dependencies:
+                if (pid in data['pinned'] or r['session'] in data['active_sessions'] or
+                        data.get('session_leases',{}).get(r['session']) or pid in dependencies or r['title'] in dependencies):
                     blocked[pid]='protected';continue
                 if not r['native_synced'] or not summary.exists() or version(summary)!=r['summary_version']:
                     blocked[pid]='summary or native retirement requires review';continue

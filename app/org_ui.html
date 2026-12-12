@@ -306,6 +306,11 @@ function may(scope,mode){
 
 const DIRECT={{DIRECT_CONFIG}};
 let directMode=Boolean(DIRECT&&DIRECT.enabled&&Array.isArray(DIRECT.actors)&&DIRECT.actors.length);
+const memberCounts=new Map();
+for(const actor of DIRECT.actors)memberCounts.set(actor.member,(memberCounts.get(actor.member)||0)+1);
+function actorName(actor){
+  return directMode&&memberCounts.get(actor.member)>1?actor.team+" / "+actor.member:actor.member;
+}
 let directActorIdx=0,lastHumanIdx=0;
 let token="",view=null,tab="catalog",centerMode="list",inspTab="evidence",graphSim="withdraw";
 let edit=null,seq=0,working=false,activeScopeFilter="",pageNum=1,searchTimer=null;
@@ -391,10 +396,11 @@ $("switchLogin").onclick=()=>{
 };
 
 async function post(action,data,t,actorIdx=directActorIdx){
+  if(action==="view")data={external_limit:30,...data};
   const headers={"Content-Type":"application/json"};
   const cookieAuth=Boolean(browserContext && t===browserContext);
   if(cookieAuth)headers["X-Workbench-Context"]=browserContext;
-  else if(directMode&&!t){headers["X-Bridge-Actor-Index"]=String(actorIdx)}
+  else if(directMode&&!t){headers["X-Bridge-Actor"]=DIRECT.actors[actorIdx].selection}
   else if(t){headers.Authorization="Bearer "+t}
   const path=action==="knowledge_memory"?"/api/memory":action==="catalog-attach"?"/api/attachment":"/api";
   return send(path,{action,data},headers,cookieAuth);
@@ -411,7 +417,7 @@ function findAgentIdx(){
   return directMode?DIRECT.actors.findIndex(a=>a.role==="agent"):-1;
 }
 
-async function enterDirect(nextIdx){
+async function enterDirect(nextIdx,initial=null){
   if(!directMode)return;
   const idx=Math.max(0,Math.min(DIRECT.actors.length-1,Number(nextIdx)||0));
   if(DIRECT.actors[idx]&&DIRECT.actors[idx].role!=="agent")lastHumanIdx=idx;
@@ -439,7 +445,7 @@ async function enterDirect(nextIdx){
   document.body.classList.add("is-authed","is-direct");
   notice("正在直连本机账本…");
   try{
-    const v=indexView(await post("view",{},"",idx));
+    const v=indexView(initial||await post("view",{},"",idx));
     if(id!==seq)return;
     view=v;
     const isAg=v.role==="agent";
@@ -630,7 +636,7 @@ function renderChrome(v){
     const btn=el("button",undefined,"actor-row"+((directMode?i===directActorIdx:true)?" is-current":""));
     btn.type="button";
     const nm=el("span",undefined,"actor-name");
-    nm.append(el("span","","dot-live"+(a.role==="agent"?" is-agent":"")),el("span",a.member));
+    nm.append(el("span","","dot-live"+(a.role==="agent"?" is-agent":"")),el("span",actorName(a)));
     const roleTag=el("span",a.role==="reviewer"?"审核人":a.role==="agent"?"代理":"成员","actor-role-tag");
     btn.append(nm,roleTag);
     if(directMode){btn.onclick=()=>enterDirect(i)}
@@ -1438,6 +1444,18 @@ function openForm(mode,x={}){
   }else if(mode==="publish"){
     $("formHelp").textContent="将发布 "+x.rule+" · v"+x.version+"，范围 "+x.scope+"。请选择是否复核曾经使用旧版的成果。";
     historyChoice();$("fields").append(el("div",x.text,"quote-box"),el("small","依据　"+x.source,"mono"));
+    const reason=f("reason","接受案例差异的理由（原本正确的案例变为错误时必填）",{multi:true,required:false,max:4000});
+    const prior=activeFor(x.rule);
+    if(prior){
+      const summary=el("p","正在比较冻结案例…");$("fields").append(summary);
+      post("knowledge_policy_diff",{rule:x.rule,old:prior.version,new:x.version},token).then(diff=>{
+        const lost=diff.cases.filter(c=>c.before===c.expected&&c.after!==c.expected);
+        reason.required=lost.length>0;
+        summary.textContent="冻结案例 "+diff.new.total+" 项，正确 "+diff.old.correct+" → "+diff.new.correct+
+          "，误拒 "+diff.new.false_deny+"，误放 "+diff.new.false_allow+
+          (lost.length?"。需说明的案例为 "+lost.map(c=>c.case).join("、"):"");
+      }).catch(err=>{summary.textContent=err.message});
+    }
   }else{
     const a=activeFor(x.rule);const choices=[];
     if(a&&a.scope===x.scope)choices.push(["confirmed","仍成立，保留对现行版的依赖"],["corrected","已修正，按现行版继续使用"]);
@@ -1502,27 +1520,29 @@ window.addEventListener("keydown",e=>{
   }
 });
 
-function openDirectPicker(){
+function openDirectPicker(initial=null){
   const sel=$("actorSwitch");
   sel.replaceChildren(...DIRECT.actors.map((a,i)=>{
     const roleTxt=a.role==="reviewer"?"审核人":a.role==="agent"?"代理":"成员";
-    return new Option(a.member+" · "+roleTxt,String(i));
+    return new Option(actorName(a)+" · "+roleTxt,String(i));
   }));
   sel.onchange=()=>enterDirect(Number(sel.value));
-  enterDirect(0);
+  return enterDirect(0,initial);
 }
 window.addEventListener("DOMContentLoaded",async()=>{
   const id=seq;
   try{
-    const v=await send("/api",{action:"view",data:{}},{},true);
+    const headers=directMode?{"X-Bridge-Actor":DIRECT.actors[0].selection}:{};
+    const v=await send("/api",{action:"view",data:{external_limit:30}},headers,true);
     if(id!==seq)return;
     if(v.browser_context){
       browserContext=v.browser_context;directMode=false;
       document.body.classList.remove("is-direct");
       openAccount(indexView(v),browserContext);return;
     }
+    if(directMode)return openDirectPicker(v);
   }catch(err){if(id!==seq)return;if(err.status!==401){failed(err);return}}
-  if(directMode)openDirectPicker();
+  if(directMode)return openDirectPicker();
 });
   </script>
   <script nonce="{{NONCE}}">{{KNOWLEDGE_JS}}</script>

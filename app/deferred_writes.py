@@ -7,12 +7,30 @@ import uuid
 import yaml
 import zlib
 from contextlib import contextmanager
-from itertools import chain
 
 WRITE_NAMES={'bm_write':'bm_write','write_note':'bm_write','bm_edit':'bm_edit','edit_note':'bm_edit'}
 TERMINAL={'saved','failed','needs_review'}
 
 def encoded(value):return json.dumps(value,ensure_ascii=False,sort_keys=True,default=str)
+
+def operation_key(home,args,operation):
+    """Scope replay to the local owner and bank, independent of the chat transport."""
+    if (not isinstance(operation,str) or not operation.strip() or len(operation)>128
+            or not operation.isprintable()):
+        raise ValueError('operation_id must be a nonempty printable string up to 128 characters')
+    project=args.get('project') or 'main'
+    if not isinstance(project,str) or not project.strip():raise ValueError('Invalid write project')
+    from project_identity import main_aliases
+    try:vault=json.loads((home/'config.json').read_text(encoding='utf-8'))['vault']
+    except (OSError,ValueError,KeyError):vault=Path.home()/'basic-memory'
+    bank=project.casefold().rstrip('/')
+    if bank in main_aliases(vault):bank='main'
+    import os
+    owner=os.path.normcase(str(Path.home().resolve()))
+    # A business retry may use a different presentation format. Retain a
+    # machine-readable native result and keep transport options out of identity.
+    args.update(project=bank if bank=='main' else project,output_format='json')
+    return 'write:'+uuid.uuid5(uuid.NAMESPACE_URL,encoded([owner,bank,operation])).hex
 
 def document(text):
     text=text.replace('\r\n','\n');meta={};body=text
@@ -65,12 +83,16 @@ class WriteQueue:
     def enqueue(self,message):
         params=message.get('params',{});args=params.get('arguments',{})
         if not isinstance(args,dict):raise ValueError('Write arguments must be an object')
+        args=dict(args)
+        if 'operation_id' in args:
+            key=operation_key(self.path.parent,args,args.pop('operation_id'))
+        else:
+            key=message.get('_engineering_request_key') or uuid.uuid4().hex
         payload={'name':WRITE_NAMES[params['name']],'arguments':args}
         if payload['name']=='bm_write' and not isinstance(args.get('content'),str):
             raise ValueError('Write content must be a string; not accepted')
         raw=encoded(payload)
         if len(raw.encode('utf-8'))>1024*1024:raise ValueError('Write exceeds 1 MiB budget')
-        key=message.get('_engineering_request_key') or uuid.uuid4().hex
         if not isinstance(key,str) or not 1<=len(key)<=200:raise ValueError('Invalid write request identity')
         now=time.time()
         with self.connect() as db:
@@ -93,38 +115,53 @@ class WriteQueue:
                 'message':'已保存' if row['state']=='saved' else '已持久化；服务空闲后自动处理，请用 memory_write_status 查询' if row['state'] not in TERMINAL else '需要处理，详见状态原因'}
     def status(self,write_id=None,limit=20):
         if type(limit) is not int or not 1<=limit<=100:raise ValueError('Status limit must be 1..100')
+        receipts='SELECT id,state,attempts,created,updated,available,error,result FROM native_write_intents'
         with self.connect() as db:
             if write_id is not None:
-                row=db.execute('SELECT * FROM native_write_intents WHERE id=?',(write_id,)).fetchone()
+                row=db.execute(receipts+' WHERE id=?',(write_id,)).fetchone()
                 if row is None:raise ValueError('Unknown write receipt')
                 return self.public(row)
-            return {'writes':[self.public(r) for r in db.execute('SELECT * FROM native_write_intents ORDER BY created DESC LIMIT ?',(limit,))]}
+            return {'writes':[self.public(r) for r in db.execute(receipts+' ORDER BY created DESC,rowid DESC LIMIT ?',(limit,))]}
     def due(self):
-        from project_identity import main_aliases,target_aliases,resolve_target
+        from project_identity import main_aliases,target_aliases,resolve_target,target_identity
         with self.connect() as db:
-            candidates=db.execute("SELECT * FROM native_write_intents WHERE state IN ('queued','confirming','running') ORDER BY created,rowid")
-            first=candidates.fetchone()
-            if first is None:
+            db.execute('BEGIN')
+            now=time.time()
+            def take(identity):
+                value=dict(db.execute('SELECT * FROM native_write_intents WHERE id=?',(identity,)).fetchone())
+                if value['state']=='running':value['state']='confirming'
+                return value
+            # Delayed predecessors still participate in ordering when another write is due.
+            pending=" FROM native_write_intents WHERE state IN ('queued','confirming','running')"
+            if not db.execute('SELECT 1'+pending+' AND available<=? LIMIT 1',(now,)).fetchone():
                 return None
+            ordered=pending+' ORDER BY created,rowid'
+            first=db.execute('SELECT id,available'+ordered+' LIMIT 1').fetchone()
+            if first['available']<=now:return take(first['id'])
             try:vault=json.loads((self.path.parent/'config.json').read_text(encoding='utf-8'))['vault']
             except (OSError,ValueError,KeyError):vault=Path.home()/'basic-memory'
             aliases=main_aliases(vault)
-            targets=target_aliases(vault)
-            blocked=set();blocked_banks=set();now=time.time()
-            for row in chain((first,),candidates):
-                payload=json.loads(row['prepared'] or row['payload']);args=payload['arguments']
-                bank=str(args.get('project') or 'main').casefold()
-                if bank in aliases:bank='main'
+            candidates=[]
+            wanted=set()
+            for identity,available,location in db.execute("""SELECT id,available,json_extract(coalesce(prepared,payload),
+                    '$.arguments.project','$.arguments.identifier','$.arguments.directory','$.arguments.title')"""+ordered):
+                project,identifier,directory,title=json.loads(location)
+                bank=str(project or 'main').casefold()
+                name=identifier or str(directory or '').rstrip('/')+'/'+str(title or '')
+                if bank in aliases:
+                    bank='main'
+                    wanted.add(target_identity(name))
+                candidates.append((identity,available,bank,name))
+            targets=target_aliases(vault,wanted) if wanted else {}
+            blocked=set();blocked_banks=set()
+            for identity,available,bank,name in candidates:
                 if bank in blocked_banks:continue
-                target=resolve_target(args.get('identifier') or str(args.get('directory','')).rstrip('/')+'/'+str(args.get('title','')),targets if bank=='main' else {})
+                target=resolve_target(name,targets if bank=='main' else {})
                 if target is None:blocked_banks.add(bank)
                 key=(bank,target)
                 if key in blocked:continue
                 blocked.add(key)
-                if row['available']>now:continue
-                value=dict(row)
-                if value['state']=='running':value['state']='confirming'
-                return value
+                if available<=now:return take(identity)
             return None
     def update(self,identity,**fields):
         allowed={'state','available','attempts','error','result','prepared','desired','before_version'}

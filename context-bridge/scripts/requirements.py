@@ -30,11 +30,12 @@ def nonempty(value):
     return isinstance(value, str) and bool(value.strip())
 
 
-def check(root, previous=None):
+def check(root, previous=None, *, historical=False):
     root = canonical_path(root)
     data = read(root / "requirements.json")
     need(isinstance(data, dict) and data.get("schema") == 1, "Unsupported requirements schema")
     need(nonempty(data.get("task_id")), "Missing task_id")
+    need(historical or 'snapshot_id' in data, 'Delivery requires a task-qualified snapshot_id')
     if 'snapshot_id' in data:
         need(nonempty(data['snapshot_id']) and data['snapshot_id'].startswith(data['task_id']+'/') and len(data['snapshot_id'])>len(data['task_id'])+1,'Snapshot must belong to its explicit task namespace')
     rows = data.get("requirements")
@@ -77,7 +78,14 @@ def check(root, previous=None):
             node = by_id[replacement]
     need(any(r["status"] == "active" for r in rows), "No active requirements")
     if previous is not None:
-        old = check(Path(previous))
+        old = check(Path(previous), historical=True)
+        if data.get('snapshot_id') and old.get('snapshot_id') == data['snapshot_id']:
+            names = {'requirements.json'}
+            for entry in rows:
+                names.add(entry['source']['path'])
+                names.update(entry['evidence'])
+            need(all(inside(root, name).read_bytes() == inside(Path(previous), name).read_bytes()
+                     for name in names), 'Changed evidence requires a new snapshot_id')
         need(old["task_id"] == data["task_id"], "Previous task_id differs")
         for before in old["requirements"]:
             need(before["id"] in by_id, "Requirement lost: " + before["id"])
@@ -95,8 +103,8 @@ def selected(data, scope):
     return [row for row in active if row["always_load"] or row["scope"] == scope]
 
 
-def brief(root, scope):
-    data = check(root)
+def brief(root, scope, *, historical=True, previous=None):
+    data = check(root, previous, historical=historical)
     rows = selected(data, scope)
     compact = [{k: row[k] for k in ("id", "revision", "statement", "acceptance", "progress")} |
                {"source": {"path": row["source"]["path"], "locator": row["source"]["locator"]}}
@@ -142,13 +150,14 @@ def main():
     p.add_argument("--receipt", type=Path)
     p.add_argument("--expected-manifest")
     p.add_argument("--snapshot-id")
+    p.add_argument('--historical', action='store_true', help='Read a legacy bundle without delivery')
     a = p.parse_args()
     try:
         if a.action == "check":
-            data = check(a.bundle, a.previous)
+            data = check(a.bundle, a.previous, historical=a.historical)
             result = {"status": "valid", "task_id": data["task_id"], "requirements": len(data["requirements"])}
         elif a.action == "brief":
-            result = brief(a.bundle, a.scope)
+            result = brief(a.bundle, a.scope, historical=a.historical, previous=a.previous)
         else:
             need(a.receipt is not None, "--receipt required")
             need(a.expected_manifest is None, 'Legacy checksum receipt is not the current route; use --snapshot-id')

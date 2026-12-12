@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 from contextvars import ContextVar
 import json
+from uuid import uuid4
 
 current = ContextVar("organization_model_budget", default=None)
 
@@ -35,6 +36,23 @@ def reserve(payload, *, output=False):
         if output and available < 1:
             fail(429, "Insufficient model budget")
         completion = min(1024, available) if output else 0
-        org_leases.charge(db, grant, 1, size + completion)
+        amount = size + completion
+        org_leases.charge(db, grant, 1, amount)
+        ticket = uuid4().hex
+        db.executemany("INSERT INTO org_model_holds VALUES(?,?,?)",
+                       ((ticket, item["id"], amount) for item in org_leases.chain(db, grant)))
     if output:
         payload["max_tokens"] = completion
+    return registry, ticket
+
+
+def settle(ticket, *, sent):
+    """Only release known pre-dispatch failures. A consumed ticket cannot refund twice."""
+    if not ticket:
+        return
+    registry, identity = ticket
+    with registry.transaction() as db:
+        if not sent:
+            for lease, amount in db.execute("SELECT lease,tokens FROM org_model_holds WHERE id=?", (identity,)):
+                db.execute("UPDATE org_leases SET calls=calls+1,tokens=tokens+? WHERE id=?", (amount,lease))
+        db.execute("DELETE FROM org_model_holds WHERE id=?", (identity,))

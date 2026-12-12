@@ -82,6 +82,19 @@ def compare(c, kind, doc, parent, shadow):
                 None,
             )
         after = scores.get(doc["winner"])
+        if kind == "generation":
+            fusion = doc.get("fusion") or {}
+            events = fusion.get("validation_events")
+            if not events or not all(isinstance(fusion.get(k), (int,float)) for k in ("baseline","challenger")):
+                fail(422, "Missing fused holdout evidence")
+            selected = fusion["challenger"] if fusion["promoted"] else fusion["baseline"]
+            if selected < fusion["baseline"] or (fusion["promoted"] and selected == fusion["baseline"]):
+                fail(422,"Fused holdout regression")
+            return {"metric":"NDCG@3", "events":events, "samples":len(events),
+                    "parent":fusion["baseline"], "candidate":selected,
+                    "challenger":fusion["challenger"], "promoted":fusion["promoted"],
+                    "training":fusion["training_events"], "inference":fusion["inference"],
+                    "provider":{"parent":before, "candidate":after}}
         if before is None or after is None or after < before:
             fail(422, "Holdout regression or missing comparison")
         return {"parent": before, "candidate": after}
@@ -111,9 +124,23 @@ def compare(c, kind, doc, parent, shadow):
         )
         score = lambda p: native.score(p, c.all("raw"), cases)["quality"]
     else:
-        baseline = parent["program"] if parent else evo.BASE
-        rows = [r for r in c.rows() if r["compilation"]]
-        score = lambda p: evo.evaluate(p, rows, cases)["quality"]
+        import org_fused_recall as fused
+        rows = fused.grounded(c.rows())
+        valid = {row["step"] for row in rows}
+        cases = [case for case in cases if set(case["relevant"]) <= valid]
+        if not cases:
+            fail(409,"No current shadow samples")
+        metric, cache = fused.scorer(rows, cases, c.decayed)
+        def score_fusion(snapshot):
+            policy = snapshot.get("fusion", {})
+            return metric(cases, snapshot.get("program",evo.BASE), policy.get("weights",fused.BASE),
+                          policy.get("graph_utilities",{}), policy.get("native_examples",[]))
+        before, after = score_fusion(parent or {}), score_fusion(doc)
+        if after < before:
+            fail(422, "Candidate regressed on shadow feedback")
+        return {"metric":"NDCG@3", "events":[case["event"] for case in cases],
+                "samples":len(cases), "parent":before, "candidate":after,
+                "inference":sorted({state for _,state in cache.values()})}
     before, after = score(baseline), score(doc["program"])
     if after < before:
         fail(422, "Candidate regressed on shadow feedback")

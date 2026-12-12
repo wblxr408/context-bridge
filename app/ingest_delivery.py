@@ -3,11 +3,15 @@ import json,time
 from capture_sanitizer import sanitize_capture,require_safe_identity
 from event_identity import canonical,workspace_key
 from capture_rules import load_policy,decide
+from history_import import SourceRevisionConflict
 
 SCHEMA='''
 CREATE TABLE IF NOT EXISTS delivery_inbox(id TEXT PRIMARY KEY,workspace TEXT NOT NULL,payload TEXT NOT NULL,state TEXT NOT NULL,
  created REAL NOT NULL,available REAL NOT NULL,attempts INTEGER NOT NULL DEFAULT 0,outcome TEXT,error TEXT);
 CREATE INDEX IF NOT EXISTS delivery_due ON delivery_inbox(state,available);
+CREATE TABLE IF NOT EXISTS delivery_conflicts(
+ delivery_id TEXT PRIMARY KEY,event_id TEXT NOT NULL,reason TEXT NOT NULL,recorded REAL NOT NULL,
+ resolution TEXT,resolved REAL);
 CREATE TABLE IF NOT EXISTS job_control(job_id TEXT PRIMARY KEY,reason TEXT,next_retry REAL,first_wait REAL,stage TEXT,cancel_requested INTEGER NOT NULL DEFAULT 0,updated REAL);
 CREATE TABLE IF NOT EXISTS job_actions(id INTEGER PRIMARY KEY,job_id TEXT,action TEXT,prior_state TEXT,reason TEXT,at REAL);
 UPDATE job_control SET stage='cancelled',cancel_requested=0,next_retry=NULL WHERE (stage!='cancelled' OR cancel_requested!=0)
@@ -63,15 +67,22 @@ def submit(store,items):
 def drain(store,*,ids=None,limit=20,now=None):
     if type(limit) is not int or not 1<=limit<=100:raise ValueError('Delivery limit requires 1..100')
     now=time.time() if now is None else now
+    remaining_ids=[]
     if ids is not None:
         if not isinstance(ids,list) or not 1<=len(ids)<=100:raise ValueError('Exact delivery IDs required')
         for identity in ids:require_safe_identity(identity)
-        rows=[store.db.execute('SELECT * FROM delivery_inbox WHERE id=?',(i,)).fetchone() for i in dict.fromkeys(ids)]
+        selected=list(dict.fromkeys(ids))
+        remaining_ids=selected[limit:]
+        rows=[store.db.execute('SELECT * FROM delivery_inbox WHERE id=?',(i,)).fetchone() for i in selected[:limit]]
     else:rows=store.db.execute("SELECT * FROM delivery_inbox WHERE state IN ('queued','retry') AND available<=? ORDER BY created,id LIMIT ?",(now,limit)).fetchall()
     entries=[]
     for row in rows:
         if row is None:entries.append({'id':None,'outcome':'failed','error':'unknown_delivery'});continue
         identity=row['id']
+        if row['state'] in ('needs_review','cancelled'):
+            record=store.db.execute('SELECT event_id,reason FROM delivery_conflicts WHERE delivery_id=?',(identity,)).fetchone()
+            entries.append({'id':identity,'outcome':row['state'],**(dict(record) if record else {})})
+            continue
         if row['state']=='delivered':entries.append({'id':identity,'outcome':'duplicate','effect':'already_acknowledged'});continue
         if row['available']>now:entries.append({'id':identity,'outcome':'failed','error':'deferred','available':row['available']});continue
         try:
@@ -86,18 +97,40 @@ def drain(store,*,ids=None,limit=20,now=None):
             outcome='duplicate' if count==0 and row['attempts'] else 'accepted'
             with store.db:store.db.execute("UPDATE delivery_inbox SET state='delivered',attempts=attempts+1,outcome=?,error=NULL WHERE id=?",(outcome,identity))
             entries.append({'id':identity,'outcome':outcome,'effect':effect,'new_jobs':count})
+        except SourceRevisionConflict as exc:
+            with store.db:
+                store.db.execute("UPDATE delivery_inbox SET state='needs_review',attempts=attempts+1,outcome='needs_review',error='source_revision_conflict' WHERE id=? AND state IN ('queued','retry')",(identity,))
+                store.db.execute("INSERT OR IGNORE INTO delivery_conflicts(delivery_id,event_id,reason,recorded) VALUES(?,?,?,?)",
+                                 (identity,exc.event_id,exc.reason,now))
+            entries.append({'id':identity,'outcome':'needs_review','event_id':exc.event_id,'reason':exc.reason})
         except Exception:
             available=now+min(3600,60*2**min(row['attempts'],6))
-            with store.db:store.db.execute("UPDATE delivery_inbox SET state='retry',attempts=attempts+1,available=?,error='delivery_failed' WHERE id=?",(available,identity))
+            with store.db:store.db.execute("UPDATE delivery_inbox SET state='retry',attempts=attempts+1,available=?,error='delivery_failed' WHERE id=? AND state IN ('queued','retry')",(available,identity))
             entries.append({'id':identity,'outcome':'failed','error':'delivery_failed','available':available})
-    return {'schema':'contextrail.delivery-drain.v1','entries':entries,'remaining':store.db.execute("SELECT count(*) FROM delivery_inbox WHERE state!='delivered'").fetchone()[0]}
+    return {'schema':'contextrail.delivery-drain.v1','entries':entries,'remaining_ids':remaining_ids,
+            'remaining':store.db.execute("SELECT count(*) FROM delivery_inbox WHERE state NOT IN ('delivered','cancelled')").fetchone()[0]}
+
+
+def resolve(store,ids,reason):
+    if not isinstance(ids,list) or not 1<=len(ids)<=100 or not isinstance(reason,str) or not reason.strip():
+        raise ValueError('Resolve exact conflicted deliveries with a review reason')
+    reason=sanitize_capture(reason,'lifecycle').value[:1000]
+    for identity in ids:require_safe_identity(identity)
+    with store.db:
+        store.db.execute('BEGIN IMMEDIATE')
+        for identity in dict.fromkeys(ids):
+            updated=store.db.execute("UPDATE delivery_inbox SET state='cancelled',outcome='cancelled' WHERE id=? AND state='needs_review'",(identity,))
+            if not updated.rowcount:raise ValueError('Only unresolved revision conflicts can be closed')
+            store.db.execute('UPDATE delivery_conflicts SET resolution=?,resolved=? WHERE delivery_id=?',(reason,time.time(),identity))
+    return {'cancelled':list(dict.fromkeys(ids))}
 
 
 def defer(store,jid,reason,delay=300,*,stage='waiting',now=None,shared_stage=None):
     now=time.time() if now is None else now;available=now+max(1,delay)
     with store.db:
         store.db.execute('BEGIN IMMEDIATE')
-        store.db.execute('UPDATE jobs SET available=max(available,?) WHERE id=?',(available,jid))
+        if not store.db.execute("UPDATE jobs SET available=max(available,?) WHERE id=? AND state!='cancelled'",(available,jid)).rowcount:
+            return None
         store.db.execute('INSERT INTO job_control(job_id,reason,next_retry,first_wait,stage,updated) VALUES(?,?,?,?,?,?) ON CONFLICT(job_id) DO UPDATE SET reason=excluded.reason,next_retry=excluded.next_retry,stage=excluded.stage,updated=excluded.updated',
             (jid,reason,available,now,stage,now))
         if shared_stage is not None:
@@ -130,7 +163,7 @@ def cancel(store,ids,reason):
             rows.append(row)
         for row in rows:
             prior=row['state'];control=store.db.execute('SELECT * FROM job_control WHERE job_id=?',(row['id'],)).fetchone()
-            if prior in {'saved','skipped','filtered','cancelled','reviewed_admitted','reviewed_reference','review_source_changed','review_evidence_unavailable','context_budget_blocked'}:status='already_terminal'
+            if prior in {'saved','skipped','filtered','cancelled','reviewed_admitted','reviewed_reference','review_rejected','review_source_changed','review_evidence_unavailable','context_budget_blocked'}:status='already_terminal'
             elif control and control['stage']=='saving':status='too_late_to_cancel_saving'
             else:
                 status='cancel_requested' if prior=='processing' else 'cancelled'
@@ -141,11 +174,12 @@ def cancel(store,ids,reason):
     return {'schema':'contextrail.job-cancel.v1','entries':entries,'external_effects':'not_rolled_back; in_flight_cancellation_cooperative'}
 
 
-def checkpoint(store,jid,stage):
+def checkpoint(store,jid,stage,*,expected=None):
     with store.db:
         store.db.execute('BEGIN IMMEDIATE')
-        row=store.db.execute('SELECT cancel_requested FROM job_control WHERE job_id=?',(jid,)).fetchone()
-        if row and row[0]:
+        row=store.db.execute('SELECT j.state,c.cancel_requested FROM jobs j LEFT JOIN job_control c ON j.id=c.job_id WHERE j.id=?',(jid,)).fetchone()
+        if not row or row['state']=='cancelled' or expected is not None and row['state']!=expected:return True
+        if row['cancel_requested']:
             store.db.execute("UPDATE jobs SET state='cancelled' WHERE id=?",(jid,))
             store.db.execute("UPDATE job_control SET stage='cancelled',cancel_requested=0,next_retry=NULL,updated=? WHERE job_id=?",(time.time(),jid));return True
         store.db.execute('INSERT INTO job_control(job_id,stage,updated) VALUES(?,?,?) ON CONFLICT(job_id) DO UPDATE SET stage=excluded.stage,reason=NULL,next_retry=NULL,updated=excluded.updated',(jid,stage,time.time()))

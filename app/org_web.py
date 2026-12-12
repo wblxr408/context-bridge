@@ -1,6 +1,7 @@
 """Serve the local team rules workbench using only the standard library."""
 
 import argparse
+import contextlib
 import json
 from html import escape
 from http.cookies import SimpleCookie, CookieError
@@ -22,6 +23,21 @@ from org_rules import OrgRegistry, RegistryError, ALL_ACTIONS
 ACTIONS = ALL_ACTIONS
 PAGE = Path(__file__).with_name("org_ui.html")
 OPENING_PAGE = Path(__file__).with_name("org_opening.html")
+
+
+def local_actor(handler):
+    if handler.headers.get_all("X-Bridge-Actor-Index", []):
+        raise RegistryError(409, "编号选择已停用，请刷新工作台并重新选择原成员。")
+    selectors = handler.headers.get_all("X-Bridge-Actor", [])
+    if not selectors:
+        raise RegistryError(409, "请刷新工作台并选择成员。")
+    if len(selectors) != 1:
+        raise RegistryError(400, "本地身份无效")
+    actors = handler.server.registry.list_local_actors()
+    chosen = next((r for r in actors if r['selection'] == selectors[0]), None)
+    if chosen is None:
+        raise RegistryError(409, "本机成员已变更，请刷新工作台重新选择。")
+    return chosen["team"],chosen["member"],chosen["selection"]
 
 
 class Workbench(BaseHTTPRequestHandler):
@@ -140,8 +156,9 @@ class Workbench(BaseHTTPRequestHandler):
             self.connection.settimeout(2)
             until=time.monotonic()+60
             after=int(cursor)
+            delay = 0.25
+            page = self.server.registry.execute(token, "events-page", {"scope":scope,"after":after})
             while time.monotonic()<until:
-                page=self.server.registry.execute(token,"events-page",{"scope":scope,"after":after})
                 if not started:
                     self.send_response(200)
                     self.send_header("Content-Type","text/event-stream")
@@ -164,9 +181,33 @@ class Workbench(BaseHTTPRequestHandler):
                         after=item["id"]
                         self.wfile.write(f"id: {after}\ndata: {json.dumps(item)}\n\n".encode())
                         self.wfile.flush()
-                if not page["events"]: time.sleep(0.25)
+                if not page["events"]:
+                    time.sleep(min(delay, max(0, until-time.monotonic())))
+                    delay=min(2.0, 2*delay)
+                else:
+                    delay=0.25
+                if time.monotonic()>=until:
+                    break
+                # A subscription pays for opening and subsequent nonempty pages.
+                # Empty polls still re-check revocation but never consume task calls.
+                reg = self.server.registry
+                from org_access import introspect, require_scope
+                principal = introspect(token[5:]) if token.startswith("oidc:") else None
+                with reg.transaction(False) as db:
+                    team,member,role=reg.identity(db,token,principal)
+                    if role=="agent":
+                        from org_leases import authorize
+                        authorize(db,token,"events-page",{"scope":scope})
+                    require_scope(db,team,member,scope,"read")
+                    page={"events":org_federation.events(db,team,scope,after)}
+                if role=="agent" and page["events"]:
+                    page=reg.execute(token, "events-page", {"scope":scope,"after":after})
         except RegistryError as exc:
             if not started: self.reply(exc.status,{"error":str(exc)})
+            else:
+                with contextlib.suppress(OSError):
+                    self.wfile.write(f'event: closed\ndata: {json.dumps({"status":exc.status})}\n\n'.encode())
+                    self.wfile.flush()
         except OSError:
             pass
         finally:
@@ -239,14 +280,10 @@ class Workbench(BaseHTTPRequestHandler):
             elif len(auth) == 1 and auth[0].startswith("Bearer ") and auth[0][7:]:
                 credential = auth[0][7:]
             elif not cookie and not context and getattr(self.server, "direct", False) and not auth:
-                idx_vals = self.headers.get_all("X-Bridge-Actor-Index", ["0"])
-                if len(idx_vals) != 1 or not idx_vals[0].isascii() or not idx_vals[0].isdecimal() or len(idx_vals[0]) > 4:
-                    return self.reply(400, {"error": "本地身份编号无效"})
-                idx = int(idx_vals[0])
-                actors = self.server.registry.list_local_actors()
-                if not actors or idx >= len(actors):
-                    return self.reply(401, {"error": "当前账本暂无可用的本地成员"})
-                direct_identity = (actors[idx]["team"], actors[idx]["member"])
+                if (msg["action"] == "view" and "X-Bridge-Actor" not in self.headers
+                        and "X-Bridge-Actor-Index" not in self.headers):
+                    return self.reply(200, {"actors": self.server.registry.list_local_actors()})
+                direct_identity = local_actor(self)
                 credential = ""
             else:
                 return self.reply(401, {"error":"请登录企业账号。"})
@@ -277,7 +314,14 @@ class MemoryWorkbenchServer(ThreadingHTTPServer):
         super().server_close()
 
     def service_actions(self):
-        self.maintain_leases()
+        try:
+            self.maintain_leases()
+        except sqlite3.Error as exc:
+            if getattr(exc, "sqlite_errorcode", None) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                self.next_maintenance = time.monotonic()+5
+                logging.warning("Lease maintenance deferred on lock contention")
+            else:
+                logging.exception("Lease maintenance failed")
 
         if time.monotonic()>=self.next_collection:
             from org_memory_freshness import maintain

@@ -73,9 +73,13 @@ def grounded(rows):
 
 
 def lexical(rows, query):
-    terms = list(dict.fromkeys(tokens(query)))[:48]
-    if not rows or not terms:
-        return []
+    return lexical_batch(rows, [query])[query]
+
+
+def lexical_batch(rows, queries):
+    matches = dict.fromkeys(queries)
+    if not rows:
+        return {q: [] for q in matches}
     db = sqlite3.connect(":memory:")
     try:
         db.execute("CREATE VIRTUAL TABLE passages USING fts5(id UNINDEXED,task,body)")
@@ -86,13 +90,15 @@ def lexical(rows, query):
                 for r in rows
             ),
         )
-        return [
-            r[0]
-            for r in db.execute(
-                "SELECT id FROM passages WHERE passages MATCH ? ORDER BY bm25(passages,0,3,1),id",
-                (" OR ".join('"' + term + '"' for term in terms),),
-            )
-        ]
+        for query in matches:
+            terms = list(dict.fromkeys(tokens(query)))[:48]
+            matches[query] = [
+                r[0] for r in db.execute(
+                    "SELECT id FROM passages WHERE passages MATCH ? ORDER BY bm25(passages,0,3,1),id",
+                    (" OR ".join('"' + term + '"' for term in terms),),
+                )
+            ] if terms else []
+        return matches
     finally:
         db.close()
 
@@ -157,9 +163,9 @@ def numeric(query, rows):
 
 
 def channels(
-    rows, query, program, utilities, models=True, examples=(), numeric_cache=None
+    rows, query, program, utilities, models=True, examples=(), numeric_cache=None, lexical_cache=None
 ):
-    literals = lexical(rows, query)
+    literals = lexical_cache[query] if lexical_cache is not None else lexical(rows, query)
     ordered = {r["step"]: r for r in rows}
     pool = list(dict.fromkeys(literals + [r["step"] for r in reversed(rows)]))[:16]
     if models:
@@ -284,6 +290,26 @@ def recall(c, d):
     return packet
 
 
+def scorer(rows, cases, decayed):
+    lexical_cache = lexical_batch(rows, (v["query"] for v in cases))
+    numeric_cache = {}
+
+    def metric(samples, program, weights, graph, hints):
+        gains = []
+        for case in samples:
+            signals, _ = channels(rows, case["query"], program, graph, examples=hints,
+                                  numeric_cache=numeric_cache, lexical_cache=lexical_cache)
+            ranked = sorted(rank(signals, weights), key=lambda step: step in decayed)
+            relevant = set(case["relevant"])
+            gains.append(
+                sum(1 / math.log2(i + 2) for i, step in enumerate(ranked[:3]) if step in relevant)
+                / sum(1 / math.log2(i + 2) for i in range(min(3,len(relevant))))
+            )
+        return sum(gains) / len(gains)
+
+    return metric, numeric_cache
+
+
 def train(
     c,
     rows,
@@ -329,26 +355,7 @@ def train(
         dict(BASE, provider=1 + preference, native=preference),
         dict(BASE, provider=0.75, utility=1.0, native=1 + preference),
     ]
-    cached = {}
-
-    def metric(cases, program, weights, graph, hints):
-        gains = []
-        for case in cases:
-            ch, _ = channels(
-                rows,
-                case["query"],
-                program,
-                graph,
-                examples=hints,
-                numeric_cache=cached,
-            )
-            ranked = rank(ch, weights)
-            rel = set(case["relevant"])
-            gains.append(
-                sum(1 / math.log2(i + 2) for i, s in enumerate(ranked[:3]) if s in rel)
-                / sum(1 / math.log2(i + 2) for i in range(min(3, len(rel))))
-            )
-        return sum(gains) / len(gains)
+    metric, cached = scorer(rows, [*training,*validation], c.decayed)
 
     trial = max(
         candidates,
@@ -367,6 +374,7 @@ def train(
         "weights": trial if promote else parent,
         "promoted": promote,
         "baseline": before,
+        "selected": after if promote else before,
         "challenger": after,
         "evaluation": "NDCG@3 on held-out queries",
         "inference": sorted({state for _, state in cached.values()}),

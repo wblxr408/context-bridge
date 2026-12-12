@@ -9,6 +9,8 @@ def triage(payload):
     from listener import meaningful
     p=project_candidate(payload,payload.get('_event',{}).get('id'))
     if not p['_origin']['eligible_for_learning']:return 'filtered','history_or_meta_source',[]
+    if p.get('kind') in {'document','git'}:
+        return 'import_review_required','independent_source_review',[]
     if not meaningful(p.get('user',''),p.get('final','')):return 'filtered','no_durable_signal',[]
     notes=[]
     if p.get('kind') in {'codex','claude'}:
@@ -51,8 +53,9 @@ def sweep(store,limit=64):
             db.execute('INSERT OR REPLACE INTO memory_job_triage VALUES(?,?,?,?,?)',(row['id'],TRIAGE,state,reason,time.time()))
             if state=='ready_to_save':
                 envelope={'judgment':{'notes':notes},'existing':[],'admission_policy':POLICY,'evaluation':'deterministic_exact_user_declaration'}
-                db.execute("UPDATE jobs SET state='ready_to_save',result=?,available=?,error=NULL WHERE id=?",(json.dumps(envelope,ensure_ascii=False),time.time(),row['id']))
-            elif state=='filtered':db.execute("UPDATE jobs SET state='filtered',error=? WHERE id=?",(reason,row['id']))
+                db.execute("UPDATE jobs SET state='ready_to_save',result=?,available=?,error=NULL WHERE id=? AND state IN ('queued','retry')",(json.dumps(envelope,ensure_ascii=False),time.time(),row['id']))
+            elif state in {'filtered','import_review_required'}:
+                db.execute("UPDATE jobs SET state=?,error=? WHERE id=? AND state IN ('queued','retry')",(state,reason,row['id']))
     return {'examined':len(rows),'outcomes':counts}
 
 def choose(store,judge_blocked,index_blocked):
@@ -72,7 +75,7 @@ def choose(store,judge_blocked,index_blocked):
     row=db.execute("SELECT value FROM meta WHERE key='closure_fair_turn'").fetchone();turn=int(row[0]) if row else 0
     order='created' if turn%4==3 else "CASE WHEN created>=? THEN 0 ELSE 1 END,CASE WHEN created>=? THEN -created ELSE created END"
     args=(now,) if turn%4==3 else (now,now-3600,now-3600)
-    picked=db.execute("SELECT * FROM jobs WHERE state IN ('queued','retry') AND json_extract(payload,'$.kind')!='knowledge_review' AND available<=? ORDER BY "+order+" LIMIT 1",args).fetchone()
+    picked=db.execute("SELECT * FROM jobs WHERE state IN ('queued','retry') AND json_extract(payload,'$.kind') NOT IN ('knowledge_review','document','git') AND available<=? ORDER BY "+order+" LIMIT 1",args).fetchone()
     if picked:
         with db:db.execute("INSERT OR REPLACE INTO meta VALUES('closure_fair_turn',?)",(str(turn+1),))
     return picked
@@ -126,7 +129,7 @@ def judge_group(service,first,first_payload=None):
         model_payload={'batch':[{k:v for k,v in e.items() if not k.startswith('_')} for e in entries]}
         estimate=batch_estimate(model_payload);capacity=available_at(db,service.config,estimate)
         if estimate>service.config['max_tokens_per_day']:
-            with db:db.execute("UPDATE jobs SET state='context_budget_blocked',error='minimum request cannot fit configured daily budget' WHERE id=?",(first['id'],))
+            with db:db.execute("UPDATE jobs SET state='context_budget_blocked',error='minimum request cannot fit configured daily budget' WHERE id=? AND state IN ('queued','retry')",(first['id'],))
             return False
     if capacity>time.time()+1:
         ingest_delivery.defer(service.store,first['id'],'model_budget_exhausted',capacity-time.time(),shared_stage='judge');return False

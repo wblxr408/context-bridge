@@ -7,12 +7,12 @@ import sys
 import os
 import subprocess
 
-def _run_hook(home, deadline):
+def _run_hook(home, deadline, kind='codex'):
     # The caller owns stdout and the acknowledgement. The preparation process
     # may block on stdin, SQLite, local inference, or an unavailable listener.
     empty={'output':{},'receipt':None}
     command=[sys.executable,'-X','utf8',str(Path(__file__).resolve()),'hook','--home',str(home),
-             '--prepare-until',str(deadline-.08)]
+             '--prepare-until',str(deadline-.08),'--kind',kind]
     flags=getattr(subprocess,'CREATE_NO_WINDOW',0)
     env=os.environ.copy()
     job=None
@@ -61,7 +61,7 @@ def main():
     # Reserve time for Python process entry, transport flush and shutdown.
     deadline=time.monotonic()+1.75
     parser=argparse.ArgumentParser()
-    parser.add_argument('action',choices=['recall','reflect','page','hook','backfill','retry-failed','import-document','import-git','checkpoint-plan','checkpoint-apply','checkpoint-purge','checkpoint-restore'])
+    parser.add_argument('action',choices=['recall','reflect','page','hook','backfill','retry-failed','import-document','import-git','checkpoint-plan','checkpoint-apply','checkpoint-purge','checkpoint-restore','checkpoint-release'])
     parser.add_argument('query',nargs='?')
     parser.add_argument('--name')
     parser.add_argument('--scope')
@@ -78,11 +78,12 @@ def main():
     parser.add_argument('--drafts')
     parser.add_argument('--fraction',type=float,default=.8)
     parser.add_argument('--lane',choices=['ordinary','fast','count'],default='ordinary')
+    parser.add_argument('--owner-operation')
     parser.add_argument('--active-session',action='append',default=[])
     parser.add_argument('--prepare-until',type=float,help=argparse.SUPPRESS)
     args=parser.parse_args()
     if args.action=='hook' and args.prepare_until is None:
-        prepared=_run_hook(args.home,deadline)
+        prepared=_run_hook(args.home,deadline,args.kind or 'codex')
         print(json.dumps(prepared['output'],ensure_ascii=False),flush=True)
         if prepared['receipt']:
             from resource_client import RemoteRuntime
@@ -104,6 +105,7 @@ def main():
         elif args.action=='checkpoint-apply':
             if not args.source or not args.drafts:parser.error('Apply requires --source plan and --drafts reviewed summaries')
             result=engine.apply(load(args.source),load(args.drafts))
+        elif args.action=='checkpoint-release':result=engine.release(args.query,args.owner_operation,args.reason)
         elif args.action=='checkpoint-restore':result=engine.restore(args.query)
         else:result=engine.purge()
         print(json.dumps(result,ensure_ascii=False));return
@@ -125,7 +127,8 @@ def main():
             else:
                 if not args.scope:parser.error('Git import requires --scope repository')
                 count=import_git(store,args.scope,args.limit,args.after)
-            print(json.dumps({'queued':count,'status':'queued_not_yet_classified'}))
+            print(json.dumps({'queued':count,'status':'independent_source_review_required' if count else 'no_new_sources',
+                              'review':{'workspace':str(canonical_path(args.scope)),'list':'import-sources','resolve':'import-review'}}))
         finally:store.db.close()
         return
     if args.action=='backfill':
@@ -162,11 +165,12 @@ def main():
             if os.environ.get("BRIDGE_ORG_DB") and payload.get("hook_event_name") in ("Stop","TaskCompleted"):
                 from org_mcp import Task
                 Task().complete(payload)
-            # This entry is the directly installed Codex Hook. Only the SDK
-            # host supplies its own trusted task and compaction generation.
+            # Trust the installed invocation, not client identity or generation
+            # supplied in the event. Older installations default to Codex.
             payload.pop('task_id',None)
             payload.pop('context_generation',None)
-            payload['_native_codex_hook']=True
+            payload.pop('_native_codex_hook',None)
+            payload['_native_hook_client']=args.kind or 'codex'
             from memory_integration import prepare_hook
             result=prepare_hook(memory,payload,deadline=min(deadline,args.prepare_until))
         elif args.action=='recall':result=memory.recall(args.query,scope=args.scope)

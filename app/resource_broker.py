@@ -158,6 +158,9 @@ class ResourceBroker:
                     page['result']['tools'].append(copy.deepcopy(STATUS_TOOL))
                 for tool in page['result']['tools']:
                     if tool['name'] in WRITE_NAMES:
+                        tool.setdefault('inputSchema',{'type':'object'}).setdefault('properties',{})['operation_id']={
+                            'type':'string','minLength':1,'maxLength':128,
+                            'description':'Reuse for retries of this one write to the same project. A new edit requires a new ID.'}
                         tool['description']+=' Saves are durably queued and executed automatically when idle. queued is not saved. Track the returned write_id with memory_write_status; do not resubmit the same pending write.'
                 size+=len(json.dumps(page,ensure_ascii=False).encode('utf-8'))
                 if size>MAX_RESPONSE:raise ValueError('Memory tool catalog exceeds 8 MiB discovery budget')

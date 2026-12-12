@@ -352,7 +352,7 @@ def execute(c, op, d):
             gen = k.num(d["generation"])
             if gen != c.active.get("native_generation", 0):
                 k.fail(404, "Native generation unavailable")
-            parent = history[gen - 1]["program"]
+            parent = c.get("native_generation", str(gen))["program"]
         if "provider" in d:
             parent = {"provider": k.enum(d["provider"], PROVIDERS)}
         key = "native_bank_" + evo.ident(parent) + (f"_r{c.epoch}" if c.epoch else "")
@@ -398,8 +398,9 @@ def execute(c, op, d):
             c.put(key + "_event", request_id, {"input": d, "result": output})
         return output
     generation = k.num(d.get("generation"), 0)
-    if generation != len(history):
+    if generation != max((g["generation"] for g in history),default=0):
         k.fail(409, "Use the current native generation")
+    generation = max(generation, c.generation_floor.get("native_generation", 0))
     cases = c.all("feedback")
     if len(cases) < 2:
         k.fail(409, "Native evolution requires at least two scoped retrieval outcomes")

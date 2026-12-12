@@ -68,22 +68,27 @@ def bind_notes(db, key, refs):
     return result
 
 
-def recheck(db, key):
+def recheck(db, key, *, step=None, detect_only=False):
     changed = set()
     for step, source, stamp, root, path in db.execute(
         """SELECT b.step,b.source,coalesce(o.stamp,b.stamp),f.root,f.path FROM kn_step_files b
         LEFT JOIN kn_original_files f USING(team,scope,source)
-        LEFT JOIN kn_file_observations o USING(team,scope,step,source) WHERE b.team=? AND b.scope=?""",
-        key,
+        LEFT JOIN kn_file_observations o USING(team,scope,step,source) WHERE b.team=? AND b.scope=?"""
+        + (" AND b.step=?" if step is not None else ""),
+        (*key,step) if step is not None else key,
     ):
         observed = (source_stamp(root, path) if root else None) or "missing"
         if observed != stamp:
+            if detect_only:
+                return True
             changed.add(step)
             db.execute(
                 "INSERT OR REPLACE INTO kn_file_observations VALUES(?,?,?,?,?)",
                 (*key, step, source, observed),
             )
-    mark(db, key, changed, "source note changed")
+    if not detect_only:
+        mark(db, key, changed, "source note changed")
+    return bool(changed)
 
 
 def clock(db, key):
@@ -110,6 +115,8 @@ def mark(db, key, steps, reason, at=None):
     steps = set(steps)
     if not steps:
         return
+    import org_lifecycle
+    org_lifecycle.retire(db, key)
     at = time.time() if at is None else at
     db.executemany(
         "INSERT INTO kn_dirty_steps VALUES(?,?,?,?,?) ON CONFLICT(team,scope,step) DO UPDATE SET at=excluded.at,reason=excluded.reason",

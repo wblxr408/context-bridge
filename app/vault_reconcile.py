@@ -126,21 +126,8 @@ def handle(handler):
         if len(auth) == 1 and auth[0].startswith("Bearer ") and auth[0][7:]:
             token = auth[0][7:]
         elif getattr(handler.server, "direct", False) and not auth:
-            actors = handler.server.registry.list_local_actors()
-            if not actors:
-                fail(401, "没有可用的本机账户")
-            # An omitted identity is the same default as the direct workbench; never accept an arbitrary actor name.
-            ids = handler.headers.get_all("X-Bridge-Actor-Index", ["0"])
-            if (
-                len(ids) != 1
-                or not ids[0].isascii()
-                or not ids[0].isdecimal()
-                or len(ids[0]) > 4
-                or int(ids[0]) >= len(actors)
-            ):
-                fail(400, "本机身份无效")
-            actor = actors[int(ids[0])]
-            identity = (actor["team"], actor["member"])
+            from org_web import local_actor
+            identity = local_actor(handler)
         else:
             fail(401, "对齐查询需要成员身份")
         queries = json.loads(form["queries"][0])

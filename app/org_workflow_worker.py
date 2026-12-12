@@ -113,12 +113,17 @@ def request(cfg,method,suffix,payload=None):
 
 def pull(path,token,scope,issue):
     issue=wf.canonical_id(issue);reg=OrgRegistry(path)
-    with reg.transaction() as db:
+    def authorize(db):
         team,member,role=reg.identity(db,token or '',None)
         if role=='agent':wf.fail(403,'Agent may not import external issues')
         wf.scope_access(db,team,member,scope,'write')
-        cfg=wf.binding(db,team,scope,'paperclip')
-        code,record=request(cfg,'GET','/api/issues/'+issue)
+        return team,member,dict(wf.binding(db,team,scope,'paperclip'))
+    with reg.transaction(False) as db:
+        team,member,cfg=authorize(db)
+    code,record=request(cfg,'GET','/api/issues/'+issue)
+    with reg.transaction() as db:
+        if authorize(db)!=(team,member,cfg):
+            wf.fail(409,'Account or connector changed during import')
         if code==404:
             key=(team,scope,'paperclip',cfg['space'],wf.canon([cfg['endpoint'],issue]))
             cur=db.execute("""UPDATE wf_availability SET state='unavailable' WHERE team=? AND scope=? AND adapter=? AND space=?
@@ -200,43 +205,71 @@ def run_job(path,job_id,*,now=None):
             return set_state(db,j,'uncertain','Previous worker stopped after claiming delivery; verify the receiver')
         if j['status'] not in ('queued','retry') or j['next_at']>now:
             return {k:j[k] for k in ('id','status','reason','receipt','next_at')}
-        try:verify(db,j,now)
+        try:cfg=verify(db,j,now)
         except RegistryError as e:return set_state(db,j,'blocked',str(e))
         attempt=j['attempts']+1
-        # Commit this intent before network I/O. A crash after a remote write never silently replays it.
+        started=db.execute('SELECT finish_time FROM wf_started WHERE job_id=?',(job_id,)).fetchone()
+        if started:
+            db.execute("INSERT OR IGNORE INTO wf_completion_budget VALUES(?,?)",(job_id,j['attempts']))
+        initial=db.execute("SELECT start_attempt FROM wf_completion_budget WHERE job_id=?",(job_id,)).fetchone()
+        phase_attempt=attempt-initial[0] if initial else attempt
+        # Persist ownership before I/O. An interrupted write requires explicit reconciliation.
         db.execute("UPDATE wf_jobs SET status='sending',attempts=?,next_at=?,reason=NULL WHERE id=?",(attempt,now+30,job_id))
-    with reg.transaction() as db:
-        j=lookup(db)
-        if j['status']!='sending' or j['attempts']!=attempt:
-            return {k:j[k] for k in ('id','status','reason','receipt','next_at')}
-        try:
-            # The local write lock serializes revocation and the final authorization check with dispatch.
-            cfg=verify(db,j,clock());wire=json.loads(j['wire']);send_finish=True
-            if j['adapter']=='paperclip':
-                route='/api/issues/'+j['external_id'];code,issue=request(cfg,'GET',route)
-                if code==404:raise Transport('blocked','Target issue is unavailable')
-                if not isinstance(issue,dict) or issue.get('id')!=j['external_id'] or issue.get('companyId')!=cfg['space']:
-                    raise Transport('blocked','Remote issue identity/company does not match the binding')
-                verify(db,j,clock())
-                code,reply=request(cfg,'POST',route+'/comments',wire)
-                if not isinstance(reply,dict) or not isinstance(reply.get('id'),str) or not reply['id']:
-                    raise Transport('uncertain','Receiver accepted the write without an identifiable comment receipt')
-                receipt=wf.canon({'http_status':code,'comment_id':reply['id']})
+
+    def owned(row):
+        return row['status']=='sending' and row['attempts']==attempt
+
+    def current(row):
+        return {k:row[k] for k in ('id','status','reason','receipt','next_at')}
+
+    failure=None
+    paperclip=j['adapter']=='paperclip'
+    wire=json.loads(j['wire'])
+    try:
+        if paperclip:
+            route='/api/issues/'+j['external_id']
+            code,issue=request(cfg,'GET',route)
+            if code==404:raise Transport('blocked','Target issue is unavailable')
+            if not isinstance(issue,dict) or issue.get('id')!=j['external_id'] or issue.get('companyId')!=cfg['space']:
+                raise Transport('blocked','Remote issue identity/company does not match the binding')
+            route+='/comments'
+        else:
+            route='/api/v1/lineage'
+            if started:wire['eventTime']=started[0]
             else:
-                started=db.execute('SELECT finish_time FROM wf_started WHERE job_id=?',(job_id,)).fetchone()
-                if started:wire['eventTime']=started[0]
-                else:
-                    wire['eventType']='START';wire.pop('outputs',None);send_finish=False
-                code,_=request(cfg,'POST','/api/v1/lineage',wire)
-                receipt=wf.canon({'http_status':code,'run_id':wire['run']['runId'],'event_type':wire['eventType']})
-            if send_finish:return set_state(db,j,'done',receipt=receipt)
-            db.execute('INSERT INTO wf_started VALUES(?,?,?)',(job_id,receipt,wf.instant()))
-            set_state(db,j,'queued',reason='START acknowledged; COMPLETE pending',receipt=receipt)
-        except RegistryError as e:return set_state(db,j,'blocked',str(e))
-        except Transport as e:
-            kind='blocked' if e.kind=='retry' and attempt>=8 else e.kind
-            delay=min(86400,60*2**min(attempt-1,11)) if kind=='retry' else 0
-            return set_state(db,j,kind,str(e),retry_at=now+delay if delay else 0)
+                wire['eventType']='START'
+                wire.pop('outputs',None)
+
+        # The committed dispatch decision is the authorization boundary. No other
+        # team is blocked by an external read, upload, or response body.
+        with reg.transaction() as db:
+            row=lookup(db)
+            if not owned(row):return current(row)
+            cfg=verify(db,row,clock())
+            db.execute("UPDATE wf_jobs SET next_at=? WHERE id=?",(clock()+30,job_id))
+        code,reply=request(cfg,'POST',route,wire)
+        if paperclip:
+            if not isinstance(reply,dict) or not isinstance(reply.get('id'),str) or not reply['id']:
+                raise Transport('uncertain','Receiver accepted the write without an identifiable comment receipt')
+            receipt=wf.canon({'http_status':code,'comment_id':reply['id']})
+        else:
+            receipt=wf.canon({'http_status':code,'run_id':wire['run']['runId'],'event_type':wire['eventType']})
+    except RegistryError as e:
+        failure=Transport('blocked',str(e))
+    except Transport as e:
+        failure=e
+
+    with reg.transaction() as db:
+        row=lookup(db)
+        if not owned(row):return current(row)
+        if failure:
+            kind='blocked' if failure.kind=='retry' and phase_attempt>=8 else failure.kind
+            delay=min(86400,60*2**min(phase_attempt-1,11)) if kind=='retry' else 0
+            return set_state(db,row,kind,str(failure),receipt=row['receipt'],retry_at=clock()+delay if delay else 0)
+        if paperclip or started:return set_state(db,row,'done',receipt=receipt)
+        db.execute('INSERT INTO wf_started VALUES(?,?,?)',(job_id,receipt,wf.instant()))
+        db.execute('INSERT INTO wf_completion_budget VALUES(?,?)',(job_id,attempt))
+        set_state(db,row,'queued',reason='START acknowledged; COMPLETE pending',receipt=receipt)
     # Persist the START receipt before acquiring a new lease and checking current authority for COMPLETE.
     return run_job(path,job_id,now=fixed)
 
@@ -247,11 +280,17 @@ def reconcile(path,job_id,outcome,evidence):
     with reg.transaction() as db:
         j=db.execute('SELECT * FROM wf_jobs WHERE id=?',(job_id,)).fetchone()
         if not j:wf.fail(404,'Unknown job')
-        if j['status']!='uncertain':wf.fail(409,'Only an uncertain delivery can be reconciled')
+        if j['status']=='blocked' and outcome=='verified_absent' and j['adapter']=='openlineage' and db.execute(
+                'SELECT 1 FROM wf_started WHERE job_id=?',(job_id,)).fetchone():
+            verify(db,j,int(time.time()))
+            db.execute('INSERT OR REPLACE INTO wf_completion_budget VALUES(?,?)',(job_id,j['attempts']))
+        elif j['status']!='uncertain':
+            wf.fail(409,'Only an uncertain delivery or a verified missing COMPLETE can be reconciled')
         wf.audit(db,j['team'],'[host]','workflow-reconcile',{'id':job_id,'scope':j['scope'],'outcome':outcome,'evidence':evidence})
         if outcome=='accepted' and j['adapter']=='openlineage' and not db.execute(
                 'SELECT 1 FROM wf_started WHERE job_id=?',(job_id,)).fetchone():
             db.execute('INSERT INTO wf_started VALUES(?,?,?)',(job_id,evidence,wf.instant()))
+            db.execute('INSERT INTO wf_completion_budget VALUES(?,?)',(job_id,j['attempts']))
             return set_state(db,j,'queued',reason='START receipt reconciled; COMPLETE pending',receipt=evidence)
         return set_state(db,j,'done',receipt=evidence) if outcome=='accepted' else set_state(db,j,'retry','Host verified absence: '+evidence)
 

@@ -28,6 +28,13 @@ ACTIONS = {"memory-decay", "memory-archive", "generation-review", "generation-st
 
 
 def migrate(db):
+    # Reconcile pointers left by older source-retirement transactions.
+    if not db.execute("SELECT 1 FROM lineage_upgrades WHERE name='retired-generations-v1'").fetchone():
+        db.execute("""UPDATE org_generations SET state='needs_reeval' WHERE state!='rolled_back'
+            AND EXISTS(SELECT 1 FROM kn_derived_retirement d WHERE d.team=org_generations.team
+            AND d.scope=org_generations.scope AND d.kind=org_generations.kind
+            AND d.id=CAST(org_generations.generation AS TEXT))""")
+        db.execute("INSERT INTO lineage_upgrades VALUES('retired-generations-v1')")
     if db.execute(
         "SELECT 1 FROM lineage_upgrades WHERE name='intelligent-org-workflow-v1'"
     ).fetchone():
@@ -264,7 +271,7 @@ def govern(db, key, member, role, d, *, evidence=None, inspect=False):
     return {"generation": gen, "active": active(db, key, kind), "transition": state}
 
 
-def assess(reg, token, d):
+def assess(reg, token, d, *, direct_identity=None):
     """Score an isolated scoped snapshot. Activate and rollback never wait for a model."""
     import sqlite3
     import org_access
@@ -275,20 +282,26 @@ def assess(reg, token, d):
 
     def principal(db):
         oid = org_access.introspect(token[5:]) if token.startswith("oidc:") else None
-        team, member, role = reg.identity(db, token, oid)
+        team, member, role = reg.identity(db, token, oid, direct_identity=direct_identity)
         org_access.require_scope(db, team, member, scope, "review")
         return (team, scope), member, role
 
     scratch = sqlite3.connect(":memory:")
     try:
         scratch.executescript(corpus_schema + SCHEMA)
+        from org_memory_freshness import recheck
+        with reg.transaction() as db:
+            key, member, role = principal(db)
+            recheck(db, key)
         with reg.transaction(False) as db:
             key, member, role = principal(db)
             kind, gen, current = govern(db, key, member, role, d, inspect=True)
             before = revision(db, key)
             records = db.execute(
-                """SELECT rowid,* FROM kn_memory_records WHERE team=? AND scope=?
-                AND kind IN ('raw','compilation','insight_id','feedback','native_generation','generation')""",
+                """SELECT r.rowid,r.* FROM kn_memory_records r WHERE team=? AND scope=?
+                AND kind IN ('raw','compilation','insight_id','feedback','native_generation','generation')
+                AND NOT EXISTS(SELECT 1 FROM kn_derived_retirement d WHERE
+                (r.team,r.scope,r.kind,r.id)=(d.team,d.scope,d.kind,d.id))""",
                 key,
             )
             scratch.executemany(
@@ -299,7 +312,10 @@ def assess(reg, token, d):
                 "INSERT INTO memory_state VALUES(?,?,?,?,?)",
                 db.execute("SELECT * FROM memory_state WHERE team=? AND scope=?", key),
             )
+            scratch.executemany("INSERT INTO kn_dirty_steps VALUES(?,?,?,?,?)",
+                                db.execute("SELECT * FROM kn_dirty_steps WHERE team=? AND scope=?",key))
         corpus = Corpus(scratch, *key)
+        corpus.decayed = {r[0] for r in scratch.execute("SELECT step FROM memory_state WHERE reason='decayed'")}
         parent = corpus.get(kind, str(current)) if current else None
         evidence = compare(
             corpus,
@@ -309,7 +325,7 @@ def assess(reg, token, d):
             shadow=d["transition"] == "shadow",
         )
         with reg.transaction() as db:
-            if principal(db) != (key, member, role) or before != revision(db, key):
+            if principal(db) != (key, member, role) or before != revision(db, key) or recheck(db,key,detect_only=True):
                 fail(409, "Generation changed during evaluation")
             return govern(db, key, member, role, d, evidence=evidence)
     finally:

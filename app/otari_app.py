@@ -36,7 +36,8 @@ def main():
                 application, port = create_mcp_app(memory, config), args.port if args.port is not None else 8766
             else:
                 from otari_workbench import create_app
-                application, port = create_app(ResearchWorkflow(memory, config)), args.port if args.port is not None else 8765
+                application = create_app(ResearchWorkflow(memory, config), config_path=args.config.resolve())
+                port = args.port if args.port is not None else 8765
             uvicorn.run(application, host='127.0.0.1', port=port, access_log=False)
     finally:
         memory.close()

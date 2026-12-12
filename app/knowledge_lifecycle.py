@@ -49,6 +49,14 @@ def trust(n):
     meta={**n['meta'],**n.get('_effective_meta',{})}
     return (key(meta.get('status'))=='verified',bool(meta.get('verified_at') or meta.get('last_verified')),str(n.get('date','')),n['path'])
 
+def governance_summary(record):
+    """List and excerpt consumers can fetch full review evidence via governance."""
+    from copy import deepcopy
+    summary = {k:v for k,v in record.items() if not k.startswith('_')}
+    if isinstance(record.get('admission'),dict):
+        summary['admission'] = {k:v for k,v in record['admission'].items() if k!='evidence'}
+    return deepcopy(summary)
+
 def consolidate_rows(rows):
     groups={};result=[]
     for row in rows:

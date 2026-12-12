@@ -91,11 +91,11 @@ class OrganizationWeb(unittest.TestCase):
         self.addCleanup(srv.shutdown)
         host, port = srv.server_address
 
-        def post_direct(path, action, data=None, actor_idx=None, origin=None):
+        def post_direct(path, action, data=None, actor=None, origin=None):
             conn = http.client.HTTPConnection(host, port, timeout=5)
             headers = {"Content-Type": "application/json", "Origin": origin or f"http://{host}:{port}"}
-            if actor_idx is not None:
-                headers["X-Bridge-Actor-Index"] = str(actor_idx)
+            if actor is not None:
+                headers["X-Bridge-Actor"] = actor["selection"]
             try:
                 conn.request("POST", path, json.dumps({"action": action, "data": data or {}}), headers)
                 resp = conn.getresponse()
@@ -104,39 +104,29 @@ class OrganizationWeb(unittest.TestCase):
             finally:
                 conn.close()
 
-        conn = http.client.HTTPConnection(host, port, timeout=5)
-        try:
-            conn.request("GET", "/", headers={"Host": f"{host}:{port}"})
-            resp = conn.getresponse()
-            html = resp.read().decode("utf-8")
-            self.assertEqual(resp.status, 200)
-            self.assertIn("is-direct", html)
-            self.assertIn('"enabled": true', html)
-            self.assertNotIn(rev_tok, html)
-            self.assertNotIn(mem_tok, html)
-            self.assertNotIn(ag_tok, html)
-        finally:
-            conn.close()
+        st, options = post_direct("/api", "view")
+        self.assertEqual(st, 200)
+        self.assertEqual(set(options), {"actors"})
+        actors = {actor["member"]:actor for actor in options["actors"]}
+        self.assertEqual(set(actors), {"审核甲", "成员乙", "代理丙"})
+        for actor in actors.values():
+            self.assertEqual(set(actor), {"team", "member", "role", "scope", "selection"})
+            self.assertTrue({rev_tok, mem_tok, ag_tok}.isdisjoint(actor.values()))
 
-        # Default actor (index 0) is reviewer; no Bearer token needed
-        st, v0 = post_direct("/api", "view")
+        st, v0 = post_direct("/api", "view", actor=actors["审核甲"])
         self.assertEqual(st, 200, v0)
         self.assertEqual((v0["team"], v0["member"], v0["role"]), ("本地知识库", "审核甲", "reviewer"))
-
-        # /api/memory also works without token for human actors
-        st_mem, mem_res = post_direct("/api/memory", "knowledge_memory", {"scope": "研发", "op": "read", "layer": "index"}, actor_idx=1)
+        st_mem, mem_res = post_direct("/api/memory", "knowledge_memory", {"scope": "研发", "op": "read", "layer": "index"}, actor=actors["成员乙"])
         self.assertEqual(st_mem, 200, mem_res)
         self.assertEqual(mem_res, {"runs": []})
 
-        # Foreign Origin is STILL blocked even in direct mode
-        st_csrf, _ = post_direct("/api", "view", origin="https://evil.example")
+        st_csrf, _ = post_direct("/api", "view", actor=actors["审核甲"], origin="https://evil.example")
         self.assertEqual(st_csrf, 403)
 
-        # Agent actor (index 2) keeps strict role isolation
-        st_ag, v_ag = post_direct("/api", "view", actor_idx=2)
+        st_ag, v_ag = post_direct("/api", "view", actor=actors["代理丙"])
         self.assertEqual(st_ag, 200, v_ag)
         self.assertEqual((v_ag["member"], v_ag["role"], v_ag["scope"]), ("代理丙", "agent", "研发"))
-        st_ag_mem, _ = post_direct("/api/memory", "knowledge_memory", {"scope": "研发", "op": "read", "layer": "index"}, actor_idx=2)
+        st_ag_mem, _ = post_direct("/api/memory", "knowledge_memory", {"scope": "研发", "op": "read", "layer": "index"}, actor=actors["代理丙"])
         self.assertEqual(st_ag_mem, 403)
 
         # Revoking an actor immediately removes them from local direct access

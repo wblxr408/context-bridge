@@ -139,7 +139,17 @@ window.mountOrgWorkflow = function (root, act, v) {
       const row = add(jobs, "div", undefined, "job-line");
       add(row, "span", r.adapter + " ｜ " + r.external_id + " ｜ " + r.edition);
       add(row, "span", r.state, "tag muted");
+      button(row, "查看原始记录", async () => {
+        const detail = await act("workflow-detail", {id:r.id});
+        if (live()) add(row, "pre", pretty(detail.record));
+      });
     }
+    if (data.next_external) button(jobs, "加载更早的记录", async () => {
+      const next = await act("workflow-page",{external_limit:30,external_before:data.next_external});
+      if (!live()) return;
+      data = {...data, next_external:next.next_external, external_records:[...data.external_records,...next.external_records]};
+      showJobs();
+    });
   }
   button(exchange, "登记待同步作业", async () => {
     await act("workflow-enqueue", { scope: sc.value, key: key.value, adapter: adapter.value, external_id: external.value, rule: rr.value, version: Number(rv.value), task: tt.value, result: rt.value });

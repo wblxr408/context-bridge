@@ -22,6 +22,7 @@ from canonical import canonical_path
 from capture_sanitizer import sanitize_capture, clean_text, require_safe_identity
 from event_identity import SCHEMA as SOURCE_EVENT_SCHEMA, source_identity, admit_event, identity_status, workspace_key
 from native_event_stream import SCHEMA as NATIVE_EVENT_SCHEMA, capture_record, list_events, read_event_range, native_timeline, reindex_timeline
+from native_event_stream import is_final_message
 from capture_policy import SCHEMA as CAPTURE_SCHEMA, claim_owner, delegate_hook, capture_status
 from learning_origin import POLICY as ORIGIN_POLICY, project_candidate
 from capture_rules import learning_row
@@ -63,11 +64,24 @@ def meaningful(user, final):
     return explicit or (len(text.strip()) >= 100 and bool(SIGNAL.search(text)))
 
 
+def _end_turn(context):
+    for key in ('user','final','turn_id','_native_user_flags','_raw_user_event'):
+        context.pop(key,None)
+
+
 def reduce_record(kind, row, context):
     """Returns at most one completed-turn candidate. Never reads reasoning blocks."""
     candidate = None
     if kind == 'codex':
         p = row.get('payload', {})
+        incoming=p.get('turn_id') or row.get('turn_id')
+        if row.get('type')=='session_meta' or (incoming and context.get('turn_id') and str(incoming)!=context['turn_id']):
+            _end_turn(context)
+            context.pop('task_id',None)
+        if row.get('type')=='event_msg' and p.get('type') in {'task_aborted','turn_aborted','session_end'}:
+            _end_turn(context)
+            context.pop('task_id',None)
+            return None
         if row.get('type') in {'turn_context','event_msg'} and p.get('task_id'):
             context['task_id']=p['task_id']
         if row.get('type') == 'session_meta':
@@ -75,15 +89,14 @@ def reduce_record(kind, row, context):
             context['session'] = str(p.get('id', p.get('session_id', '')))
         if row.get('type')=='turn_context' and p.get('cwd'):
             context['cwd']=clean(p['cwd'],500)
-        if row.get('type')=='turn_context' and p.get('turn_id'):
-            context['turn_id']=str(p['turn_id'])
+        if incoming:context['turn_id']=str(incoming)
         if row.get('type') == 'response_item' and p.get('type') == 'message':
             role = p.get('role')
             text = content_text(p.get('content'))
             if role == 'user':
                 context['user'] = clean(text, None)
                 context['_native_user_flags'] = {'is_meta':bool(p.get('isMeta') or row.get('isMeta')), 'is_compact_summary':bool(p.get('isCompactSummary') or row.get('isCompactSummary'))}
-            if role == 'assistant' and p.get('phase', p.get('channel')) == 'final':
+            if role == 'assistant' and is_final_message(p):
                 context['final'] = clean(text, None)
         if row.get('type') == 'event_msg' and p.get('type') in ('task_complete', 'turn_complete','task_failed'):
             final = clean(p.get('last_agent_message') or context.get('final', ''), None)
@@ -103,6 +116,7 @@ def reduce_record(kind, row, context):
         if row.get('type') == 'user':
             text = content_text(message.get('content'))
             if text:
+                context.pop('last_task_candidate',None)
                 context['user'] = clean(text, None)
                 context['_native_user_flags'] = {'is_meta':bool(row.get('isMeta')), 'is_compact_summary':bool(row.get('isCompactSummary'))}
         if row.get('type') == 'assistant':
@@ -118,17 +132,20 @@ def reduce_record(kind, row, context):
                              'final': clean('\n'.join(context.get('parts', [])), None),
                              'cwd': context.get('cwd', ''), 'marker': str(mid)}
                 context['parts'] = []
-                context['last_task_candidate']=dict(candidate)
         if row.get('type')=='result' and context.get('last_task_candidate'):
             candidate=dict(context.pop('last_task_candidate'))
+            if row.get('task_id') and candidate.get('_task_id') and row['task_id']!=candidate['_task_id']:return None
             context['task_id']=row.get('task_id') or context.get('task_id') or candidate['marker']
-            candidate['marker']=str(row.get('uuid') or (candidate['marker']+'-terminal'))
-            candidate['final']=clean(row.get('result') or candidate['final'],None)
+            candidate.pop('_task_id',None)
     if candidate:
         from task_experience import terminal_case
         candidate["task_case"]=terminal_case(row,context,candidate["marker"])
         for field in ('_native_user_flags','_raw_user_event'):
             if field in context:candidate[field]=context[field]
+        if kind=='claude' and row.get('type')=='assistant':
+            context['last_task_candidate']={**candidate,'_task_id':context.get('task_id')}
+        _end_turn(context)
+        if kind=='codex' or row.get('type')=='result':context.pop('task_id',None)
     return candidate
 
 
@@ -175,6 +192,13 @@ class Store:
     def stream_status(self,**options):return stream_cursor.status(self,**options)
     def submit_deliveries(self,items):return ingest_delivery.submit(self,items)
     def drain_deliveries(self,**options):return ingest_delivery.drain(self,**options)
+    def resolve_deliveries(self,ids,reason):return ingest_delivery.resolve(self,ids,reason)
+    def import_sources(self,workspace,**options):
+        from history_import import import_sources
+        return import_sources(self,workspace,**options)
+    def review_imports(self,workspace,ids,decision,reason):
+        from history_import import review_imports
+        return review_imports(self,workspace,ids,decision,reason)
     def queue_status(self,workspace=None,**options):return ingest_delivery.status(self,workspace,**options)
     def cancel_jobs(self,ids,reason):return ingest_delivery.cancel(self,ids,reason)
 
@@ -187,6 +211,16 @@ class Store:
         if stats is not None:stats['raw_events']=stats.get('raw_events',0)+outcomes.count('inserted')
         c=reduce_record(kind,learning_row(kind,record,context),context)
         if not c or not c['final']:return 0
+        if kind=='claude' and record.get('type')=='result':
+            # Receipts close an existing message. Even without session/workspace
+            # coordinates they must not acquire a second source-position identity.
+            binding=c.pop('_binding',None)
+            if binding:
+                if binding['session']==context.get('session') and binding.get('job'):
+                    from task_experience import bind_terminal_outcome
+                    bind_terminal_outcome(self.db,binding['event'],binding['job'],c['task_case'])
+                return 0
+            if not (c.get('cwd') and c.get('marker') and context.get('session')):return 0
         since=self.db.execute("SELECT value FROM meta WHERE key='since'").fetchone()
         if since and not history and record.get('timestamp'):
             try:
@@ -205,6 +239,11 @@ class Store:
         if admitted['outcome'] in {'inserted','duplicate'} and learning['_origin']['eligible_for_learning']:
             from task_experience import retain_turn
             retain_turn(self.db,kind,context.get('session'),event['id'],learning)
+            if kind=='claude' and record.get('type')=='assistant':
+                context['last_task_candidate']['_binding']={'session':context.get('session'),'event':event['id'],'job':admitted['job_id']}
+            if kind=='claude' and record.get('type')=='result' and admitted['outcome']=='duplicate':
+                from task_experience import bind_terminal_outcome
+                bind_terminal_outcome(self.db,event['id'],admitted['job_id'],learning['task_case'])
         inserted=int(admitted['outcome']=='inserted')
         if stats is not None:
             name=state if inserted else admitted['outcome'];stats[name]=stats.get(name,0)+1
@@ -485,7 +524,15 @@ class Service:
             except (OSError,sqlite3.Error):
                 with self.lock:self.catalog_gap=True
                 logging.exception('Catalog event application deferred; original sources retained')
+        # Several consecutive renames can arrive in a single notification
+        # batch. Only the final destination of each chain can still be read.
+        destinations={}
         for source,destination in moves:
+            prior=destinations.pop(source,source)
+            destinations[destination]=prior
+            if not source.endswith('.jsonl'):events.discard(source)
+        for destination,source in destinations.items():
+            if source==destination:continue
             for kind,root in self.roots():
                 if Path(source).is_relative_to(root) and 'subagents' not in Path(source).parts and (source.endswith('.jsonl') or self.store.db.execute('SELECT 1 FROM stream_aliases WHERE read_path=?',(source,)).fetchone()):
                     try:self.store.ingest_rotated(source,destination,kind)
@@ -522,26 +569,26 @@ class Service:
         if not job: return
         jid=job['id']; payload=json.loads(job['payload']);callid=None
         try:
-            if ingest_delivery.checkpoint(self.store,jid,'preparing'):return
+            if ingest_delivery.checkpoint(self.store,jid,'preparing',expected=job['state']):return
             processed=sanitize_capture(payload,'memory')
             payload=processed.value
             payload['_capture']=processed.provenance()
-            with db: db.execute('UPDATE jobs SET payload=? WHERE id=?',(json.dumps(payload,ensure_ascii=False),jid))
+            with db: db.execute('UPDATE jobs SET payload=? WHERE id=? AND state=?',(json.dumps(payload,ensure_ascii=False),jid,job['state']))
             if job['state']=='awaiting_index':
                 files=json.loads(job['files'])
                 from capture_publication import repair
                 if repair(self,job,payload,files):return
                 verify_files(self.config,files)
-                with db: db.execute("UPDATE jobs SET state='saved',error=NULL WHERE id=?",(jid,))
+                with db: db.execute("UPDATE jobs SET state='saved',error=NULL WHERE id=? AND state='awaiting_index'",(jid,))
                 return
             learning=project_candidate(payload,payload.get('_event',{}).get('id') or jid)
             from task_experience import task_payload
             learning=task_payload(db,payload.get('_event',{}).get('id') or jid,learning)
             prior_policy=payload.get('_origin',{}).get('learning_policy')
             payload['_origin']=learning['_origin']
-            with db:db.execute('UPDATE jobs SET payload=? WHERE id=?',(json.dumps(payload,ensure_ascii=False),jid))
+            with db:db.execute('UPDATE jobs SET payload=? WHERE id=? AND state=?',(json.dumps(payload,ensure_ascii=False),jid,job['state']))
             if not learning['_origin']['eligible_for_learning'] or not meaningful(learning['user'],learning['final']):
-                with db:db.execute("UPDATE jobs SET state='filtered',error=NULL WHERE id=?",(jid,))
+                with db:db.execute("UPDATE jobs SET state='filtered',error=NULL WHERE id=? AND state=?",(jid,job['state']))
                 return
             # Old results may quote generated history that is absent from the new
             # learning view. Preserve their audit/charges and rejudge once.
@@ -549,7 +596,7 @@ class Service:
                 with db:
                     db.execute('CREATE TABLE IF NOT EXISTS origin_rejudgments(job_id TEXT,prior_result TEXT,rejudged_at REAL)')
                     db.execute('INSERT INTO origin_rejudgments VALUES(?,?,?)',(jid,job['result'],time.time()))
-                    db.execute("UPDATE jobs SET state='queued',result=NULL,available=? WHERE id=?",(time.time(),jid))
+                    db.execute("UPDATE jobs SET state='queued',result=NULL,available=? WHERE id=? AND state='ready_to_save'",(time.time(),jid))
                 return
             payload=learning
             if job['state']=='ready_to_save':
@@ -559,11 +606,11 @@ class Service:
                     with db:
                         db.execute('CREATE TABLE IF NOT EXISTS admission_rejudgments(job_id TEXT,prior_result TEXT,rejudged_at REAL)')
                         db.execute('INSERT INTO admission_rejudgments VALUES(?,?,?)',(jid,job['result'],time.time()))
-                        db.execute("UPDATE jobs SET state='queued',result=NULL,available=? WHERE id=?",(time.time(),jid))
+                        db.execute("UPDATE jobs SET state='queued',result=NULL,available=? WHERE id=? AND state='ready_to_save'",(time.time(),jid))
                     return
-                with db: db.execute('UPDATE jobs SET result=? WHERE id=?',(json.dumps(envelope,ensure_ascii=False),jid))
+                with db: db.execute("UPDATE jobs SET result=? WHERE id=? AND state='ready_to_save'",(json.dumps(envelope,ensure_ascii=False),jid))
                 notes=validate_notes(envelope['judgment'],payload,envelope['existing'])
-                if ingest_delivery.checkpoint(self.store,jid,'saving'):return
+                if ingest_delivery.checkpoint(self.store,jid,'saving',expected='ready_to_save'):return
                 files=save_notes(self.config,jid,payload,notes)
                 retained=capture_claims(self.memory,jid,payload,notes)
                 from admission import finalize_capture
@@ -571,7 +618,7 @@ class Service:
                 from memory_integration import rebuild_capture
                 rebuild_capture(self.memory,payload,notes)
                 with db:
-                    db.execute('UPDATE jobs SET state=?,files=?,available=?,error=NULL WHERE id=?',
+                    db.execute("UPDATE jobs SET state=?,files=?,available=?,error=NULL WHERE id=? AND state='ready_to_save'",
                         ('awaiting_index' if files else 'skipped',json.dumps(files),time.time()+10,jid))
                 return
             from closure_queue import judge_group
@@ -587,13 +634,14 @@ class Service:
             current=db.execute('SELECT state FROM jobs WHERE id=?',(jid,)).fetchone()[0]
             if current=='ready_to_save': state='ready_to_save' if attempt<3 else 'failed'
             if job['state']=='awaiting_index' and attempt>=6: state='verification_failed'
-            with db:
-                db.execute('UPDATE jobs SET state=?,attempts=?,available=?,error=? WHERE id=?',
-                    (state,attempt,time.time()+min(3600,300*attempt),clean(str(exc),1200),jid))
             transient=isinstance(exc,(TimeoutError,ConnectionError,OSError)) or any(s in str(exc).lower() for s in ('busy','deadline','unavailable','timed out','worker exited','disconnected'))
             if transient:
                 state='awaiting_index' if job['state']=='awaiting_index' else 'ready_to_save' if current=='ready_to_save' else 'retry'
-                with db:db.execute('UPDATE jobs SET state=? WHERE id=?',(state,jid))
+
+            with db:
+                changed=db.execute("UPDATE jobs SET state=?,attempts=?,available=?,error=? WHERE id=? AND state=? AND state!='cancelled'",
+                    (state,attempt,time.time()+min(3600,300*attempt),clean(str(exc),1200),jid,current))
+                if not changed.rowcount:return
             reason='index_unavailable' if job['state']=='awaiting_index' else 'resource_unavailable' if transient or any(s in str(exc).lower() for s in ('model metadata','failed to refresh available models')) else 'evaluation_failed'
             shared='index' if job['state'] in {'awaiting_index','ready_to_save'} else 'judge'
             ingest_delivery.defer(self.store,jid,reason,min(3600,300*attempt),shared_stage=shared if reason in {'index_unavailable','resource_unavailable'} else None)
@@ -707,7 +755,9 @@ class Service:
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('command',choices=['watch','status','stop','scan','events','stream','stream-get','capture-hook','capture-status','timeline','timeline-reindex','delivery-submit','delivery-drain','queue-status','jobs-cancel','streams-status','batch-status','batch-reconcile'])
+    queue_commands={'delivery-submit','delivery-drain','delivery-resolve','import-sources','import-review',
+                    'queue-status','jobs-cancel','streams-status','batch-status','batch-reconcile'}
+    parser.add_argument('command',choices=['watch','status','stop','scan','events','stream','stream-get','capture-hook','capture-status','timeline','timeline-reindex',*sorted(queue_commands)])
     parser.add_argument('--home',default=str(DEFAULT_HOME))
     parser.add_argument('--event-id')
     parser.add_argument('--offset',type=int,default=0)
@@ -728,8 +778,9 @@ def main():
     parser.add_argument('--input',type=Path)
     parser.add_argument('--ids',help='JSON exact selected IDs')
     parser.add_argument('--reason')
+    parser.add_argument('--decision',choices=['reference','rejected'])
     args=parser.parse_args(); home=Path(args.home); home.mkdir(parents=True,exist_ok=True)
-    if args.command in {'delivery-submit','delivery-drain','queue-status','jobs-cancel','streams-status','batch-status','batch-reconcile'}:
+    if args.command in queue_commands:
         store=Store(home)
         try:
             if args.command in {'delivery-submit','batch-reconcile'}:
@@ -745,6 +796,9 @@ def main():
                 from capture_batches import status as batch_status
                 output=batch_status(store,limit=args.limit)
             elif args.command=='delivery-drain':output=store.drain_deliveries(ids=json.loads(args.ids) if args.ids else None,limit=args.limit)
+            elif args.command=='delivery-resolve':output=store.resolve_deliveries(json.loads(args.ids),args.reason)
+            elif args.command=='import-sources':output=store.import_sources(args.workspace,limit=args.limit,offset=args.offset,source=args.file)
+            elif args.command=='import-review':output=store.review_imports(args.workspace,json.loads(args.ids),args.decision,args.reason)
             elif args.command=='jobs-cancel':output=store.cancel_jobs(json.loads(args.ids),args.reason)
             elif args.command=='streams-status':output=store.stream_status(limit=args.limit)
             else:output=store.queue_status(args.workspace,limit=args.limit)

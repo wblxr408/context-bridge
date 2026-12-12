@@ -39,6 +39,8 @@ CREATE TABLE IF NOT EXISTS org_leases(
  root TEXT, version TEXT, caps TEXT, expires INTEGER, calls INTEGER, tokens INTEGER,
  identity_epoch TEXT, sponsor_epoch TEXT, secret TEXT UNIQUE, revoked INTEGER DEFAULT 0);
 CREATE INDEX IF NOT EXISTS lease_resource ON org_leases(team,scope,task,actor);
+CREATE TABLE IF NOT EXISTS org_model_holds(
+ id TEXT, lease TEXT, tokens INTEGER, PRIMARY KEY(id,lease));
 CREATE TABLE IF NOT EXISTS org_actor_caps(team TEXT,actor TEXT,caps TEXT,PRIMARY KEY(team,actor));
 CREATE TABLE IF NOT EXISTS org_board(id INTEGER PRIMARY KEY, root TEXT, actor TEXT, body TEXT);
 """
@@ -173,6 +175,7 @@ def reclaim(db, team):
         WHERE r.team=? AND r.kind='coevo_open'""",
         (team,),
     )
+    db.execute("DELETE FROM org_model_holds WHERE lease IN (SELECT id FROM org_leases WHERE team=? AND revoked=1)", (team,))
     db.execute(
         "DELETE FROM org_board WHERE root IN (SELECT id FROM org_leases WHERE team=? AND revoked=1)",
         (team,),

@@ -3,6 +3,7 @@ import argparse
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
+import hmac
 import heapq
 import json
 import os
@@ -105,6 +106,13 @@ def clean(value, key, limit=240):
 
 def payload(action, data):
     fields = FIELDS.get(action)
+    if action=='view':
+        fields=tuple(k for k in ('external_limit','external_before') if k in data)
+    if action=='publish' and 'reason' in data:
+        if data['reason']=='':
+            data={k:v for k,v in data.items() if k!='reason'}
+        else:
+            fields=(*fields,'reason')
     if action in ('publish','withdraw') and isinstance(data,dict):
         fields=(*fields,'review_policy')
         data={'review_policy':'historical',**data}
@@ -113,7 +121,7 @@ def payload(action, data):
     out = {}
     for key in fields:
         v = data[key]
-        if key in ('base','version','review_id','against'):
+        if key in ('base','version','review_id','against','external_limit','external_before'):
             if type(v) is not int or not (int(key in ('version','review_id')) <= v < 2**63):
                 raise RegistryError(400, f'Invalid integer {key}')
             out[key] = v
@@ -453,23 +461,32 @@ class OrgRegistry:
                                 AND NOT EXISTS (SELECT 1 FROM rules rr WHERE rr.team=e.team AND rr.rule=e.rule AND NOT project_visible(rr.scope))))
                               ORDER BY e.id DESC""")}
 
+    @staticmethod
+    def _selection(db, row):
+        secret = db.execute('SELECT secret FROM org_signing WHERE singleton=1').fetchone()[0]
+        payload = json.dumps([row[k] for k in ('team','member','role','token')]).encode()
+        return hmac.new(secret, b'direct-actor/v1:' + payload, hashlib.sha256).hexdigest()
+
     def list_local_actors(self):
         with self.transaction(write=False) as db:
-            rows=db.execute("""SELECT m.team,m.member,m.role,COALESCE(g.scope,'') AS scope
+            rows=db.execute("""SELECT m.team,m.member,m.role,m.token,COALESCE(g.scope,'') AS scope
                             FROM members m LEFT JOIN agent_grants g ON g.team=m.team AND g.member=m.member
                             LEFT JOIN members s ON s.team=g.team AND s.member=g.sponsor
                             WHERE m.token IS NOT NULL AND NOT EXISTS (SELECT 1 FROM enterprises e WHERE e.team=m.team)
                               AND (m.role!='agent' OR (g.scope IS NOT NULL AND s.token IS NOT NULL AND s.role IN ('member','reviewer')))
                             ORDER BY CASE m.role WHEN 'reviewer' THEN 0 WHEN 'member' THEN 1 ELSE 2 END, m.team, m.member""").fetchall()
-        return [dict(r) for r in rows]
+            return [dict(team=r['team'],member=r['member'],role=r['role'],scope=r['scope'],
+                         selection=self._selection(db,r)) for r in rows]
 
     def identity(self,db,token,external,direct_identity=None):
         if direct_identity is not None:
             if org_enterprise.managed(db,direct_identity[0]):
                 raise RegistryError(401,'Enterprise login required')
-            row=db.execute('SELECT team,member,role FROM members WHERE team=? AND member=? AND token IS NOT NULL',direct_identity).fetchone()
+            row=db.execute('SELECT team,member,role,token FROM members WHERE team=? AND member=? AND token IS NOT NULL',direct_identity[:2]).fetchone()
             if row is None: raise RegistryError(401,'Invalid or revoked member')
-            return tuple(row)
+            if len(direct_identity)>2 and direct_identity[2]!=self._selection(db,row):
+                raise RegistryError(409,'本机成员已变更，请刷新工作台重新选择。')
+            return tuple(row)[:3]
         if token.startswith(("session.", "sso.")):
             return org_enterprise.resolve_session(db,token)
         if token.startswith("lease."):
@@ -527,7 +544,7 @@ class OrgRegistry:
             except (OSError,ValueError) as exc:
                 raise RegistryError(409,"同步未完成，原索引保留。请检查本机原库和提炼配置。") from exc
         if action=="generation-review" and data.get("transition") in ("validate","shadow"):
-            return org_lifecycle.assess(self,token,data)
+            return org_lifecycle.assess(self,token,data,direct_identity=direct_identity)
         if action=="expose-memory":
             return self.expose_memory(token,data)
         if action == 'enterprise-login':
@@ -536,7 +553,7 @@ class OrgRegistry:
         if action=='knowledge_memory' and isinstance(data,dict) and data.get("op") not in ("bind","cite","feedback"):
             import org_memory_runtime
             return org_memory_runtime.run_scoped(self,token,external,data,direct_identity=direct_identity)
-        with self.transaction(write=token.startswith("lease.") or action not in ('view','rule-read','lineage-export','knowledge_maintenance','catalog-browse','catalog-detail','catalog-compare','catalog-download','catalog-verify','catalog-related','catalog-reconcile','catalog-review-history')) as db:
+        with self.transaction(write=token.startswith("lease.") or action not in ('view','rule-read','lineage-export','workflow-detail','workflow-page','knowledge_maintenance','catalog-browse','catalog-detail','catalog-compare','catalog-download','catalog-verify','catalog-related','catalog-reconcile','catalog-review-history')) as db:
             team,member,role = self.identity(db,token,external,direct_identity=direct_identity)
             if role=="agent" and not token.startswith("lease.") and action!="lease-claim" and db.execute("SELECT 1 FROM org_leases WHERE team=? AND actor=? LIMIT 1",(team,member)).fetchone():
                 raise RegistryError(403,"Use the registered task credential")
@@ -585,7 +602,7 @@ class OrgRegistry:
                     raise RegistryError(403,'Agent grant only permits use within its assigned scope')
             if action=='view':
                 profile = org_enterprise.profile(db,team,member)
-                member_view = {**profile,**self._view(db,team,member,role,profile),**org_workflow.view(db,team,member,role)}
+                member_view = {**profile,**self._view(db,team,member,role,profile),**org_workflow.view(db,team,member,role,p)}
                 return vault_catalog.describe_imports(db,team,member_view)
             if 'scope' in p:
                 org_access.require_scope(db,team,member,p['scope'],'write')
@@ -644,9 +661,18 @@ class OrgRegistry:
             old=active[0] if active else None
             if (action=='publish' and row['status']!='proposed') or (action=='withdraw' and old!=version):
                 raise RegistryError(409,'Version is no longer eligible')
+            decision = p.get("reason","")
             if action=='publish':
                 org_workflow.before_publish(db,team,member,rule,version)
                 org_proposal_guard.before_publish(db,team,member,rule,version,row['scope'])
+                if old and db.execute("""SELECT count(*) FROM kn_bundles
+                     WHERE team=? AND rule=? AND version IN (?,?)""",(*key,old,version)).fetchone()[0]==2:
+                    comparison=org_knowledge.diff_policy(db,team,member,role,dict(rule=rule,old=old,new=version))
+                    regressions = [c['case'] for c in comparison['cases']
+                                   if c['before']==c['expected'] and c['after']!=c['expected']]
+                    if regressions and not decision:
+                        raise RegistryError(409, f"有 {len(regressions)} 个原本正确的案例变为错误，请填写接受差异的理由。")
+                    decision=org_knowledge.enc(dict(reason=decision,comparison=comparison,regressions=regressions))
             policy=p['review_policy']
             direct_count=indirect_count=0
             if old is not None:
@@ -659,7 +685,7 @@ class OrgRegistry:
             if action=='publish':
                 db.execute("UPDATE rules SET status='active' WHERE team=? AND rule=? AND version=?",vk)
             db.execute("UPDATE rules SET status='obsolete' WHERE team=? AND rule=? AND status='proposed'",key)
-            eid=audit(db,team,member,action,rule,version,p.get('reason',''))
+            eid=audit(db,team,member,action,rule,version,decision)
             if old is not None:
                 import org_memory_freshness
                 previous_scope = db.execute("SELECT scope FROM rules WHERE team=? AND rule=? AND version=?",(*key,old)).fetchone()[0]

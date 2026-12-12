@@ -17,25 +17,31 @@ def governed(name,*,compatible=True,service_home=None):
         @wraps(function)
         async def wrapped(*args,**kwargs):
             if not compatible:raise RuntimeError('Native SDK contract changed; review required before access')
+            writing=name in {'bm_write','bm_edit'}
+            operation=kwargs.pop('operation_id',None) if writing else None
             if os.environ.get('ENGINEERING_MEMORY_NATIVE_RAW')=='1':
                 native={k:v for k,v in kwargs.items() if k not in {'include_history','scope'} or k in signature.parameters}
                 return await function(*args,**native)
             extras={k:kwargs.pop(k) for k in ('include_history','scope') if k in kwargs and k not in signature.parameters}
-            bound=signature.bind(*args,**kwargs);bound.apply_defaults();arguments=dict(bound.arguments)
+            bound=signature.bind(*args,**kwargs)
+            supplied=dict(bound.arguments)
+            bound.apply_defaults();arguments=dict(bound.arguments)
             history=arguments.pop('include_history',extras.get('include_history',False));scope=arguments.pop('scope',extras.get('scope'))
             if type(history) is not bool:raise ValueError('include_history must be boolean')
-            if name in {'bm_write','bm_edit'}:
+            if writing:
                 from deferred_writes import WriteQueue
                 home=Path(os.environ.get('ENGINEERING_MEMORY_HOME') or service_home or Path.home()/'.codex/services/engineering-memory')
-                native={k:v for k,v in arguments.items() if k!='context' and v is not None}
+                source=arguments if operation is None else supplied
+                native={k:v for k,v in source.items() if k!='context' and v is not None}
+                if operation is not None:native['operation_id']=operation
                 message={'method':'tools/call','params':{'name':name,'arguments':native},
                          '_engineering_request_key':'sdk:'+uuid.uuid4().hex}
                 # Same existing queue as broker and offline helper. No API timeout
                 # or second background processor; the owning listener drains it.
                 def enqueue():return WriteQueue(home,existing=True).enqueue(message)
                 receipt=await asyncio.to_thread(enqueue)
-                return receipt if native.get('output_format')=='json' else json.dumps(receipt,ensure_ascii=False)
-            if history:return await function(**arguments)
+                return receipt if arguments.get('output_format')=='json' else json.dumps(receipt,ensure_ascii=False)
+            if history and not (scope and name in {'bm_search','bm_context'}):return await function(**arguments)
             from memory_runtime import MemoryRuntime
             from native_lifecycle import NativeLifecycle
             from memory_integration import mcp_result
@@ -47,6 +53,7 @@ def governed(name,*,compatible=True,service_home=None):
                 context=arguments.pop('context',None)
                 native={'jsonrpc':'2.0','id':1,'method':'tools/call','params':{'name':name,'arguments':dict(arguments)}}
                 if scope and name in {'bm_search','bm_context'}:native['params']['arguments']['scope']=scope
+                if history:native['params']['arguments']['include_history']=True
                 original_format=arguments.get('output_format','json')
                 adapter.request(native)
                 pending=[native]
@@ -61,6 +68,8 @@ def governed(name,*,compatible=True,service_home=None):
                 return {'results':[],'total':0}
             finally:memory.close()
         additions=[]
+        if name in {'bm_write','bm_edit'} and 'operation_id' not in signature.parameters:
+            additions.append(inspect.Parameter('operation_id',inspect.Parameter.KEYWORD_ONLY,default=None,annotation=str|None))
         if name in {'bm_read','bm_search','bm_context'}:
             for key,default,annotation in [('include_history',False,bool),('scope',None,str|None)]:
                 if key not in signature.parameters:additions.append(inspect.Parameter(key,inspect.Parameter.KEYWORD_ONLY,default=default,annotation=annotation))

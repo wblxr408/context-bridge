@@ -162,6 +162,54 @@ def _native_messages(raw):
             'otari_tool_calls': list(calls.values())}
 
 
+def encode_gateway_request(settings, model, messages, *, role, schema=None, tools=None, mcp_server_ids=None):
+    """Use the same wire representation for evidence budgeting and dispatch."""
+    body = {'model': model, 'messages': messages, 'max_tokens': int(settings.get('max_output_tokens',2048)),
+            'temperature': 0, 'stream': False}
+    efforts = settings.get('reasoning_effort', {})
+    if not isinstance(efforts, dict):
+        raise GatewayError('configuration', 'Reasoning effort must be configured by model role')
+    if role in efforts:
+        effort = efforts[role]
+        if effort not in ('none', 'minimal', 'low', 'medium', 'high', 'xhigh'):
+            raise GatewayError('configuration', 'Unsupported reasoning effort for role ' + role)
+        body['reasoning_effort'] = effort
+    if schema is not None:
+        modes = settings.get('response_modes', {})
+        if not isinstance(modes, dict) or modes.get(role, 'json_schema') not in {'json_schema', 'json_object'}:
+            raise GatewayError('configuration', 'Structured response mode must be json_schema or json_object by role')
+        if modes.get(role) == 'json_object':
+            body['response_format'] = {'type': 'json_object'}
+            body['messages'] = [{'role': 'system', 'content': 'Required response JSON schema: ' +
+                json.dumps(schema, ensure_ascii=False)}] + messages
+        else:
+            body['response_format'] = {'type': 'json_schema', 'json_schema': {
+                'name': 'memory_result', 'strict': True, 'schema': schema}}
+    if tools:
+        body['tools'] = tools
+        body['max_tool_iterations'] = min(10, max(1, int(settings.get('max_tool_iterations', 5))))
+    if mcp_server_ids:
+        body['mcp_server_ids'] = list(mcp_server_ids)
+        body['max_tool_iterations'] = min(10, max(1, int(settings.get('max_tool_iterations', 5))))
+    native_tools = bool(mcp_server_ids or any(t.get('type') == 'otari_code_execution' for t in (tools or [])))
+    transport = settings.get('tool_transport', 'chat')
+    if transport not in {'chat', 'messages'}:
+        raise GatewayError('configuration', 'Tool transport must be chat or messages')
+    native_tools = native_tools and transport == 'messages'
+    if native_tools:
+        if schema is not None:
+            raise GatewayError('configuration', 'Native tool turns do not accept a JSON schema')
+        body['messages'] = [m for m in messages if m['role'] != 'system']
+        body['system'] = '\n\n'.join(m['content'] for m in messages if m['role'] == 'system')
+        body['stream'] = True
+        body.pop('reasoning_effort', None)
+        if tools:
+            body['tools'] = [dict(t, type='code_execution_20250522', name='code_execution')
+                if t.get('type') == 'otari_code_execution' else t for t in tools]
+    encoded = json.dumps(body, ensure_ascii=False, allow_nan=False).encode('utf-8')
+    return encoded, native_tools
+
+
 class GatewayClient:
     def __init__(self, config):
         self.settings = dict(config.get('otari') or {})
@@ -214,49 +262,8 @@ class GatewayClient:
         if not isinstance(operation_id, str) or not 1 <= len(operation_id) <= 255 or not all(
                 32 <= ord(char) <= 126 for char in operation_id):
             raise GatewayError('configuration', 'Operation ID must be printable ASCII, 1–255 characters')
-        body = {'model': model, 'messages': messages, 'max_tokens': self.max_tokens,
-                'temperature': 0, 'stream': False}
-        efforts = self.settings.get('reasoning_effort', {})
-        if not isinstance(efforts, dict):
-            raise GatewayError('configuration', 'Reasoning effort must be configured by model role')
-        if role in efforts:
-            effort = efforts[role]
-            if effort not in ('none', 'minimal', 'low', 'medium', 'high', 'xhigh'):
-                raise GatewayError('configuration', 'Unsupported reasoning effort for role ' + role)
-            body['reasoning_effort'] = effort
-        if schema is not None:
-            modes = self.settings.get('response_modes', {})
-            if not isinstance(modes, dict) or modes.get(role, 'json_schema') not in {'json_schema', 'json_object'}:
-                raise GatewayError('configuration', 'Structured response mode must be json_schema or json_object by role')
-            if modes.get(role) == 'json_object':
-                body['response_format'] = {'type': 'json_object'}
-                body['messages'] = [{'role': 'system', 'content': 'Required response JSON schema: ' +
-                    json.dumps(schema, ensure_ascii=False)}] + messages
-            else:
-                body['response_format'] = {'type': 'json_schema', 'json_schema': {
-                    'name': 'memory_result', 'strict': True, 'schema': schema}}
-        if tools:
-            body['tools'] = tools
-            body['max_tool_iterations'] = min(10, max(1, int(self.settings.get('max_tool_iterations', 5))))
-        if mcp_server_ids:
-            body['mcp_server_ids'] = list(mcp_server_ids)
-            body['max_tool_iterations'] = min(10, max(1, int(self.settings.get('max_tool_iterations', 5))))
-        native_tools = bool(mcp_server_ids or any(t.get('type') == 'otari_code_execution' for t in (tools or [])))
-        transport = self.settings.get('tool_transport', 'chat')
-        if transport not in {'chat', 'messages'}:
-            raise GatewayError('configuration', 'Tool transport must be chat or messages')
-        native_tools = native_tools and transport == 'messages'
-        if native_tools:
-            if schema is not None:
-                raise GatewayError('configuration', 'Native tool turns do not accept a JSON schema')
-            body['messages'] = [m for m in messages if m['role'] != 'system']
-            body['system'] = '\n\n'.join(m['content'] for m in messages if m['role'] == 'system')
-            body['stream'] = True
-            body.pop('reasoning_effort', None)
-            if tools:
-                body['tools'] = [dict(t, type='code_execution_20250522', name='code_execution')
-                    if t.get('type') == 'otari_code_execution' else t for t in tools]
-        encoded = json.dumps(body, ensure_ascii=False, allow_nan=False).encode('utf-8')
+        encoded, native_tools = encode_gateway_request(self.settings, model, messages, role=role, schema=schema,
+                                                     tools=tools, mcp_server_ids=mcp_server_ids)
         if len(encoded) > self.max_request_bytes:
             raise GatewayError('request_too_large', 'Evidence exceeds the configured gateway request limit')
         request = Request(self.base_url + ('/messages' if native_tools else '/chat/completions'), data=encoded, method='POST', headers={
@@ -295,10 +302,8 @@ class GatewayClient:
         normalized = None
         try:
             result = _native_messages(raw) if native_tools else json.loads(raw)
-            message = result['choices'][0]['message']
-            content = message.get('content') or ''
-            if not isinstance(content, str) or message.get('refusal') or message.get('tool_calls'):
-                raise ValueError('unfinished or refused model turn')
+            if not isinstance(result, dict):
+                raise ValueError('invalid response envelope')
             usage = result.get('usage') or {}
             if not isinstance(usage, dict):
                 raise ValueError('invalid usage')
@@ -306,6 +311,12 @@ class GatewayClient:
                                       round((time.monotonic() - started) * 1000))
             normalized = {'input_tokens': _integer(usage.get('prompt_tokens')),
                           'output_tokens': _integer(usage.get('completion_tokens')), 'otari': metadata}
+            message = result['choices'][0]['message']
+            if not isinstance(message, dict):
+                raise ValueError('invalid choice message')
+            content = message.get('content') or ''
+            if not isinstance(content, str) or message.get('refusal') or message.get('tool_calls'):
+                raise ValueError('unfinished or refused model turn')
             if result['choices'][0].get('finish_reason') == 'length':
                 raise GatewayError('output_limit', 'Model exhausted its output allowance before completing the result; adjust role reasoning or output limit', dispatched=True)
             value = json.loads(content) if schema is not None else None

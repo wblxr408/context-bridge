@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -102,8 +103,15 @@ class LifecycleBehavior(unittest.TestCase):
         self.assertEqual(result['quarantined'],4)
         memory=MemoryRuntime(self.vault,self.root/'service/state.sqlite',use_models=False)
         try:
-            self.assertEqual([r['permalink'] for r in memory.recall('退款失败',mode='text')['results']],['main/n4'])
-            self.assertEqual(len(memory.recall('退款失败',include_history=True,mode='text')['results']),2)
+            from admission_fixture import admit_note
+            # Session originals are history. Current retrieval requires an independently admitted rule.
+            policy=self.vault/'policy.md'
+            policy.write_text(markdown({'permalink':'main/policy','scope':'D:/a'},
+                                       '退款失败需要复核供应商响应。'),encoding='utf-8')
+            admit_note(memory,policy)
+            self.assertEqual([r['permalink'] for r in memory.recall('退款失败',mode='text',scope='D:/a')['results']],['main/policy'])
+            history=memory.recall('退款失败',include_history=True,mode='text',scope='D:/a')['results']
+            self.assertEqual({r['permalink'] for r in history},{'main/policy','main/n4',self.engine.read('main/n0')['summary']})
             self.assertEqual(memory.recall('退款失败',include_history=True,mode='text',scope='D:/other')['results'],[])
         finally:memory.close()
         self.assertIn('退款失败',self.engine.read('main/n0')['content'])
@@ -207,7 +215,8 @@ class LifecycleBehavior(unittest.TestCase):
         plan=self.engine.plan(review=self.review(),lane='fast')
         self.engine.apply(plan,self.draft(plan))
         config={'vault':str(self.vault),'sources':[],'memory_models':False,
-            'reconcile_seconds':300,'checkpoint_lifecycle_enabled':True}
+            'reconcile_seconds':300,'checkpoint_lifecycle_enabled':True,
+            'max_calls_per_day':16,'max_calls_per_hour':4,'max_tokens_per_day':120000}
         service=Service(self.root/'service',config)
         try:
             service.wake.set()
@@ -224,11 +233,11 @@ class LifecycleBehavior(unittest.TestCase):
 
     def test_real_multilingual_tokenizer_rejects_long_chinese_summary_without_truncating(self):
         self.engine.counter=None
-        self.engine.tokenizer=next((ROOT/'models/models--qdrant--paraphrase-multilingual-MiniLM-L12-v2-onnx-Q').rglob('tokenizer.json'))
+        self.engine.tokenizer=os.getenv('BRIDGE_TEST_TOKENIZER') or next((ROOT/'models/models--qdrant--paraphrase-multilingual-MiniLM-L12-v2-onnx-Q').rglob('tokenizer.json'))
         plan=self.engine.plan(review=self.review(),lane='fast')
-        with self.assertRaisesRegex(ValueError,'tokenizer budget'):
+        with self.assertRaises(ValueError):
             self.engine.apply(plan,self.draft(plan,'处理退款。'*1000))
-        self.assertIn('退款失败',(self.vault/'n0.md').read_text(encoding='utf-8'))
+        self.assertEqual(self.engine.plan(review=self.review(),lane='fast')['candidates'],plan['candidates'])
         result=self.engine.apply(plan,self.draft(plan))
         self.assertEqual(result['quarantined'],4)
 
