@@ -235,6 +235,7 @@ def citations(db, t, s, m, role, action, d, lease):
 
 def draft(db, t, s, m, role, d):
     from org_memory_runtime import Corpus
+    from org_personal_runtime import host_module
     import org_knowledge as k
 
     corpus = Corpus(db, t, s)
@@ -251,43 +252,71 @@ def draft(db, t, s, m, role, d):
     failures = Counter(r["task"] for r in raws if r["outcome"] == "failure")
     if cites < 2 and max(failures.values(), default=0) < 2:
         fail(409, "Repeated failure or citations required")
-    op = text(d.get("operation", raws[0]["task"][:90]), 90)
-    out = text(d.get("outside_operation", "outside " + op[:82]), 90)
+    if "operation" not in d and len(raws[0]["task"]) > 90:
+        fail(400, "Specify an exact operation of at most 90 characters")
+    op = text(d.get("operation", raws[0]["task"]), 90)
+    if "outside_operation" not in d and len("outside " + op) > 90:
+        fail(400, "Specify an exact outside_operation of at most 90 characters")
+    out = text(d.get("outside_operation", "outside " + op), 90)
     if op == out:
         fail(400, "Choose distinct inside and outside operations")
-    evidence = []
-    quotes = []
-    for i, raw in enumerate(raws):
-        compilation = corpus.get("compilation", raw["step"])
-        insight = next(iter(compilation["insights"]), compilation["analysis"][0])
-        turn = raw["turns"][insight["turn"] - 1]
-        quote = text(
-            sanitation.clean_text(
-                turn.get("content")
-                if isinstance(turn.get("content"), str)
-                else enc(turn),
-                2000,
-            ),
-            2000,
-        )
-        source = f"trace/{raw['step']}/turn/{insight['turn']}"
-        prior = db.execute(
-            "SELECT source_id FROM kn_sources WHERE team=? AND scope=? AND source_id=?",
-            (t, s, source),
-        ).fetchone()
-        if not prior:
-            k.execute(
-                db,
-                t,
-                m,
-                role,
-                "knowledge_sources",
-                dict(scope=s, source_id=source, text=quote, fact_at=k.now()),
-            )
-        evidence.append(dict(id=f"e{i}", source=source, quote=quote, stance="support"))
-        quotes.append(insight.get("guideline") or insight.get("claim"))
     rule = text(d.get("rule"))
     org_access.require_rule_scopes(db, t, m, rule, "write")
+    paragraphs = host_module("task_experience").paragraphs
+    manual = " Read the original steps with knowledge_memory op=read layer=raw and draft manually."
+    pending = {}
+    passages = []
+    for raw in raws:
+        compilation = corpus.get("compilation", raw["step"])
+        # Analysis and insights may cite the same paragraph. Follow the
+        # original order, never the generated labels or a clipped prefix.
+        cited = {}
+        for item in compilation["insights"] + compilation["analysis"]:
+            number, quote = item.get("turn"), item.get("quote")
+            if type(number) is not int or not 1 <= number <= len(raw["turns"]) or not isinstance(quote, str):
+                fail(400, "Missing original turn or quotation." + manual)
+            cited.setdefault(number, set()).add(quote)
+        if not cited:
+            fail(400, "No grounded paragraphs for this step." + manual)
+        for number, selected in sorted(cited.items()):
+            content = raw["turns"][number - 1].get("content")
+            original = paragraphs(content)
+            if not selected.issubset(original):
+                fail(409, "Quotation does not match its original paragraph." + manual)
+            body = sanitation.clean_text(content if isinstance(content, str) else "\n\n".join(original)).strip()
+            if len(body) > 16000:
+                fail(400, "Original source exceeds 16000 characters." + manual)
+            parts = paragraphs(body)
+            if not selected.issubset(parts):
+                fail(400, "Quotation cannot be preserved after sanitization." + manual)
+            source = f"trace/{raw['step']}/turn/{number}"
+            prior = db.execute(
+                "SELECT body FROM kn_sources WHERE team=? AND scope=? AND source_id=?",
+                (t, s, source),
+            ).fetchone()
+            if prior and prior[0].strip() != body:
+                fail(409, "A different original already owns this source identifier." + manual)
+            if not prior:
+                pending[source] = body
+            quoted = [body] if selected == set(parts) else [p for p in parts if p in selected]
+            passages.extend((source, q) for q in quoted)
+    body = "\n\n".join(dict.fromkeys(q for _, q in passages))
+    if len(body) > 4000:
+        fail(400, "The complete draft exceeds 4000 characters." + manual)
+    evidence = []
+    for source, passage in passages:
+        while passage:
+            end = min(len(passage), 2000)
+            # Submission strips each quote. Keep whitespace inside a quote
+            # so the approved evidence still reconstructs the full passage.
+            while 0 < end < len(passage) and (passage[end - 1].isspace() or passage[end].isspace()):
+                end -= 1
+            if not end:
+                fail(400, "The passage cannot be split into exact 2000-character quotations." + manual)
+            if len(evidence) >= 32:
+                fail(400, "More than 32 quotations are required." + manual)
+            evidence.append(dict(id=f"e{len(evidence)}", source=source, quote=passage[:end], stance="support"))
+            passage = passage[end:]
     base = db.execute(
         "SELECT coalesce(max(version),0) FROM rules WHERE team=? AND rule=? AND status IN ('withdrawn','active','superseded')",
         (t, rule),
@@ -315,22 +344,15 @@ def draft(db, t, s, m, role, d):
             "default": "out_of_scope",
         },
     )
-    return org_workflow.change_draft(
-        db,
-        t,
-        m,
-        role,
-        "draft-create",
-        dict(
-            scope=s,
-            rule=rule,
-            draft=text(d.get("draft")),
-            base=base,
-            text=sanitation.clean_text("\n".join(quotes), 4000),
-            source=evidence[0]["source"],
-            gov=gov,
-        ),
-    )
+    if len(org_workflow.canon(gov).encode()) > 40000:
+        fail(400, "The evidence and policy exceed 40000 UTF-8 bytes." + manual)
+    proposal = dict(scope=s, rule=rule, draft=text(d.get("draft")), base=base,
+                    text=body, source=evidence[0]["source"], gov=gov)
+    # The registry owns the transaction, including source conflicts and audit events.
+    for source, original in pending.items():
+        k.execute(db, t, m, role, "knowledge_sources",
+                  dict(scope=s, source_id=source, text=original, fact_at=k.now()))
+    return org_workflow.change_draft(db, t, m, role, "draft-create", proposal)
 
 
 def execute(db, t, m, role, action, d, lease=None):
@@ -396,6 +418,7 @@ def execute(db, t, m, role, action, d, lease=None):
         return {"scope": s, "anchor": anchor}
     if action == "candidate-accept":
         from org_memory_runtime import Corpus, operate
+        from org_personal_runtime import host_module
 
         key = (t, s)
         who, anchor, step = (text(d.get(k)) for k in ("member", "anchor", "step"))
@@ -411,6 +434,11 @@ def execute(db, t, m, role, action, d, lease=None):
         corpus.excluded = life.blocked(db, key)
         if step in corpus.excluded:
             fail(409, "Archived or stale identifier")
+        # Recall delivers insights, not the analysis. Each insight must cite
+        # exactly one whole paragraph and the compiler accepts at most three.
+        excerpts = host_module("task_experience").paragraphs(item["excerpt"])
+        if not 1 <= len(excerpts) <= 3:
+            fail(400, "Submit one to three complete paragraphs under each source anchor.")
         outcome = d.get("outcome")
         raw = operate(
             corpus,
@@ -432,7 +460,14 @@ def execute(db, t, m, role, action, d, lease=None):
                 result=item["excerpt"],
             ),
         )
-        excerpt = item["excerpt"][:4000]
+        analysis, insights = [], []
+        for number, excerpt in enumerate(excerpts, 1):
+            # Review accepts 4,000 characters per display field.
+            # The exact quote remains the authoritative guideline at retrieval.
+            label = excerpt if len(excerpt) <= 4000 else f"见第 1 轮第 {number} 段完整引文。"
+            analysis.append(dict(claim=label, turn=1, quote=excerpt))
+            insights.append(dict(title=raw["task"], guideline=label, applicability=raw["task"],
+                                 turn=1, quote=excerpt))
         operate(
             corpus,
             "compile",
@@ -440,17 +475,7 @@ def execute(db, t, m, role, action, d, lease=None):
                 scope=s,
                 op="compile",
                 step=step,
-                compilation={
-                    "analysis": [{"claim": excerpt, "turn": 1}],
-                    "insights": [
-                        {
-                            "title": raw["task"],
-                            "guideline": excerpt,
-                            "applicability": raw["task"],
-                            "turn": 1,
-                        }
-                    ],
-                },
+                compilation={"analysis": analysis, "insights": insights},
             ),
         )
         db.execute(

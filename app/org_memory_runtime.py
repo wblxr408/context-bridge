@@ -345,6 +345,27 @@ def recall(c, d):
     return packet
 
 
+def _trace_body(corpus, raw, compiled):
+    # An accepted candidate may use display labels for long paragraphs.
+    # Replay the original only when its inbox entry and all citations agree.
+    if len(raw["turns"]) == 1:
+        turn = raw["turns"][0]
+        content = turn.get("content")
+        if (turn.get("role") == "user" and isinstance(content, str)
+                and content == raw["result"] and isinstance(turn.get("member"), str)
+                and isinstance(turn.get("source_anchor"), str)):
+            candidate = corpus.db.execute(
+                "SELECT body FROM candidate_inbox WHERE team=? AND scope=? AND member=? AND anchor=?",
+                (*corpus.key, turn["member"], turn["source_anchor"]),
+            ).fetchone()
+            if candidate and json.loads(candidate[0])["excerpt"] == content:
+                paragraphs = host_module("task_experience").paragraphs(content)
+                citations = [(v["turn"], v.get("quote")) for v in compiled["insights"]]
+                if citations == [(1, p) for p in paragraphs]:
+                    return content
+    return "\n".join(v["claim"] for v in compiled["analysis"])
+
+
 def execute(db, team, member, d):
     import org_knowledge as k
 
@@ -369,7 +390,7 @@ def execute(db, team, member, d):
         record = compiled.get("native") or {
             "step_id": step,
             "outcome": raw["outcome"],
-            "body": "\n".join(v["claim"] for v in compiled["analysis"]),
+            "body": _trace_body(corpus, raw, compiled),
             "insight_items": compiled["insights"],
         }
         return org_memory_review.bind(

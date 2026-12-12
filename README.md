@@ -33,6 +33,16 @@ Context Bridge builds resumable task handoffs and evidence-backed personal memor
 - Codex 与 Claude Code 按当前问题和工作目录注入相关记忆，同会话重复资料抑制。
 - 旧 checkpoint 先形成历史摘要、退出当前上下文，再隔离和到期删除；仍能恢复隔离原件或读取删除后的墓碑。
 
+## 质量优先的读取规则
+
+先用相同的获准来源核对结论、例外条件、引用和未能回答的任务，再比较资源用量。即使请求更小，只要漏掉一个会改变决定的条件，就不能认定优化通过。
+
+- 公开 `memory_recall` 默认交付完整的已选获准正文。`compact=true`、Hook 和普通检索列表适合浏览。按 `readback` 取得当前审核范围内的原文后再判断。来源失效时重新检索。
+- 反思、研究和复核需要同一版本的完整依据。研究请求只允许省略 JSON 的多余空白。若返回 `insufficient_evidence`，查看 `evidence_budget` 和 `incomplete_sources`，区分请求容量、原文缺页和来源版本问题。保留原件的任务可以在容量允许时复用材料，复核仍单独计算额度。
+- 知识页缺少完整证据时会标记为 `stale`。原版本可按版本号查阅。重新生成前应核对当前来源、规则和权限。旧队列的裁短输入会转为 `needs_review`，不能作为完整问答自动发布。
+
+公开接口与回归案例见[知识页和证据](tests/test_quality_evidence.py)、[研究与复核](tests/test_quality_research.py)、[客户端回读](tests/test_quality_native_hook.py)和[捕获与预算](tests/test_quality_capture_input.py)。
+
 ## 功能与入口
 
 | 功能 | 实现与使用方式 |

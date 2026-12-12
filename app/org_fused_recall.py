@@ -245,7 +245,8 @@ def recall(c, d):
         "inference": mode,
         "policy_generation": head.get("generation", 0),
         "recommended": [
-            {k: r[k] for k in ("step", "task", "outcome")} for r in selected
+            {"step": r["step"], "task": r["task"], "outcome": r["outcome"],
+             "decayed": r["step"] in c.decayed} for r in selected
         ],
         "insights": [
             {
@@ -254,6 +255,7 @@ def recall(c, d):
                 "id": pos + 1,
                 "insight_id": r["insight_ids"][pos],
                 "outcome": r["outcome"],
+                "decayed": r["step"] in c.decayed,
                 "source": {
                     "step": r["step"],
                     "turn": item["turn"],

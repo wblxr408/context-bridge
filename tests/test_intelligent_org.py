@@ -130,6 +130,7 @@ class Workflow(unittest.TestCase):
                         guideline="Check receipts",
                         applicability="pay",
                         turn=1,
+                        quote=raw["turns"][0]["content"],
                     )
                 ],
             },
@@ -184,7 +185,7 @@ class Workflow(unittest.TestCase):
                 "knowledge_memory",
                 op="feedback",
                 event=event,
-                query="pay",
+                query={"first": "pay", "second": "check receipts", "later": "payment receipts"}[event],
                 relevant=[step],
             )
 
@@ -476,7 +477,77 @@ class Workflow(unittest.TestCase):
         self.assertEqual(
             ["step-0002", "step-0001"], [x["step"] for x in result["recommended"]]
         )
+        self.assertIs(result["recommended"][0].get("decayed"), False)
         self.assertTrue(result["recommended"][-1]["decayed"])
+        self.assertEqual([(i["step"], i["decayed"]) for i in result["insights"]],
+                         [("step-0002", False), ("step-0001", True)])
+
+    def test_selected_candidate_keeps_the_full_paragraph_and_its_late_exception(self):
+        from unittest.mock import patch
+
+        excerpt = "普通订单可退款。" + "原始收据需要存档。" * 1000 + "冻结期间不得退款。"
+        self.require(self.author, "promote_candidate", anchor="refunds#1", excerpt=excerpt)
+        accepted = self.require(
+            self.author, "candidate-accept", member="human", anchor="refunds#1",
+            step="step-0001", task="refunds", outcome="failure",
+        )
+        raw = self.require(self.author, "knowledge_memory", op="read",
+                           layer="raw", step=accepted["step"])
+        with patch("org_fused_recall.numeric", return_value=({}, "lexical_fallback")):
+            result = self.require(self.author, "knowledge_memory", op="recall", query="refunds")
+        insight = result["insights"][0]
+        self.assertEqual(raw["turns"][insight["turn"]-1]["source_anchor"], "refunds#1")
+        self.assertEqual(insight["quote"], raw["turns"][insight["turn"]-1]["content"])
+        self.assertEqual(insight["guideline"], excerpt)
+
+    def test_selected_candidate_retains_distinct_paragraphs_at_their_source_turn(self):
+        parts = ["普通订单允许退款。", "冻结期间禁止退款。"]
+        self.require(self.author, "promote_candidate", anchor="refunds#2", excerpt="\n\n".join(parts))
+        accepted = self.require(self.author, "candidate-accept", member="human", anchor="refunds#2",
+                                step="step-0001", task="refunds", outcome="failure")
+        compiled = self.require(self.author, "knowledge_memory", op="read",
+                                layer="compilation", step=accepted["step"])
+        self.assertEqual([(v["turn"], v["quote"]) for v in compiled["insights"]], [(1, p) for p in parts])
+
+    def test_candidate_cannot_publish_only_the_first_three_paragraphs(self):
+        parts = ["普通订单允许退款。", "请提交收据。", "核对金额。", "冻结期间禁止退款。"]
+        self.require(self.author, "promote_candidate", anchor="refunds#3", excerpt="\n\n".join(parts))
+        with self.assertRaises(RegistryError) as error:
+            self.run_as(self.author, "candidate-accept", member="human", anchor="refunds#3",
+                        step="step-0001", task="refunds", outcome="failure")
+        self.assertEqual(error.exception.status, 400)
+        self.assertEqual(self.require(self.author, "knowledge_memory", op="read", layer="index")["runs"], [])
+
+    def test_candidate_binding_keeps_registered_conditions_across_display_limits(self):
+        tail = "冻结期间禁止退款。"
+        for index, size in enumerate((4001, 8000, 8001, 16000), 1):
+            with self.subTest(size=size):
+                prefix = "普通订单允许退款。" + ("\n\n" if size == 16000 else "")
+                excerpt = prefix + ("核对收据。" * size)[:size-len(prefix)-len(tail)] + tail
+                anchor, step, rule = f"orders#{index}", f"step-{index:04d}", f"review-{index}"
+                self.require(self.author, "promote_candidate", anchor=anchor, excerpt=excerpt)
+                self.require(self.author, "candidate-accept", member="human", anchor=anchor,
+                             step=step, task="refunds", outcome="failure")
+                self.require(self.author, "knowledge_sources", source_id=anchor, text=excerpt,
+                             fact_at="2026-01-01T00:00:00Z")
+                self.require(self.author, "knowledge_propose", rule=rule, base=0, text=tail, source=anchor,
+                             evidence=[dict(id="e", source=anchor, quote=tail, stance="support")],
+                             cases=[dict(id="frozen", category="in_scope", facts=dict(operation="freeze"),
+                                         expect="deny", evidence="e"),
+                                    dict(id="other", category="out_of_scope", facts=dict(operation="book"),
+                                         expect="out_of_scope", evidence="e")],
+                             policy=dict(clauses=[dict(when=dict(operation="freeze"), outcome="deny")],
+                                         default="out_of_scope"))
+                bound = self.require(self.author, "knowledge_memory", op="bind", step=step, turn=1,
+                                     rule=rule, version=1, evidence="e")
+                self.assertTrue(bound["recorded"])
+                report = self.reg.execute(self.author, "knowledge_maintenance", dict(rule=rule, version=1, limit=1))
+                item = report["evidence"][0]
+                self.assertEqual(item["original"], excerpt)
+                self.assertEqual(item["quote"], tail)
+                self.assertEqual(item["trace"]["body"], excerpt)
+                self.assertEqual(item["trace"]["raw_locator"], dict(path=f"raw/{step}/trajectory.jsonl", line=1))
+                self.assertTrue(all(len(i["guideline"]) <= 4000 for i in item["trace"]["insight_items"]))
 
     def test_withdraw_during_recall_rejects_obsolete_result(self):
         import threading
@@ -498,6 +569,7 @@ class Workflow(unittest.TestCase):
 
         with (
             patch.object(runtime, "recall", delayed),
+            patch.object(runtime.host_module("resource_client"), "rpc", side_effect=TimeoutError),
             ThreadPoolExecutor(max_workers=1) as pool,
         ):
             job = pool.submit(

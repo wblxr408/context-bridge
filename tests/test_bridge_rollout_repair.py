@@ -119,7 +119,23 @@ class Rollout(TestCase):
         self.assertFalse(sdk.reconcile(self.home,pkg,[])['blocked'])
 
     def test_b09_release_identifies_selected_source_and_companion(self):
+        def active_release():
+            path = Path(rt.pointer(self.home)['receipt'])
+            return json.loads(path.read_text(encoding='utf-8'))['release']
+
+        for index, companion in ((2, 'rail-stable'), (3, 'rail-next')):
+            (self.source[index]/'requirements.txt').write_text(
+                f'contextrail @ git+https://example.org/rail.git@{companion}\n')
+            receipt = self.deploy(index)
+            self.assertEqual(active_release()['rail_revision'], companion)
+        rt.rollback(self.home, receipt)
+        self.assertEqual(active_release()['rail_revision'], 'rail-stable')
+        self.assertEqual(json.loads(self.transport.read_text()), 2)
+
         result=rt.activate(self.home,ROOT)
         record=json.loads(Path(result['receipt']).read_text(encoding='utf-8'))
         self.assertTrue(record.get('release',{}).get('revision'))
-        self.assertEqual(record['release']['rail_revision'],'8389ecce8d492aeedae7f1bc08d34c525c7b2524')
+        self.assertEqual(Path(active_release()['source']), ROOT)
+        self.assertTrue(active_release()['rail_revision'])
+        rt.rollback(self.home, Path(result['receipt']))
+        self.assertEqual(active_release()['rail_revision'], 'rail-stable')

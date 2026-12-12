@@ -139,6 +139,18 @@ class MemoryConvergence(unittest.TestCase):
             self.assertGreater(promoted["challenger"], promoted["baseline"])
             self.assertTrue(promoted["native_examples"])
             self.assertEqual(promoted["graph_utilities"]["step-0002"], 0.9)
+            proposed = self.call("recall", query="invoice payment", limit=1)
+            self.assertEqual(proposed["policy_generation"], 0)
+            self.assertEqual(proposed["recommended"][0]["step"], "step-0001")
+
+            def review(transition):
+                return self.reg.execute(self.reviewer, "generation-review", dict(
+                    scope="ops", kind="generation", generation=1, transition=transition))
+
+            review("validate")
+            self.call("feedback", event="after", query="invoice routing", relevant=["step-0002"])
+            self.assertEqual(review("shadow")["active"], 0)
+            self.assertEqual(review("activate")["active"], 1)
             self.assertEqual(
                 self.call("recall", query="invoice payment", limit=1)["recommended"][0][
                     "step"
