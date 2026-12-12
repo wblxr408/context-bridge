@@ -538,6 +538,13 @@ class MemoryRuntime:
     def recall(self, query, *, scope=None, after=None, before=None, include_history=False,
                mode='hybrid', limit=5, page=1, metadata=None, graph_hops=2,rerank_limit=20,include_revision=False,
                allow_semantic=True,compact=True):
+        return self._verified_recall(query,scope=scope,after=after,before=before,include_history=include_history,
+            mode=mode,limit=limit,page=page,metadata=metadata,graph_hops=graph_hops,rerank_limit=rerank_limit,
+            include_revision=include_revision,allow_semantic=allow_semantic,compact=compact)
+
+    def _verified_recall(self, query, *, scope=None, after=None, before=None, include_history=False,
+                         mode='hybrid', limit=5, page=1, metadata=None, graph_hops=2,rerank_limit=20,
+                         include_revision=False,allow_semantic=True,compact=True,prepared=None):
         if type(compact) is not bool:raise ValueError('compact must be boolean')
         if type(include_revision) is not bool:raise ValueError('include_revision must be boolean')
         if type(allow_semantic) is not bool:raise ValueError('allow_semantic must be boolean')
@@ -551,9 +558,10 @@ class MemoryRuntime:
             raise ValueError('Invalid search mode or pagination')
         if type(graph_hops) is not int or not 0<=graph_hops<=3:raise ValueError('Graph hops must be 0..3')
         for _ in range(2):
+            if prepared is not None:prepared.clear()
             revision,result=self._recall(query,scope=scope,after=after,before=before,include_history=include_history,
                 mode=mode,limit=limit,page=page,metadata=metadata,graph_hops=graph_hops,
-                rerank_limit=rerank_limit,allow_semantic=allow_semantic,compact=compact)
+                rerank_limit=rerank_limit,allow_semantic=allow_semantic,compact=compact,prepared=prepared)
             sources={r['permalink'] for r in result['results']}
             sources.update(s for r in result['results'] for s in r['evidence_sources'])
             with self.lock:
@@ -563,12 +571,13 @@ class MemoryRuntime:
                     and self.catalog.revision()==revision):
                     if include_revision:result['catalog_revision']=self._query_revision_value(revision)
                     return result
+        if prepared is not None:prepared.clear()
         with self.lock:
             return {**result,'results':[],'total':0,'evidence_boundary':'Sources changed during retrieval; retry for current evidence.',
                     **({'catalog_revision':self._query_revision_value()} if include_revision else {})}
 
     def _recall(self, query, *, scope, after, before, include_history, mode, limit, page,
-                metadata, graph_hops, rerank_limit, allow_semantic, compact=True):
+                metadata, graph_hops, rerank_limit, allow_semantic, compact=True, prepared=None):
         passages={}
         with self.lock,self._catalog_read():
             revision=self.catalog.revision()
@@ -735,6 +744,12 @@ class MemoryRuntime:
         # span of the selected version, including exceptions far from a hit.
         excerpts = {p:(self._excerpt(by_id[p],terms,passages) if compact else
                        (0,sanitize_capture(by_id[p]['content'],'memory').value)) for p in page_ids}
+        if prepared is not None and not compact:
+            # Keep the approved input private. Only the sanitized text travels to
+            # the consumer, and only this retrieval attempt can supply it.
+            for p in page_ids:
+                note=by_id[p]
+                prepared[note['path']]=(self._evidence_identity(note),excerpts[p][1])
         results = [{'title': by_id[p]['title'], 'permalink': p, 'path': by_id[p]['path'],
                     'excerpt': excerpts[p][1], 'excerpt_start': excerpts[p][0], 'date': by_id[p]['date'],
                     'status': by_id[p]['status'], 'scope': by_id[p]['scope'],
@@ -1000,14 +1015,21 @@ class MemoryRuntime:
                 (attempt,persisted_query,scope or 'global','accepted',json.dumps(candidate,ensure_ascii=False),json.dumps(result.get('validation',{}),ensure_ascii=False),datetime.now(timezone.utc).isoformat()))
             return {**result,'derivation_attempt':attempt}
 
+    @staticmethod
+    def _evidence_identity(note):
+        return (note['permalink'],note['scope'],note['_admission']['review_id'],
+                note['content'],tuple(note['evidence_sources']))
+
     def _reflect_grounded(self, query, scope=None, generator=None):
         from fidelity import residue,validate
-        retrieved = self.recall(query, scope=scope, limit=8, compact=False)
-        relevant = []
+        prepared={}
+        retrieved = self._verified_recall(query,scope=scope,limit=8,compact=False,prepared=prepared)
         query_terms = set(tokens(query))
-        for row in self.observations(scope):
-            if row['current_evidence'] and set(tokens(row['subject']+' '+row['predicate']+' '+row['current'])) & query_terms:
-                relevant.append(row)
+        def related_observations():
+            return [row for row in self.observations(scope) if row['current_evidence'] and
+                    set(tokens(row['subject']+' '+row['predicate']+' '+row['current'])) & query_terms]
+        observation_revision=self.catalog.revision()
+        relevant=related_observations()
         citations = list(dict.fromkeys([h['source'] for row in relevant for h in row['current_evidence']] + [r['permalink'] for r in retrieved['results']]))
         from derived_pages import rule_inputs, scoped_inputs
         if not citations or rule_inputs(self.state,citations)["blocked"]:
@@ -1016,11 +1038,29 @@ class MemoryRuntime:
         # The exact-quote gate must see the same admitted spans and current facts
         # as retrieval. Reading raw Markdown here would promote unreviewed text.
         with self._catalog_read():
-            selected = [{'source':note['permalink'],'text':sanitize_capture(note['content'],'memory').value}
-                        for note in self._selected(scope,None,None,False,None) if note['permalink'] in citations]
+            # A file can change during rule lookup before the watcher reports it.
+            bindings = self.source_bindings(citations)
+            if set(b['source'] for b in bindings)!=set(citations) or not self.validate_sources(bindings):
+                raise ValueError('source_changed_during_generation')
             if generator:
-                bindings = self.source_bindings(citations)
                 inputs = scoped_inputs(self,scope)
+            selected=[]
+            for note in self._selected(scope,None,None,False,None):
+                if note['permalink'] not in citations:continue
+                previous=prepared.pop(note['path'],None)
+                if previous is None:
+                    # Observation evidence may cite a source outside the ranked eight.
+                    text=sanitize_capture(note['content'],'memory').value
+                else:
+                    identity,text=previous
+                    if identity!=self._evidence_identity(note):
+                        raise ValueError('source_changed_during_generation')
+                selected.append({'source':note['permalink'],'text':text})
+            if prepared:raise ValueError('source_changed_during_generation')
+            # A fact can be a proof without being a ranked source. Refresh that
+            # channel only if a review, time boundary or catalog edit intervened.
+            if relevant and self.catalog.revision()!=observation_revision and related_observations()!=relevant:
+                raise ValueError('source_changed_during_generation')
         for row in relevant:
             for h in row['current_evidence']:
                 selected.append({'source':h['source'],'text':h['quote']})

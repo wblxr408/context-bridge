@@ -13,7 +13,7 @@ from uuid import uuid4
 
 from memory_runtime import atomic_text, canonical_path, markdown
 import otari_journal
-from otari_evidence import complete_document, fit_request, insufficient, mcp_document, validate_snapshots
+from otari_evidence import complete_document, fit_request, insufficient, mcp_document, oversize_limit, validate_snapshots
 from model_synthesis import BudgetExceeded, reserve_call, settle_call, _not_inferred, _tables, _gateway_table
 from otari_gateway import GatewayClient, GatewayError
 from otari_sources import SourceError, SourceTooLarge, fetch_public_source, approved_url
@@ -134,6 +134,7 @@ class ResearchWorkflow:
                 'mcp_server_ids': list(self.config.get('research', {}).get('mcp_server_ids', [])),
                 'source_policy': source_policy, 'evidence_task_id': evidence_task_id,
                 'review_required': bool(gateway.get('models', {}).get('review')),
+                'oversize_max_request_bytes': oversize_limit(self.config, gateway),
                 'status': 'pending', 'steps': [], 'sources': [], 'source_warnings': [], 'answer': None}
         if prior is not None:
             task.update(sources=prior['sources'], observations=prior.get('observations', []), retrieved=True)
@@ -210,12 +211,18 @@ class ResearchWorkflow:
             if task['mcp'] and not task.get('mcp_evidence') and not servers:
                 raise ValueError('Configure an MCP server before rebinding')
             task['gateway']=otari_journal.gateway_settings(self.config)
+            reviewer = task['gateway'].get('models', {}).get('review')
+            if task.get('review_required') and (not isinstance(reviewer, str) or not reviewer.strip()):
+                raise ValueError('Rebinding must retain the required reviewer')
+            if 'oversize_max_request_bytes' in task:
+                task['oversize_max_request_bytes'] = oversize_limit(self.config, task['gateway'])
             task['mcp_server_ids']=servers
             for step in task['steps']:
                 if step['state']=='completed':
                     continue
                 if step.get('dispatched_at') or step.get('replay_blocked'):
                     raise ValueError('Dispatched requests must be reconciled')
+                step.pop('request_route', None)
                 if step['name']=='mcp':
                     step['arguments']['mcp_server_ids']=servers
             task.update(status='pending',error=None,updated_at=now())
@@ -255,7 +262,37 @@ class ResearchWorkflow:
             settle_call(db,call,usage=usage,error=error,join_transaction=True)
             self._commit(task)
 
-    def _step(self, task, name, messages, *, role, schema=None, tools=None, mcp_server_ids=None):
+    def _evidence_step(self, task, name, payload, *, role, schema_file, instructions_file):
+        prior = next((s for s in task['steps'] if s['name'] == name), None)
+        if prior and prior['state'] == 'completed':
+            # Already settled or recoverable under its original operation. No new request.
+            return self._step(task, name, prior['messages'], role=role)
+        schema = (prior['arguments'].get('schema') if prior else
+                  json.loads((HERE / schema_file).read_text(encoding='utf-8')))
+        instructions = None if prior else (HERE / instructions_file).read_text(encoding='utf-8')
+        messages, route = fit_request(task, payload, role=role, schema=schema,
+                                      instructions=instructions, prepared=prior)
+        if messages is None:
+            return None
+        if route['name'] == 'oversize' and not (prior and prior.get('call_id')):
+            estimate = max(self.config.get('reserve_tokens_per_call', 12000), self._estimate(messages))
+            daily = self.config['max_tokens_per_day']
+            available = max(0, daily - max(0, self.config.get('guaranteed_daily_tokens_per_lane', 0)))
+            if estimate > available:
+                task['evidence_budget'].update(reason='request_exceeds_daily_budget', recoverable=True,
+                                               estimate_tokens=estimate, max_tokens_per_day=daily,
+                                               available_tokens_per_day=available)
+                task['source_warnings'].append('单步预留超过可用日额度。保留全部来源，额度允许后可沿用原件重新提问。')
+                insufficient(task)
+                return None
+        return self._step(task, name, messages, role=role, schema=schema, request_route=route)
+
+    @staticmethod
+    def _estimate(messages):
+        return len(json.dumps(messages, ensure_ascii=False)) + 2000
+
+    def _step(self, task, name, messages, *, role, schema=None, tools=None, mcp_server_ids=None,
+              request_route=None):
         step = next((s for s in task['steps'] if s['name'] == name), None)
         if step is None:
             step = {'name': name, 'state': 'prepared', 'prepared_at': now(),
@@ -263,7 +300,8 @@ class ResearchWorkflow:
                     'tools': tools, 'mcp_server_ids': mcp_server_ids,
                     'operation_id': 'bridge-' + task['id'] + '-' + name}}
             task['steps'].append(step)
-            self._save(task)
+        if request_route is not None:
+            step['request_route'] = request_route
         if step['state'] == 'completed':
             self._settle(task,step['call_id'],step['result']['usage'])
             return step['result']
@@ -277,17 +315,34 @@ class ResearchWorkflow:
         if step.get('dispatched_at') and time.time() - step['dispatched_at'] > 23 * 3600:
             raise GatewayError('replay_expired', '该请求的安全重放窗口已结束。请先在 Otari 活动记录中核对原请求；本任务不会自动重新计费。')
         if not step.get('call_id'):
-            with self.memory.lock, self.memory.db as db:
-                db.execute('BEGIN IMMEDIATE')
-                self._own(task)
-                step['call_id'] = reserve_call(db, self.config,
-                    len(json.dumps(step['messages'], ensure_ascii=False)) + 2000,
-                    operation_id=step['arguments']['operation_id'],join_transaction=True)
-                self._commit(task)
-        step.setdefault('dispatched_at', time.time())
-        self._save(task)
+            # Commit the exact request, its reservation and the dispatch marker together.
+            # If admission pauses, run() persists the unsent step with the pause reason.
+            estimate = self._estimate(step['messages'])
+            version = task['updated_at']
+            sent = step.get('dispatched_at')
+            try:
+                with self.memory.lock, self.memory.db as db:
+                    db.execute('BEGIN IMMEDIATE')
+                    self._own(task)
+                    step['call_id'] = reserve_call(db, self.config, estimate,
+                        operation_id=step['arguments']['operation_id'], join_transaction=True)
+                    step.setdefault('dispatched_at', time.time())
+                    self._commit(task)
+            except Exception:
+                task['updated_at'] = version
+                step.pop('call_id', None)
+                if sent is None:
+                    step.pop('dispatched_at', None)
+                raise
+        else:
+            # Recheck ownership before replay; preserve the first dispatch's expiry.
+            step.setdefault('dispatched_at', time.time())
+            self._save(task)
+        gateway = task['gateway']
+        if request_route and request_route['name'] == 'oversize':
+            gateway = dict(gateway, max_request_bytes=request_route['limit_bytes'])
         try:
-            reply = self.gateway_factory({'otari': task['gateway']}).complete(step['messages'], **step['arguments'])
+            reply = self.gateway_factory({'otari': gateway}).complete(step['messages'], **step['arguments'])
         except Exception as exc:
             call=step['call_id']
             refused=_not_inferred(exc) and not getattr(exc,'usage',None)
@@ -511,13 +566,12 @@ class ResearchWorkflow:
                     if issues:
                         payload['review_issues'] = issues
                     suffix = '_revision' if attempt else ''
-                    schema=json.loads((HERE / 'reflect-schema.json').read_text(encoding='utf-8'))
-                    messages,visible=fit_request(task,payload,role='reflect',schema=schema,
-                        instructions=(HERE / 'workbench-reflect-instructions.txt').read_text(encoding='utf-8'))
-                    if messages is None:break
-                    result = self._step(task,'answer'+suffix,messages,role='reflect',schema=schema)
+                    result = self._evidence_step(task, 'answer'+suffix, payload, role='reflect',
+                        schema_file='reflect-schema.json', instructions_file='workbench-reflect-instructions.txt')
+                    if result is None:
+                        break
                     try:
-                        candidate = supported_answer(result['value'], visible['sources'], visible.get('observations', []))
+                        candidate = supported_answer(result['value'], payload['sources'], payload.get('observations', []))
                     except ValueError:
                         if not reviewed:
                             raise
@@ -526,11 +580,12 @@ class ResearchWorkflow:
                         if not reviewed:
                             task['answer'] = candidate
                             break
-                        review_schema=json.loads((HERE / 'answer-review-schema.json').read_text(encoding='utf-8'))
-                        review_messages,_=fit_request(task,dict(evidence,candidate=candidate),role='review',
-                            schema=review_schema,instructions=(HERE / 'workbench-review-instructions.txt').read_text(encoding='utf-8'))
-                        if review_messages is None:break
-                        decision=self._step(task,'review'+suffix,review_messages,role='review',schema=review_schema)['value']
+                        result = self._evidence_step(task, 'review'+suffix, dict(evidence, candidate=candidate),
+                            role='review', schema_file='answer-review-schema.json',
+                            instructions_file='workbench-review-instructions.txt')
+                        if result is None:
+                            break
+                        decision = result['value']
                         issues = decision['issues']
                         if decision['approved'] and not issues:
                             audits.append({'candidate_step': 'answer' + suffix, 'approved': True, 'issues': []})

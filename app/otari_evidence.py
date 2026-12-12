@@ -102,30 +102,49 @@ def validate_snapshots(task):
     return valid
 
 
-def fit_request(task,payload,*,role,instructions,schema):
-    """Try lossless JSON compaction. Every stage must see all the evidence."""
-    settings=task['gateway']
-    maximum=int(settings.get('max_request_bytes',512*1024))
-    model=str(settings.get('models',{}).get(role,'')).strip()
+def oversize_limit(config, gateway):
+    """An explicit, reviewed research exception. The shared gateway limit stays in force elsewhere."""
+    value = config.get('research', {}).get('oversize_max_request_bytes', 0)
+    ordinary = int(gateway.get('max_request_bytes', 512 * 1024))
+    if type(value) is not int or (value and not 128 <= ordinary < value <= 4 * 1024 * 1024):
+        raise ValueError('Set oversize_max_request_bytes to 0 or above the ordinary limit, up to 4 MiB')
+    return value
 
-    def bundle(separators=None):
-        content=json.dumps(payload,ensure_ascii=False,allow_nan=False,separators=separators)
-        messages=[{'role':'system','content':instructions},{'role':'user','content':content}]
-        encoded,_=encode_gateway_request(settings,model,messages,role=role,schema=schema)
-        return len(encoded),messages
 
-    size,messages=bundle()
-    if size<=maximum:
-        return messages,payload
-    compact,messages=bundle((',',':'))
-    sources=payload['sources']
-    task['evidence_budget']={'role':role,'limit_bytes':maximum,'full_request_bytes':size,
-                             'compact_request_bytes':compact,'recoverable':compact>maximum,
-                             'source_count':len(sources),'source_refs':[s['permalink'] for s in sources]}
-    if compact>maximum:
-        task['evidence_budget']['reason']='required_evidence_exceeds_request'
+def fit_request(task, payload, *, role, instructions, schema, prepared=None):
+    """Size real gateway messages without rewriting an already prepared operation."""
+    settings = task['gateway']
+    ordinary = int(settings.get('max_request_bytes', 512 * 1024))
+    model = str(settings.get('models', {}).get(role, '')).strip()
+    reviewer = settings.get('models', {}).get('review')
+    reviewed = task.get('review_required') and isinstance(reviewer, str) and reviewer.strip()
+    ceiling = task.get('oversize_max_request_bytes', 0) if reviewed else 0
+
+    def encode(separators=None):
+        if prepared is None:
+            content = json.dumps(payload, ensure_ascii=False, allow_nan=False, separators=separators)
+            messages = [{'role': 'system', 'content': instructions}, {'role': 'user', 'content': content}]
+        else:
+            messages = prepared['messages']
+        data, _ = encode_gateway_request(settings, model, messages, role=role, schema=schema)
+        return len(data), messages
+
+    size, messages = encode()
+    if size <= ordinary:
+        return messages, dict(name='standard', limit_bytes=ordinary, request_bytes=size)
+    compact = size
+    if prepared is None:
+        compact, messages = encode((',', ':'))
+    maximum = max(ordinary, ceiling) if compact > ordinary else ordinary
+    sources = payload['sources']
+    task['evidence_budget'] = dict(role=role, limit_bytes=maximum, standard_limit_bytes=ordinary,
+        full_request_bytes=size, compact_request_bytes=compact, recoverable=compact > maximum,
+        source_count=len(sources), source_refs=[s['permalink'] for s in sources])
+    if compact > maximum:
+        task['evidence_budget']['reason'] = 'required_evidence_exceeds_request'
         task['source_warnings'].append('请求容量无法容纳全部证据。请扩大容量后沿用已保存的完整来源重新提问。')
         insufficient(task)
-        return None,None
-    task['evidence_budget'].update(request_bytes=compact,partial_sources=[])
-    return messages,payload
+        return None, None
+    name = 'oversize' if compact > ordinary else 'standard'
+    task['evidence_budget'].update(request_bytes=compact, partial_sources=[], route=name)
+    return messages, dict(name=name, limit_bytes=maximum, request_bytes=compact)

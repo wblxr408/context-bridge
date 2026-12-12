@@ -2,7 +2,7 @@
 basic-memory==1.0.0
 fastembed==0.8.1
 wikitrace @ git+https://github.com/yukyeongleee/wikitrace.git@dc06570f2fc69e20d36fede62128a806e35edfcd
-contextrail @ git+https://github.com/wblxr408/ContextRail.git@d61b35b1a269ed63571ac4ed743b712455084493
+contextrail @ git+https://github.com/wblxr408/ContextRail.git@39b6ff1e3d9ce1499c5e058f76f7fda743934c3f
 PyYAML==6.0.3
 numpy==2.5.4
 tokenizers==0.23.3
