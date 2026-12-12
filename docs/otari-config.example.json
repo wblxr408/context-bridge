@@ -8,6 +8,7 @@
   "reserve_tokens_per_call": 12000,
   "judge_timeout_seconds": 60,
   "research": {
+    "oversize_max_request_bytes": 1048576,
     "official_domains": [
       "otari.ai",
       "raw.githubusercontent.com",
