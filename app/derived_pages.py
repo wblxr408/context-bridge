@@ -6,6 +6,28 @@ from pathlib import Path
 from datetime import datetime,timezone
 from uuid import uuid4,uuid5,NAMESPACE_URL
 
+# A source revision alone cannot show whether the generator saw its full text.
+PAGE_EVIDENCE = 'complete-scoped-evidence-v1'
+
+
+def _complete_legacy_projection(memory, previous, scope):
+    """Reuse a proven full, local projection without re-running a model."""
+    if ('scoped_inputs' not in previous or
+            previous.get('validation',{}).get('coverage')!='exact_evidence_only'):
+        return False
+    citations=previous.get('citations',[])
+    if not citations:return False
+    from capture_sanitizer import sanitize_capture
+    bodies={}
+    with memory._catalog_read():
+        for note in memory._selected(scope,None,None,False,None):
+            source=note['permalink']
+            if source not in citations:continue
+            if source in bodies or note['meta'].get('memory_event'):return False
+            bodies[source]=sanitize_capture(note['content'],'memory').value
+    return (all(bodies.get(source) for source in citations)
+            and previous['content']=='\n\n'.join(bodies[source] for source in citations))
+
 TABLES=(
     'CREATE TABLE IF NOT EXISTS memory_page_versions(name TEXT,id TEXT,payload TEXT,created TEXT,PRIMARY KEY(name,id))',
     'CREATE TABLE IF NOT EXISTS memory_page_current(name TEXT PRIMARY KEY,version TEXT,invalid_reason TEXT)',
@@ -91,6 +113,9 @@ def page(memory,name,query,scope,identity,*,refresh=False,generator=None,history
     input_change = previous and (previous['scoped_inputs'] != inputs if 'scoped_inputs' in previous
                                  else previous['generation'] != generation)
     stale=not previous or not sources_current or bool(current['invalid_reason']) or bool(input_change) or previous['query']!=query
+    partial_cache=bool(not stale and previous.get('evidence_policy')!=PAGE_EVIDENCE
+                       and not _complete_legacy_projection(memory, previous, scope))
+    stale=stale or partial_cache
     stable=uuid5(NAMESPACE_URL,identity).hex
     projection=memory._managed_path('engineering/knowledge-pages',stable+'.md')
 
@@ -119,7 +144,7 @@ def page(memory,name,query,scope,identity,*,refresh=False,generator=None,history
             if authority["blocked"]:raise ValueError('source_changed_during_generation')
             revision=uuid4().hex
             value={'version':revision,'query':query,'content':candidate['answer'],'citations':candidate['citations'],
-                   'generation':generation,'source_bindings':bindings,'scoped_inputs':inputs,
+                   'generation':generation,'source_bindings':bindings,'scoped_inputs':inputs,'evidence_policy':PAGE_EVIDENCE,
                    'validation':candidate.get('validation',{'coverage':'exact_evidence_only'})}
             own_projection()
             value["rule_bindings"]=authority["rules"]
@@ -158,6 +183,7 @@ def page(memory,name,query,scope,identity,*,refresh=False,generator=None,history
         expected=render(previous)
         if not projection.is_file() or projection.read_text(encoding='utf-8')!=expected:atomic_text(projection,expected)
     return {'name':name,'query':query,'scope':scope or 'global','status':'stale' if stale else 'current','stale':stale,
+        **({'reason':'legacy_evidence_requires_refresh','refresh_required':True} if partial_cache and stale else {}),
         'version':None if stale else previous['version'],'previous_version':previous['version'] if stale and previous else None,
         'content':None if stale else previous['content'],'citations':[] if stale else previous['citations'],
         'source_bindings':previous['source_bindings'] if previous else [],

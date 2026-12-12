@@ -163,8 +163,19 @@ def main():
     process=None
     stdout_lock=threading.Lock();stdin_lock=threading.Lock()
     def emit(message):
+        frame=(json.dumps(message,ensure_ascii=False)+'\n').encode('utf-8')
+        if env.get('ENGINEERING_MEMORY_WORKER')=='1':
+            from resource_client import MAX_RESPONSE
+            if len(frame)>MAX_RESPONSE:
+                # The broker reads one bounded line. Never tear an evidence record
+                # or lose synchronization with the next request on this worker.
+                error={'code':-32001,'message':'Complete response exceeds the memory transport limit. '
+                       'For reads, request fewer results or a compact preview and retrieve sources separately. '
+                       'For writes, verify the outcome before retrying.',
+                       'data':{'required_bytes':len(frame),'limit_bytes':MAX_RESPONSE}}
+                frame=(json.dumps({'jsonrpc':'2.0','id':message.get('id'),'error':error})+'\n').encode('utf-8')
         with stdout_lock:
-            sys.stdout.buffer.write((json.dumps(message,ensure_ascii=False)+'\n').encode('utf-8'));sys.stdout.buffer.flush()
+            sys.stdout.buffer.write(frame);sys.stdout.buffer.flush()
     def native(message):
         nonlocal process
         with stdin_lock:

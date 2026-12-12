@@ -97,15 +97,39 @@ def adopt_legacy(service):
         db.execute('INSERT INTO meta VALUES(?,?)', (key, str(time.time())))
 
 
+def _request(entries, identity):
+    return {'batch': [{k: v for k, v in e.items() if not k.startswith('_')} for e in entries],
+            '_gateway_operation_id': identity}
+
+
+def _contract():
+    directory = Path(__file__).parent
+    return {'schema': json.loads((directory / 'judge-batch-schema.json').read_text(encoding='utf-8')),
+            'instructions': (directory / 'judge-batch-instructions.txt').read_text(encoding='utf-8'),
+            'output_policy': {'version':2,'bytes_per_event':EVENT_OUTPUT_BYTES,'notes_per_event':3}}
+
+
+def input_cost(config, entries):
+    """Include the fixed-width operation ID before accepting an immutable request."""
+    request = _request(entries, 'capture-' + '0' * 32)
+    estimate = batch_estimate(request)
+    if config.get('model_backend') != 'otari':
+        return estimate, True
+    from otari_gateway import encode_gateway_request
+    settings = routing(config)['otari']
+    contract = _contract()
+    messages = [{'role':'system', 'content':contract['instructions']},
+                {'role':'user', 'content':json.dumps({'event':request,'existing_notes':[]}, ensure_ascii=False)}]
+    model = str(settings.get('models', {}).get('extract', '')).strip()
+    wire, _ = encode_gateway_request(settings, model, messages, role='extract', schema=contract['schema'])
+    return estimate, len(wire) <= int(settings.get('max_request_bytes', 512 * 1024))
+
+
 def freeze(service, entries, estimate):
     identity = 'capture-' + uuid4().hex
-    request = {'batch': [{k: v for k, v in e.items() if not k.startswith('_')} for e in entries],
-               '_gateway_operation_id': identity}
+    request = _request(entries, identity)
     snapshots = [{k: v for k, v in e.items() if k != '_row'} for e in entries]
-    directory = Path(__file__).parent
-    contract = {'schema': json.loads((directory / 'judge-batch-schema.json').read_text(encoding='utf-8')),
-                'instructions': (directory / 'judge-batch-instructions.txt').read_text(encoding='utf-8'),
-                'output_policy': {'version':2,'bytes_per_event':EVENT_OUTPUT_BYTES,'notes_per_event':3}}
+    contract = _contract()
     db = service.store.db
     with db:
         db.execute('BEGIN IMMEDIATE')
@@ -174,12 +198,36 @@ def _uncovered_declaration(entry, output):
     return False
 
 
+def _partial_input(entry):
+    return any(entry['event'][role] != entry['_payload'][role] for role in ('user','final'))
+
+
+def _hold_partial(db, identity):
+    changed = db.execute("UPDATE jobs SET state='needs_review',error='deferred_input_window' "
+                         "WHERE id=? AND state IN ('queued','retry','ready_to_save')", (identity,))
+    if changed.rowcount:
+        db.execute("INSERT INTO job_control(job_id,stage,reason,updated) VALUES(?,'needs_review','deferred_input_window',?) "
+                   "ON CONFLICT(job_id) DO UPDATE SET stage=excluded.stage,reason=excluded.reason,"
+                   "next_retry=NULL,updated=excluded.updated", (identity,time.time()))
+
+
+def hold_legacy_publication(db, identity):
+    """A pre-policy response can already have reached the local save queue."""
+    row = db.execute("SELECT b.entries FROM memory_capture_batches b JOIN memory_capture_batch_members m "
+                     "ON b.id=m.batch_id WHERE m.job_id=? AND b.state='completed' "
+                     "AND json_extract(b.contract,'$.output_policy') IS NULL", (identity,)).fetchone()
+    if row and any(e['id']==identity and _partial_input(e) for e in json.loads(row[0])):
+        with db:_hold_partial(db, identity)
+        return True
+    return False
+
+
 def _event_outcome(entry, output):
     reason = output['reason']
     notes = output['notes']
     if reason in {'missing_event','deferred_output_budget','deferred_input_window','deferred_review'}:
         return reason
-    if any(entry['event'][role] != entry['_payload'][role] for role in ('user','final')):
+    if _partial_input(entry):
         return 'deferred_input_window'
     if _uncovered_declaration(entry,output):
         return 'uncovered_declaration'
@@ -233,7 +281,7 @@ def publish(service, batch):
                 envelope = {'judgment': judgment, 'existing': entry['existing_notes'],
                             'admission_policy': batch['policy'], 'call_id': batch['call_id'], 'batch_id': batch['id']}
                 job_state,error = 'ready_to_save',None
-                if policy:
+                if policy or _partial_input(entry):
                     outcome = _event_outcome(entry,judgment)
                     complete = outcome in {'retained','already_covered','no_durable_evidence'}
                     envelope['capture_outcome'] = {'disposition':outcome,'complete':complete,'notes':len(judgment['notes'])}
@@ -252,10 +300,13 @@ def publish(service, batch):
     return False
 
 
-def _replace_cancelled(db, batch, active):
+def _replace_inactive(db, batch, active, *, partial):
     """Retire the frozen request, preserving its journal and all prior receipts."""
     now = time.time()
-    db.execute("UPDATE memory_capture_batches SET state='cancelled',updated=? WHERE id=?", (now, batch['id']))
+    state = 'needs_review' if partial else 'cancelled'
+    reason = 'deferred_input_window' if partial else None
+    db.execute("UPDATE memory_capture_batches SET state=?,error=coalesce(?,error),updated=? WHERE id=?",
+               (state,reason,now,batch['id']))
     if not active:return None
     identity = 'capture-' + uuid4().hex
     request = json.loads(batch['request'])
@@ -280,8 +331,13 @@ def execute(service, batch):
         if batch is None:return False
         entries = json.loads(batch['entries'])
         active = cancel_members(db, entries)
+        # Retain old windows as evidence without paying for an incomplete request.
+        partial = {e['id'] for e in active if _partial_input(e)}
+        if partial:
+            for identity in partial:_hold_partial(db, identity)
+            active = [e for e in active if e['id'] not in partial]
         if len(active) != len(entries):
-            batch = _replace_cancelled(db, batch, active)
+            batch = _replace_inactive(db, batch, active, partial=bool(partial))
         if not active:return False
         # Retrieval and the writer lock can outlast a stop request. Keep the
         # prepared operation, without reserving or dispatching it on shutdown.

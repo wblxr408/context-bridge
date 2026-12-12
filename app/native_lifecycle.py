@@ -5,6 +5,11 @@ from memory_integration import mcp_result
 from admission import POLICY
 
 
+def readback(source):
+    """A tools/call payload. Check the current scope and review_id before reuse."""
+    return {'name':'memory_governance','arguments':{'identifier':source,'refresh':False}}
+
+
 def value(result):
     data=result.get('structuredContent')
     if data is None:
@@ -73,16 +78,33 @@ class NativeLifecycle:
         if not current['usable_as_current']:return None
         if source.get('admission',{}).get('review_id')!=current.get('admission',{}).get('review_id'):return None
         if not '/observations/' in source['path'] and current.get('admission',{}).get('review_id')!=note.get('_admission',{}).get('review_id'):return None
-        cleaned={k:v for k,v in row.items() if k not in {'content','excerpt','matched_chunk','windows','observations','relations','metadata','frontmatter','snippet'}}
         from admission import current_content
         from knowledge_lifecycle import duplicate_identity,trust,governance_summary
         body=current_content(note)
+        whole=body==note['content']
+        if whole:
+            cleaned={k:v for k,v in row.items() if k not in {
+                'content','excerpt','matched_chunk','windows','observations','relations','metadata','frontmatter',
+                'snippet','text','narrative','summary','answer','quote','value','description','original_readback'}}
+        else:
+            # Index snippets, edge labels and raw frontmatter can describe a
+            # different, unapproved part of the document. Only keep locators.
+            cleaned={k:v for k,v in row.items() if k in {
+                'type','score','external_id','entity_id','observation_id','relation_id','created_at','updated_at',
+                'project','project_id','project_external_id','project_name'}}
         cleaned.update(title=note['title'],permalink=note['permalink'],file_path=note['path'],
-            content_length=len(body),content_truncated=len(body)>8000,
+            content_length=len(body),content_basis='approved_projection',
+            content_complete=not compact,content_truncated=bool(compact),readback=readback(current['source']),
             governance=governance_summary(current),evidence_sources=current['evidence_sources'],
             _dedup=duplicate_identity(note),_trust=trust(note))
         if not compact:
-            cleaned.update(content=body[:8000],frontmatter={**note['meta'],**note.get('_effective_meta',{})})
+            metadata=note['meta'] if whole else {}
+            cleaned.update(content=body,frontmatter={**metadata,**note.get('_effective_meta',{})})
+        elif whole:
+            proof=current.get('admission',{}).get('evidence')
+            if not isinstance(proof,dict) or 'current_spans' not in proof:
+                cleaned['original_readback']={'name':'bm_read','arguments':{
+                    'project':'main','identifier':current['path'],'output_format':'json'}}
         if lines is not None:
             # Native line windows refer to the raw document. Rebuild them on
             # approved spans so an excluded neighboring line cannot leak in.
@@ -124,8 +146,9 @@ class NativeLifecycle:
         if name in {'bm_context','build_context','recent_activity'} and self.main_project(args.get('project')):
             history=args.pop('include_history',False)
             if type(history) is not bool:raise ValueError('include_history must be boolean')
+            if type(args.get('compact',False)) is not bool:raise ValueError('compact must be boolean')
             if not history or scope:
-                self.contexts[message['id']]=(self.records(scope,history=history),history,bool(args.get('compact')))
+                self.contexts[message['id']]=(self.records(scope,history=history),history,args.get('compact',False))
                 args['output_format']='json'
         if name!='bm_search':return
         history=args.pop('include_history',False)
@@ -135,8 +158,10 @@ class NativeLifecycle:
         if type(page) is not int or page<1 or type(size) is not int or not 1<=size<=100:
             raise ValueError('Search page must be positive and page_size must be 1..100')
         # Other banks keep their native contract. Mixed-bank results are filtered only for main identities.
-        direct=self.main_project(args.get('project')) and not args.get('projects') and not args.get('all_projects')
-        if not direct and not args.get('all_projects') and not any(self.main_project(p) for p in (args.get('projects') or [])):return
+        all_projects=args.get('all_projects',args.get('search_all_projects',False))
+        direct=self.main_project(args.get('project')) and not args.get('projects') and not all_projects
+        if not direct and not all_projects and not any(self.main_project(p) for p in (args.get('projects') or [])):return
+        if type(args.get('compact',False)) is not bool:raise ValueError('compact must be boolean')
         original=copy.deepcopy(message)
         records=self.records(scope,history=history)
         single=bool(args.get('identifier') or args.get('file_path'))
@@ -192,11 +217,18 @@ class NativeLifecycle:
                 return message
             rows=data.get('results',[])
             for row in rows:
-                bank=row.get('project_external_id') or row.get('project_name') or row.get('project')
+                project=row.get('project_name') or row.get('project')
+                bank=row.get('project_external_id') or project
                 row_identity=str(row.get('permalink') or row.get('entity','')).removeprefix('memory://')
-                # An explicit native bank wins over a colliding relative path or
-                # main-shaped permalink. Other-bank payloads stay native.
-                is_main=self.main_project(bank) if bank is not None else (state['direct'] or row_identity.casefold().startswith(tuple(alias+'/' for alias in self.main_banks)))
+                # A newly allocated registry ID may not yet be in our alias
+                # snapshot. Honor the selected main bank and explicit name.
+                # Foreign banks in a mixed result may use the same permalink.
+                if state['direct']:
+                    is_main=True
+                elif bank is not None:
+                    is_main=self.main_project(bank) or (project is not None and self.main_project(project))
+                else:
+                    is_main=row_identity.casefold().startswith(tuple(alias+'/' for alias in self.main_banks))
                 source=self.lookup(state['records'],row) if is_main else None
                 if is_main and (source is None or not source['usable_as_current']):
                     state['filtered']+=1;continue

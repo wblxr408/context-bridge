@@ -68,6 +68,9 @@ def choose(store,judge_blocked,index_blocked):
             "state='retry' AND id IN (SELECT m.job_id FROM memory_capture_batch_members m "
             "JOIN memory_capture_batches b ON b.id=m.batch_id WHERE b.state='returned')) "
             "AND available<=? ORDER BY "+order+" LIMIT 1",args).fetchone()
+        if ready and ready['state']=='ready_to_save':
+            from capture_batches import hold_legacy_publication
+            if hold_legacy_publication(db,ready['id']):return None
         if ready:
             with db:db.execute("INSERT OR REPLACE INTO meta VALUES('closure_ready_turn',?)",(str(turn+1),))
         if ready:return ready
@@ -80,6 +83,17 @@ def choose(store,judge_blocked,index_blocked):
         with db:db.execute("INSERT OR REPLACE INTO meta VALUES('closure_fair_turn',?)",(str(turn+1),))
     return picked
 
+def _hold_for_review(db,jid,reason):
+    """Keep the original job visible without freezing or charging an impossible request."""
+    with db:
+        changed=db.execute("UPDATE jobs SET state='context_budget_blocked',error=? "
+                           "WHERE id=? AND state IN ('queued','retry')",(reason,jid))
+        if changed.rowcount:
+            db.execute("INSERT INTO job_control(job_id,stage,reason,updated) VALUES(?,'context_budget_blocked',?,?) "
+                       "ON CONFLICT(job_id) DO UPDATE SET stage=excluded.stage,reason=excluded.reason,"
+                       "next_retry=NULL,updated=excluded.updated",(jid,reason,time.time()))
+    return False
+
 def judge_group(service,first,first_payload=None):
     """One shared reservation for up to eight source-isolated events; durable results first."""
     from listener import existing_notes
@@ -87,9 +101,12 @@ def judge_group(service,first,first_payload=None):
     from capture_sanitizer import sanitize_capture
     import ingest_delivery
     db=service.store.db
-    from capture_batches import batch_estimate,for_job,freeze,execute,member_limit
+    from capture_batches import input_cost,for_job,freeze,execute,member_limit
     frozen=for_job(db,first['id'])
     if frozen is not None:return execute(service,frozen)
+    daily=service.config['max_tokens_per_day']-max(0,service.config.get('guaranteed_daily_tokens_per_lane',0))
+    if service.config.get('reserve_tokens_per_call',12000)>daily:
+        return _hold_for_review(db,first['id'],'capture_exceeds_daily_budget')
     capacity=available_at(db,service.config)
     if capacity>time.time()+1:
         ingest_delivery.defer(service.store,first['id'],'model_budget_exhausted',capacity-time.time(),shared_stage='judge');return False
@@ -98,14 +115,12 @@ def judge_group(service,first,first_payload=None):
     entries=[];size=0
     max_members = member_limit(service.config)
     for row in [first,*rows]:
-        if len(entries)>=max_members:break
+        if len(entries)>=max_members or size>=8000:break
         p=first_payload if row['id']==first['id'] and first_payload is not None else project_candidate(sanitize_capture(json.loads(row['payload']),'memory').value,row['id'])
         p=task_payload(db,p.get('_event',{}).get('id') or row['id'],p)
         disposition,_,_=triage(p)
         if disposition!='queued':continue
-        selected={k:p[k] for k in ('kind','cwd','occurred_at','task_case') if k in p}
-        for role in ('user','final'):
-            t=p[role];selected[role]=t if len(t)<=2400 else t[:300]+'\n[省略，原始事件保留]\n'+t[-2000:]
+        selected={k:p[k] for k in ('kind','cwd','occurred_at','task_case','user','final') if k in p}
         weight=len(selected['user'])+len(selected['final'])
         if entries and size+weight>8000:continue
         # Stop before the next RPC. Leave the unfinished group eligible for
@@ -114,26 +129,19 @@ def judge_group(service,first,first_payload=None):
         existing=[{k:v for k,v in e.items() if k in {'path','excerpt','status','date','permalink'}} for e in existing_notes(service.config['vault'],p,service.memory)[:3]]
         entries.append({'id':row['id'],'event':selected,'existing_notes':existing,'_payload':p,'_row':row});size+=weight
     if not entries:return False
-    model_payload={'batch':[{k:v for k,v in e.items() if not k.startswith('_')} for e in entries]}
-    # Include serialized retrieval context, schema/system overhead and output allowance.
-    # UTF-8 byte count is deliberately conservative for mixed Chinese/ASCII evidence.
-    estimate=batch_estimate(model_payload)
-    capacity=available_at(db,service.config,estimate)
-    # A large batch must not reserve tomorrow's capacity while one event fits now.
-    while capacity>time.time()+1 and len(entries)>1:
-        entries.pop()
-        model_payload={'batch':[{k:v for k,v in e.items() if not k.startswith('_')} for e in entries]}
-        estimate=batch_estimate(model_payload);capacity=available_at(db,service.config,estimate)
-    if estimate>service.config['max_tokens_per_day']:
-        # Even a lone event must be bounded; full source stays in the original job.
-        for e in entries:
-            e['existing_notes']=[]
-            for role in ('user','final'):e['event'][role]=e['event'][role][-1200:]
-        model_payload={'batch':[{k:v for k,v in e.items() if not k.startswith('_')} for e in entries]}
-        estimate=batch_estimate(model_payload);capacity=available_at(db,service.config,estimate)
-        if estimate>service.config['max_tokens_per_day']:
-            with db:db.execute("UPDATE jobs SET state='context_budget_blocked',error='minimum request cannot fit configured daily budget' WHERE id=? AND state IN ('queued','retry')",(first['id'],))
-            return False
-    if capacity>time.time()+1:
-        ingest_delivery.defer(service.store,first['id'],'model_budget_exhausted',capacity-time.time(),shared_stage='judge');return False
-    return execute(service,freeze(service,entries,estimate))
+    # Split only at event boundaries. Leave omitted members eligible for the next pass.
+    while entries:
+        estimate,fits_wire=input_cost(service.config,entries)
+        if estimate<=daily and fits_wire:
+            capacity=available_at(db,service.config,estimate)
+            if capacity<=time.time()+1:
+                return execute(service,freeze(service,entries,estimate))
+        if len(entries)>1:
+            entries.pop()
+            continue
+        jid=entries[0]['id']
+        if estimate>daily:return _hold_for_review(db,jid,'capture_exceeds_daily_budget')
+        if not fits_wire:return _hold_for_review(db,jid,'capture_exceeds_request_bytes')
+        # This event must wait, but the remaining allowance may cover a smaller one.
+        ingest_delivery.defer(service.store,jid,'model_budget_exhausted',capacity-time.time())
+        return False

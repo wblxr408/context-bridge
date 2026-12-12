@@ -13,9 +13,10 @@ from uuid import uuid4
 
 from memory_runtime import atomic_text, canonical_path, markdown
 import otari_journal
+from otari_evidence import complete_document, fit_request, insufficient, mcp_document, validate_snapshots
 from model_synthesis import BudgetExceeded, reserve_call, settle_call, _not_inferred, _tables, _gateway_table
 from otari_gateway import GatewayClient, GatewayError
-from otari_sources import SourceError, fetch_public_source, approved_url
+from otari_sources import SourceError, SourceTooLarge, fetch_public_source, approved_url
 
 HERE = Path(__file__).resolve().parent
 
@@ -48,14 +49,17 @@ def supported_answer(response, sources, observations=()):
     citations = response.get('citations')
     if not response.get('answer') or not citations:
         raise ValueError('Answer requires citations')
-    corpus = {s['permalink']: s['excerpt'] for s in sources}
+    corpus = {}
+    for source in sources:
+        corpus.setdefault(source['permalink'], []).append(source['excerpt'])
     for observation in observations:
         for item in observation['current_evidence']:
-            corpus[item['source']] = corpus.get(item['source'], '') + '\n' + item['quote']
+            corpus.setdefault(item['source'], []).append(item['quote'])
     supported = set()
     for item in response.get('support', []):
         citation, quote = item.get('citation'), item.get('quote')
-        if citation not in citations or citation not in corpus or not isinstance(quote, str) or not quote.strip() or quote not in corpus[citation]:
+        if (citation not in citations or not isinstance(quote, str) or not quote.strip()
+                or not any(quote in passage for passage in corpus.get(citation, []))):
             raise ValueError('Answer support must quote available evidence exactly')
         supported.add(citation)
     if supported != set(citations):
@@ -330,12 +334,12 @@ class ResearchWorkflow:
         document = self.source_loader(url)
         approved_url(document.get('url', url), domains)
         text = document.get('text')
-        if document.get('truncated'):
+        if not complete_document(document, text) or len(text)>60000:
             if task is not None:
-                task.setdefault('incomplete_sources',[]).append({k:v for k,v in document.items() if k!='text'})
+                marker={k:v for k,v in document.items() if k!='text'}
+                marker.update(kind='official_web',truncated=True)
+                task.setdefault('incomplete_sources',[]).append(marker)
             raise SourceError('Source text is incomplete')
-        if not isinstance(text, str) or not text.strip() or len(text)>60000:
-            raise SourceError('Source has no usable bounded text')
         # Reserve and commit immutable bytes before publishing the Markdown mirror.
         # Other instances can only reuse the same bytes or claim a new revision.
         with self.memory.lock:
@@ -439,6 +443,10 @@ class ResearchWorkflow:
                     continue
                 try:
                     task['sources'].append(self._source(url, task['domains'],task))
+                except SourceTooLarge as exc:
+                    task.setdefault('incomplete_sources',[]).append(dict(kind='official_web', url=url,
+                        revision=exc.revision, truncated=True, reason='source_byte_limit', limit_bytes=512*1024))
+                    task['source_warnings'].append('网页超过读取容量，证据不完整。')
                 except SourceError:
                     task['source_warnings'].append('Source unavailable or outside the approved domains: ' + url[:300])
                 self._save(task)
@@ -454,29 +462,34 @@ class ResearchWorkflow:
             task['mcp_evidence'] = {'verified': any(t.get('status') == 'completed' for t in records), 'calls': records}
             # A successful tool declaration alone is not answer evidence. Only a
             # complete read_source output becomes an immutable task snapshot.
-            from otari_evidence import mcp_document
-            for record in records[:10]:
+            for index,record in enumerate(records):
                 if record.get('name') != 'read_source' or record.get('status') != 'completed':
                     continue
-                try:
-                    source = mcp_document(task,record)
-                    if not isinstance(source, dict) or any(not isinstance(source.get(k), str) or not source[k].strip()
-                            for k in ('citation', 'title', 'text', 'revision')) or len(source['text']) > 60000:
-                        continue
-                    citation = 'remote/' + str(record.get('server', 'memory'))[:100] + '/' + source['citation'][:500] + '@' + source['revision'][:100]
-                    if not any(s['permalink'] == citation for s in task['sources']):
-                        task['sources'].append({'permalink': citation, 'title': source['title'][:300],
-                            'excerpt': source['text'], 'revision': source['revision'], 'kind': 'remote_mcp',
-                            'retrieved_at': now(), 'server': record.get('server')})
-                except (ValueError, TypeError, KeyError):
+                if index >= 10:
+                    task.setdefault('incomplete_sources',[]).append(dict(kind='remote_mcp', server=record.get('server'),
+                        call_id=record.get('id'), reason='source_record_limit', truncated=True))
+                    task['source_warnings'].append('远程读取记录超出处理范围，请缩小查询范围。')
+                    break
+                source = mcp_document(task,record)
+                if source is None:
                     continue
+                citation = 'remote/' + str(record.get('server', 'memory'))[:100] + '/' + source['citation'][:500] + '@' + source['revision'][:100]
+                prior = next((s for s in task['sources'] if s['permalink'] == citation), None)
+                if prior is None:
+                    task['sources'].append({'permalink': citation, 'title': source['title'][:300],
+                        'excerpt': source['text'], 'revision': source['revision'], 'kind': 'remote_mcp',
+                        'retrieved_at': now(), 'server': record.get('server')})
+                elif prior['excerpt'] != source['text'] or prior.get('revision') != source['revision']:
+                    task.setdefault('incomplete_sources',[]).append(dict(kind='remote_mcp', server=record.get('server'),
+                        call_id=record.get('id'), citation=source['citation'], revision=source['revision'],
+                        reason='conflicting_source_revision'))
+                    task['source_warnings'].append('同一远程来源的版本与正文不一致，请核对原件。')
             self._save(task)
         if not task.get('answer'):
             if task.get('source_policy') == 'remote_only':
                 task['sources'] = [s for s in task['sources'] if s.get('kind') == 'remote_mcp']
                 task['observations'] = []
-            if task.get('incomplete_sources'):
-                from otari_evidence import insufficient
+            if not validate_snapshots(task):
                 insufficient(task)
             elif not task['sources'] and not task.get('observations'):
                 task['answer'] = {'status': 'insufficient_evidence', 'answer': '没有足够的相关来源支持回答。', 'citations': [], 'support': []}
@@ -493,7 +506,6 @@ class ResearchWorkflow:
                 self._save(task)
                 audits, issues = [], []
                 reviewed = task.get('review_required', False)
-                from otari_evidence import fit_request, check_visible_support
                 for attempt in range(2 if reviewed else 1):
                     payload = dict(evidence)
                     if issues:
@@ -505,8 +517,7 @@ class ResearchWorkflow:
                     if messages is None:break
                     result = self._step(task,'answer'+suffix,messages,role='reflect',schema=schema)
                     try:
-                        candidate = supported_answer(result['value'], task['sources'], task.get('observations', []))
-                        check_visible_support(candidate,visible)
+                        candidate = supported_answer(result['value'], visible['sources'], visible.get('observations', []))
                     except ValueError:
                         if not reviewed:
                             raise

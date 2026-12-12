@@ -118,16 +118,25 @@ class ResearchLimits(unittest.TestCase):
 
     def test_r12_answer_and_review_fit_real_gateway_bytes_and_keep_all_sources(self):
         self.config['otari']['models']['review']='review'
+        self.config['otari']['max_request_bytes']=600000
         result=self.web(3)
         self.assertEqual(result['status'],'completed',result.get('error'))
         self.assertEqual(len(self.outbound),2)
         self.assertEqual(len(result['sources']),3)
         for raw in self.outbound:
-            self.assertLessEqual(len(raw),524288)
+            self.assertLessEqual(len(raw),600000)
             data=json.loads(json.loads(raw)['messages'][-1]['content'])
             self.assertEqual({s['permalink'] for s in data['sources']},
                              {s['permalink'] for s in result['sources']})
-            self.assertTrue(all(s['excerpt'] for s in data['sources']))
+            self.assertEqual([s['excerpt'] for s in data['sources']],[s['excerpt'] for s in result['sources']])
+        self.assertTrue(all(len(s['excerpt'])==60000 for s in result['sources']))
+
+    def test_r12_even_repetitive_evidence_must_not_lose_the_middle(self):
+        self.config['otari']['models']['review']='review'
+        result=self.web(3)
+        self.assertEqual(result['answer']['status'],'insufficient_evidence')
+        self.assertEqual(len(self.outbound),0)
+        self.assertTrue(result['evidence_budget']['recoverable'])
         self.assertTrue(all(len(s['excerpt'])==60000 for s in result['sources']))
 
     def test_r12_single_oversize_source_is_recoverable_before_an_answer_call(self):
@@ -141,7 +150,7 @@ class ResearchLimits(unittest.TestCase):
 
     def test_r12_conflict_evidence_is_never_pruned_to_meet_the_budget(self):
         self.config['otari']['max_request_bytes']=16384
-        sources=[dict(permalink='main/'+str(i),title='evidence',excerpt='项'*3200) for i in range(2)]
+        sources=[dict(permalink='main/'+str(i),title='evidence',excerpt='项'*3200,excerpt_complete=True) for i in range(2)]
         observations=[dict(status='disputed',current_evidence=[],
                            conflicting_evidence=[dict(source=s['permalink'],quote='项') for s in sources])]
         recall=dict(evidence=dict(sources=sources,observations=observations))

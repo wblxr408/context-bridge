@@ -410,20 +410,29 @@ class MemoryRuntime:
         from knowledge_lifecycle import build_view, report
         with self.lock,self._catalog_read():
             if refresh:self._publish_observations()
+            revision=self.catalog.revision() if identifier is not None else None
             notes=self.notes()
             # Native search can see projections; enhanced recall never feeds them back.
+            projections=[]
             for folder in ('engineering/observations','engineering/knowledge-pages'):
                 for path in (self.vault/folder).rglob('*.md'):
                     if canonical_path(path).is_relative_to(self.vault):
-                        try:notes.append(parse_note(path,self.vault))
+                        try:projections.append(parse_note(path,self.vault))
                         except (OSError,ValueError,yaml.YAMLError):continue
             from admission import attach
-            notes=attach(self.db,notes)
+            # Ordinary notes already carry the reviewed, resolved scope. A
+            # second attach would replace that identity with its old alias.
+            for projection in attach(self.db,projections):
+                projection['scope']=self.resolve_scope(projection['scope'])
+                notes.append(projection)
             view=build_view(notes,deduplicate=deduplicate)
             observations=self.observations()
+            current_events={}
             for note in notes:
                 state=view[note['path']]
                 if note['meta'].get('memory_event'):
+                    if identifier is not None and state['usable_as_current']:
+                        current_events[note['path']]=note['meta']['memory_event']
                     state.update(state='source_evidence',usable_as_current=False,
                         reason='Use the current observation projection; exact source remains readable.')
                 elif note['meta'].get('automatic_capture') and any(n['meta'].get('memory_event')==note['meta'].get('source_event') and n.get('_admission',{}).get('decision')=='accepted' for n in notes):
@@ -448,7 +457,24 @@ class MemoryRuntime:
                 identity=str(identifier).removeprefix('memory://').strip('/')
                 matches=[r for r in audit['records'] if identity in (r['path'],r['path'].removesuffix('.md'),r['source'],r['title'],'main/'+r['path'])]
                 if len(matches)!=1:return {'state':'unknown_source','usable_as_current':False,'matches':len(matches)}
-                return matches[0]
+                record=matches[0]
+                event=current_events.get(record['path'])
+                if event:
+                    # The event document remains historical. Only facts still
+                    # selected from this review are applicable at read time.
+                    record['current_observations']=[
+                        dict(h,subject=row['subject'],predicate=row['predicate'],scope=row['scope'])
+                        for row in observations if scope_key(row['scope'])==scope_key(record['scope'])
+                        for h in row['current_evidence'] if h['source']==record['source'] and h['event_id']==event]
+                if record['usable_as_current'] or event:
+                    # Delivery and follow-up reads may straddle a review or a
+                    # source edit that the directory watcher has yet to report.
+                    sources=set(record['evidence_sources'])
+                    bindings=self.catalog.bindings(sources)
+                    if (not sources or {b['source'] for b in bindings}!=sources
+                            or not self.validate_sources(bindings) or self.catalog.revision()!=revision):
+                        return {'state':'source_changed','usable_as_current':False,'source':record['source']}
+                return record
             return audit
 
     def _dense(self, query, notes, passages, revision, bound=None):
@@ -511,7 +537,8 @@ class MemoryRuntime:
 
     def recall(self, query, *, scope=None, after=None, before=None, include_history=False,
                mode='hybrid', limit=5, page=1, metadata=None, graph_hops=2,rerank_limit=20,include_revision=False,
-               allow_semantic=True):
+               allow_semantic=True,compact=True):
+        if type(compact) is not bool:raise ValueError('compact must be boolean')
         if type(include_revision) is not bool:raise ValueError('include_revision must be boolean')
         if type(allow_semantic) is not bool:raise ValueError('allow_semantic must be boolean')
         if not isinstance(query, str) or not query.strip():
@@ -526,7 +553,7 @@ class MemoryRuntime:
         for _ in range(2):
             revision,result=self._recall(query,scope=scope,after=after,before=before,include_history=include_history,
                 mode=mode,limit=limit,page=page,metadata=metadata,graph_hops=graph_hops,
-                rerank_limit=rerank_limit,allow_semantic=allow_semantic)
+                rerank_limit=rerank_limit,allow_semantic=allow_semantic,compact=compact)
             sources={r['permalink'] for r in result['results']}
             sources.update(s for r in result['results'] for s in r['evidence_sources'])
             with self.lock:
@@ -541,7 +568,7 @@ class MemoryRuntime:
                     **({'catalog_revision':self._query_revision_value()} if include_revision else {})}
 
     def _recall(self, query, *, scope, after, before, include_history, mode, limit, page,
-                metadata, graph_hops, rerank_limit, allow_semantic):
+                metadata, graph_hops, rerank_limit, allow_semantic, compact=True):
         passages={}
         with self.lock,self._catalog_read():
             revision=self.catalog.revision()
@@ -704,7 +731,10 @@ class MemoryRuntime:
             passages.clear()
         page_ids = order[window]
         from knowledge_lifecycle import governance_summary
-        excerpts = {p:self._excerpt(by_id[p],terms,passages) for p in page_ids}
+        # Ranking uses bounded passages. Generation needs every current, scoped
+        # span of the selected version, including exceptions far from a hit.
+        excerpts = {p:(self._excerpt(by_id[p],terms,passages) if compact else
+                       (0,sanitize_capture(by_id[p]['content'],'memory').value)) for p in page_ids}
         results = [{'title': by_id[p]['title'], 'permalink': p, 'path': by_id[p]['path'],
                     'excerpt': excerpts[p][1], 'excerpt_start': excerpts[p][0], 'date': by_id[p]['date'],
                     'status': by_id[p]['status'], 'scope': by_id[p]['scope'],
@@ -713,6 +743,12 @@ class MemoryRuntime:
                     'time_provenance':deepcopy(by_id[p].get('time_provenance')),
                     'source_session':by_id[p]['meta'].get('session_id'),
                     'source_event':by_id[p]['meta'].get('source_event') or by_id[p]['meta'].get('memory_event')} for p in page_ids]
+        for row in results:
+            source = row['permalink']
+            row['excerpt_complete'] = not compact or row['excerpt']==by_id[source]['content']
+            if not row['excerpt_complete'] and not include_history:
+                from native_lifecycle import readback
+                row['readback'] = readback(source)
         return revision, {'results': results, 'total': len(order), 'page': page, 'mode': mode,
                 'model': None if routing and not routing['model_attempted'] else getattr(self.models, 'embedding_name', None),
                 **({'routing':routing} if routing else {}),
@@ -966,7 +1002,7 @@ class MemoryRuntime:
 
     def _reflect_grounded(self, query, scope=None, generator=None):
         from fidelity import residue,validate
-        retrieved = self.recall(query, scope=scope, limit=8)
+        retrieved = self.recall(query, scope=scope, limit=8, compact=False)
         relevant = []
         query_terms = set(tokens(query))
         for row in self.observations(scope):
@@ -1006,10 +1042,10 @@ class MemoryRuntime:
             supported = set()
             for item in support:
                 citation,quote = item.get('citation'),item.get('quote')
-                source_text = '\n'.join(r['excerpt'] for r in retrieved['results'] if r['permalink']==citation)
-                source_text += '\n'+'\n'.join(h['quote'] for row in relevant for h in row['current_evidence'] if h['source']==citation)
-                source_text += '\n'+'\n'.join(s['text'] for s in selected if s['source']==citation)
-                if citation not in response['citations'] or not isinstance(quote,str) or not quote.strip() or quote not in source_text:
+                # The model input and the validator can contain the same document.
+                # A quotation cannot cross the boundary between those copies.
+                if (citation not in response['citations'] or not isinstance(quote,str) or not quote.strip()
+                        or not any(quote in s['text'] for s in selected if s['source']==citation)):
                     raise ValueError('Reflection support is not an exact quote of cited available evidence')
                 supported.add(citation)
             if supported != set(response['citations']):
@@ -1020,9 +1056,10 @@ class MemoryRuntime:
             if not quality['accepted']:
                 error=ValueError('Reflection rejected by literal fidelity gate');error.report=quality;raise error
             return {**response,'status':'synthesized','validation':quality}
-        answer = '\n'.join(row['subject']+'：'+row['current'] for row in relevant)
-        if not answer:
-            answer = '\n\n'.join(r['excerpt'] for r in retrieved['results'][:3])
+        # The local page has no synthesizer to recover a rule omitted here.
+        parts = [row['subject']+'：'+row['current'] for row in relevant]
+        parts.extend(r['excerpt'] for r in retrieved['results'])
+        answer = '\n\n'.join(dict.fromkeys(parts))
         return {'status':'evidence_only', 'answer':answer, 'citations':citations, 'evidence':evidence}
 
     def _generation(self):

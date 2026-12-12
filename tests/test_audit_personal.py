@@ -156,7 +156,7 @@ class PersonalAudit(unittest.TestCase):
     def test_p09_compact_and_recall_never_embed_whole_reviewed_body(self):
         f = self.f
         f.source('local','ORBIT '+('v'*120000))
-        recall = dispatch(self.m,'memory_recall',dict(query='ORBIT',mode='text',scope=self.scope,limit=1))
+        recall = dispatch(self.m,'memory_recall',dict(query='ORBIT',mode='text',scope=self.scope,limit=1,compact=True))
         f.request(query='ORBIT',scope=self.scope,compact=True)
         row = {'permalink':'main/local','type':'entity','file_path':'local.md'}
         search = f.response(results=[row],has_more=False)['result']
