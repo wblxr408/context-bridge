@@ -31,6 +31,13 @@ def _caught_up(db,key,stream):
             and prior.get('identity')==identity(stat))
 
 
+def _registered_rotation(db,key,physical):
+    row=db.execute('SELECT generation FROM stream_aliases WHERE read_path=?',(key,)).fetchone()
+    if not row:return None
+    generation=json.loads(row[0])
+    return all(generation.get(k)==v for k,v in physical.items())
+
+
 def ingest(store,path,kind,*,baseline=False,history=False,stats=None,line_bytes=8*1024*1024,logical_path=None,rotated=False):
     if kind not in {'codex','claude'} or type(line_bytes) is not int or not 256<=line_bytes<=8*1024*1024:raise ValueError('Unsupported native stream bounds')
     # The original Store resolves these through its strict canonical_path owner.
@@ -38,12 +45,22 @@ def ingest(store,path,kind,*,baseline=False,history=False,stats=None,line_bytes=
     require_safe_identity(logical);key=('backfill:' if history else '')+logical
     db=store.db;count=0
     with db,path.open('rb') as stream:
-        if not rotated and not history and logical_path is None and _caught_up(db,key,stream):return 0
+        ordinary=not rotated and not history and logical_path is None
+        if ordinary:
+            if _caught_up(db,key,stream):return 0
+            # Rotated names can also end in .jsonl. The alias consumer owns
+            # their original generation and identity, including offset-only events.
+            if _registered_rotation(db,key,identity(os.fstat(stream.fileno()))):return 0
         # On a miss re-read both identities under the writer lock. Another
         # consumer may have advanced or rotated the cursor while we waited.
         db.execute('BEGIN IMMEDIATE')
         deadline=time.monotonic()+0.250
         stat=os.fstat(stream.fileno());physical=identity(stat)
+        if ordinary:
+            binding=_registered_rotation(db,key,physical)
+            if binding:return 0
+            if binding is False:
+                db.execute('DELETE FROM stream_aliases WHERE read_path=?',(key,))
         row=db.execute('SELECT * FROM cursors WHERE path=?',(key,)).fetchone();archived=None
         if rotated:
             alias=db.execute('SELECT logical_key,client FROM stream_aliases WHERE read_path=?',(logical,)).fetchone()
@@ -58,7 +75,8 @@ def ingest(store,path,kind,*,baseline=False,history=False,stats=None,line_bytes=
             context=json.loads(archived['context']);offset=archived['offset']
         else:context=json.loads(row['context']) if row else {};offset=row['offset'] if row else 0
         prior=context.get('_file');epoch=prior.get('epoch',0) if prior else 0;reason='append'
-        if prior and prior['identity']==physical and stat.st_size==prior['size'] and stat.st_mtime_ns==prior['mtime_ns'] and (offset==stat.st_size or prior['state']=='partial_line'):
+        if (prior and prior['identity']==physical and stat.st_size==prior['size'] and stat.st_mtime_ns==prior['mtime_ns']
+                and (offset==stat.st_size or prior['state']=='partial_line') and prior['state']!='batch_budget_pending'):
             if not rotated or not alias and db.execute('SELECT 1 FROM stream_aliases WHERE read_path=? AND logical_key=? AND generation=?',(str(path),key,archived['generation'])).fetchone():return 0
         changed=bool(prior and (prior['identity']!=physical or stat.st_size<prior['size'] or
                       stat.st_size==prior['size'] and stat.st_mtime_ns!=prior['mtime_ns']))
@@ -113,14 +131,14 @@ def ingest(store,path,kind,*,baseline=False,history=False,stats=None,line_bytes=
                         count+=store._ingest_record(kind,record,context,logical,start,stream.tell(),generation,history,stats)
                         meta['state']='reading'
                     except (ValueError,TypeError,AttributeError):incident(db,key,gen,'malformed_record',start)
-                if processed_bytes>=16*1024*1024:meta['state']='batch_budget_pending';break
+                if processed_bytes>=16*1024*1024:break
                 # Commit a complete record and its cursor together. A slow
                 # record can overrun this soft limit but is never split.
-                if line.endswith(b'\n') and time.monotonic()>=deadline:
-                    if stream.tell()<stat.st_size:meta['state']='batch_budget_pending'
-                    break
+                if line.endswith(b'\n') and time.monotonic()>=deadline:break
         offset=stream.tell()
-        if meta['state']=='reading' and offset>=stat.st_size:meta['state']='caught_up'
+        more=offset<stat.st_size and meta['state'] not in ('partial_line','baselined_partial_pending')
+        if more:meta['state']='batch_budget_pending'
+        elif meta['state']=='reading':meta['state']='caught_up'
         context=sanitize_capture(context,'memory').value;raw=canonical(context)
         if not rotated or row is not None and json.loads(row['context']).get('_file',{}).get('generation')==generation:
             db.execute('INSERT OR REPLACE INTO cursors VALUES(?,?,?)',(key,offset,raw))
@@ -128,6 +146,9 @@ def ingest(store,path,kind,*,baseline=False,history=False,stats=None,line_bytes=
         if rotated:
             if alias:db.execute('DELETE FROM stream_aliases WHERE read_path=? AND logical_key=?',(prior_path,key))
             db.execute('INSERT OR REPLACE INTO stream_aliases VALUES(?,?,?,?)',(str(path),logical,gen,kind))
+    # Notify only after the queue entries and their cursor have committed.
+    resume=getattr(store,'stream_progress',None)
+    if resume is not None and not history:resume(str(path),kind,rotated,more)
     return count
 
 

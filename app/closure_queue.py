@@ -108,6 +108,9 @@ def judge_group(service,first,first_payload=None):
             t=p[role];selected[role]=t if len(t)<=2400 else t[:300]+'\n[省略，原始事件保留]\n'+t[-2000:]
         weight=len(selected['user'])+len(selected['final'])
         if entries and size+weight>8000:continue
+        # Stop before the next RPC. Leave the unfinished group eligible for
+        # one shared dispatch when the next owner resumes the queue.
+        if service._stop_requested():return False
         existing=[{k:v for k,v in e.items() if k in {'path','excerpt','status','date','permalink'}} for e in existing_notes(service.config['vault'],p,service.memory)[:3]]
         entries.append({'id':row['id'],'event':selected,'existing_notes':existing,'_payload':p,'_row':row});size+=weight
     if not entries:return False

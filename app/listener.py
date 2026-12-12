@@ -1,6 +1,7 @@
 """Local Codex/Claude transcript listener; native notifications plus reconciliation."""
 from __future__ import annotations
 import argparse
+from collections import OrderedDict
 import hashlib
 import json
 import logging
@@ -472,6 +473,29 @@ class Service:
         self.memory = runtime_from_config(config, home)
         self.catalog=None;self.catalog_gap=False
         self.catalog_notification_limit=max(1,min(4096,int(config.get('catalog_notification_limit',4096))))
+        self._pending_streams=OrderedDict()
+        self.store.stream_progress=self._stream_progress
+
+    def _stream_progress(self,path,kind,rotated,more):
+        if more:self._pending_streams[path]=(kind,rotated)
+        else:self._pending_streams.pop(path,None)
+
+    def _continue_stream(self):
+        # One extra transaction per turn. A source with further work rejoins
+        # the tail so the normal delivery and capture queues keep getting turns.
+        if not self._pending_streams:return
+        path,(kind,rotated)=self._pending_streams.popitem(last=False)
+        try:
+            alias=self.store.db.execute('SELECT logical_key,client FROM stream_aliases WHERE read_path=?',(path,)).fetchone()
+            if alias:
+                self.store.ingest_rotated(alias['logical_key'],path,alias['client'])
+            elif not rotated:
+                self.store.ingest(Path(path),kind)
+        except (OSError,sqlite3.Error) as exc:
+            if getattr(exc,'sqlite_errorcode',0) & 255 in (sqlite3.SQLITE_BUSY,sqlite3.SQLITE_LOCKED):
+                self._pending_streams[path]=(kind,rotated)
+            else:
+                logging.exception('Source continuation deferred to reconciliation')
 
     def roots(self):
         return [(s['kind'],Path(s['path']).expanduser().resolve()) for s in self.config['sources'] if s.get('enabled',True)]
@@ -726,12 +750,18 @@ class Service:
                 self.store.db.execute("UPDATE jobs SET state='retry' WHERE state='processing'")
             if self._stop_requested():return
             self.discover()  # Covers the small baseline-to-watcher gap.
+            # Discover pages ordinary move aliases. Restore pending tails even
+            # if their alias falls outside the first reconciliation pages.
+            for path,kind in self.store.db.execute("""SELECT a.read_path,a.client FROM stream_aliases a
+                    JOIN cursor_generations c USING(logical_key,generation)
+                    WHERE c.state='batch_budget_pending' ORDER BY c.updated"""):
+                self._stream_progress(path,kind,True,True)
             next_scan=time.monotonic()
             logging.info('Listener started')
             # Finish the current operation, then hand off before admitting more
             # work. The stop marker can arrive during any wait or reconciliation.
             while not self._stop_requested():
-                self.wake.wait(2); self.wake.clear()
+                self.wake.wait(.1 if self._pending_streams else 2); self.wake.clear()
                 if self._stop_requested():break
                 if not self.observer.is_alive() or any(not emitter.is_alive() for emitter in self.observer.emitters):
                     with self.lock:self.catalog_gap=True
@@ -768,6 +798,8 @@ class Service:
                             if result['purged'] or result['blocked']:logging.info('Checkpoint maintenance: %s',result)
                         except Exception:
                             logging.exception('Checkpoint maintenance deferred; originals retained')
+                if self._stop_requested():break
+                self._continue_stream()
                 if self._stop_requested():break
                 self.process_one()
                 if self._stop_requested():break
