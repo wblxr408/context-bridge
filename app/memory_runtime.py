@@ -258,7 +258,8 @@ class MemoryRuntime:
         return sorted(ranked, reverse=True)
 
     def recall(self, query, *, scope=None, after=None, before=None, include_history=False,
-               mode='hybrid', limit=5, page=1, metadata=None, graph_hops=2,rerank_limit=20):
+               mode='hybrid', limit=5, page=1, metadata=None, graph_hops=2,rerank_limit=20, compact=True):
+        if type(compact) is not bool:raise ValueError('compact must be boolean')
         if not isinstance(query, str) or not query.strip():
             raise ValueError('A nonempty query is required')
         if not isinstance(rerank_limit,int) or isinstance(rerank_limit,bool) or not 1<=rerank_limit<=100:
@@ -347,8 +348,13 @@ class MemoryRuntime:
                     raise ValueError('Reranker returned incomplete results')
                 order = [p for _,p in sorted(zip(reranked, leading), key=lambda x: (x[0], ranks[x[1]]), reverse=True)] + order[candidate_count:]
             page_ids = order[(page-1)*limit:page*limit]
+            from listener import clean
+            # Use the already scoped, current source, never a second raw file read.
+            # Redaction remains in force for the complete model input.
+            passages={p:self._excerpt(by_id[p],terms) if compact else by_id[p]['content'] for p in page_ids}
             results = [{'title': by_id[p]['title'], 'permalink': p, 'path': by_id[p]['path'],
-                        'excerpt': self._excerpt(by_id[p], terms), 'date': by_id[p]['date'],
+                        'excerpt': clean(passages[p],limit=None), 'date': by_id[p]['date'],
+                        'excerpt_complete': passages[p]==by_id[p]['content'],
                         'status': by_id[p]['status'], 'scope': by_id[p]['scope'],
                         'score': ranks[p], 'retrieval': reasons[p]} for p in page_ids]
             return {'results': results, 'total': len(order), 'page': page, 'mode': mode,
@@ -497,7 +503,7 @@ class MemoryRuntime:
             self._publish_observations()
 
     def reflect(self, query, scope=None, generator=None):
-        retrieved = self.recall(query, scope=scope, limit=8)
+        retrieved = self.recall(query, scope=scope, limit=8, compact=False)
         relevant = []
         query_terms = set(tokens(query))
         for row in self.observations(scope):
@@ -528,9 +534,10 @@ class MemoryRuntime:
             if supported != set(response['citations']):
                 raise ValueError('Each reflection citation requires exact supporting evidence')
             return {'status':'synthesized', **response}
-        answer = '\n'.join(row['subject']+'：'+row['current'] for row in relevant)
-        if not answer:
-            answer = '\n\n'.join(r['excerpt'] for r in retrieved['results'][:3])
+        # The local page has no synthesizer to recover a rule omitted here.
+        parts = [row['subject']+'：'+row['current'] for row in relevant]
+        parts.extend(r['excerpt'] for r in retrieved['results'])
+        answer = '\n\n'.join(dict.fromkeys(parts))
         return {'status':'evidence_only', 'answer':answer, 'citations':citations, 'evidence':evidence}
 
     def _generation(self):
@@ -544,7 +551,8 @@ class MemoryRuntime:
             raise ValueError('Knowledge page name must be a simple nonempty label')
         identity = json.dumps([name,scope_key(scope)], ensure_ascii=False)
         with self.lock:
-            generation = self._generation()
+            # Older pages can have the same files but were built from excerpts.
+            generation = 'complete-scoped-evidence-v1:' + self._generation()
             previous = self.db.execute('SELECT * FROM memory_pages WHERE name=?', (identity,)).fetchone()
             stale = not previous or previous['generation'] != generation or previous['query'] != query
             if refresh or not previous:
@@ -561,6 +569,10 @@ class MemoryRuntime:
                                     (identity,query,scope or 'global',generation,content,json.dumps(citations)))
                 stale=False
             else:
+                if not (previous['generation'] or '').startswith('complete-scoped-evidence-v1:'):
+                    return {'name':name,'query':query,'scope':scope or 'global','content':None,
+                            'citations':[],'stale':True,'refresh_required':True,
+                            'reason':'legacy_evidence_requires_refresh'}
                 content,citations=previous['content'],json.loads(previous['citations'])
             return {'name':name,'query':query,'scope':scope or 'global','content':content,'citations':citations,'stale':stale}
 

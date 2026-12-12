@@ -17,6 +17,19 @@ def bounded_document(text,source_ref,*,revision=None,start=0,limit=60000):
             'next_offset':end if end<len(text) else None}
 
 
+def complete_document(source,text):
+    """Validate every declared coordinate, including legacy responses with no flag."""
+    if (not isinstance(text,str) or not text.strip() or source.get('truncated')
+            or source.get('partial') or source.get('excerpt_complete',True) is not True
+            or source.get('next_offset') is not None):
+        return False
+    size=len(text.encode('utf-8'))
+    expected={'start':0,'excerpt_start':0,'end':len(text),'source_chars':len(text),
+              'source_bytes':size,'retained_bytes':size}
+    return all(key not in source or (type(source[key]) is int and source[key]==value)
+               for key,value in expected.items())
+
+
 def mcp_document(task,record):
     """Reject incomplete reads even when the transport reports a successful tool execution."""
     try:
@@ -28,12 +41,10 @@ def mcp_document(task,record):
     source=envelope.get('structuredContent',envelope)
     if not isinstance(source,dict):source={}
     text=source.get('text')
-    if (record.get('truncated') or envelope.get('truncated') or source.get('truncated')
-            or source.get('start',0)!=0 or source.get('next_offset') is not None
-            or not isinstance(text,str) or not text.strip() or len(text)>60000
-            or source.get('source_chars',len(text))!=len(text)
-            or source.get('source_bytes',len(text.encode()))!=len(text.encode())
-            or source.get('retained_bytes',len(text.encode()))!=len(text.encode())):
+    if (record.get('truncated') or envelope.get('truncated')
+            or any(not isinstance(source.get(key),str) or not source[key].strip()
+                   for key in ('citation','title','revision'))
+            or not complete_document(source,text) or len(text)>60000):
         marker={'kind':'remote_mcp','server':record.get('server'),'call_id':record.get('id'),
                 'recovery':'read_source','truncated':True}
         for key in ('citation','revision','source_ref','source_bytes','source_chars',
@@ -51,79 +62,70 @@ def insufficient(task):
                     'answer':'完整证据尚不可用。请按来源版本补齐原文，或调整请求容量后沿用已保存的完整来源。'}
 
 
-def _required_sources(payload):
-    mandatory={item.get('citation') for item in payload.get('candidate',{}).get('support',[])}
-    for row in payload.get('observations',[]):
-        conflicts=row.get('conflicting_evidence') or []
-        if conflicts or row.get('status') in ('disputed','conflicting','conflict'):
-            refs=[entry.get('source') for key in ('conflicting_evidence','current_evidence','history')
-                  for entry in (row.get(key) or []) if isinstance(entry,dict) and entry.get('source')]
-            if not refs:
-                # Without coordinates we cannot determine which documents are involved.
-                return {s['permalink'] for s in payload['sources']}
-            mandatory.update(refs)
-    for source in payload['sources']:
-        if (source.get('status') in ('disputed','conflicting','conflict') or
-                any(source.get(k) for k in ('conflicts','conflict','conflicting_evidence','disputed'))):
-            mandatory.add(source['permalink'])
-    return mandatory
+def validate_snapshots(task):
+    """Do not promote previews or replay a legacy request built from shortened excerpts."""
+    sources=task['sources']
+    for source in sources:
+        if (complete_document(source,source.get('excerpt')) and
+                (source.get('kind')!='memory' or source.get('excerpt_complete') is True)):
+            continue
+        marker={key:source[key] for key in ('kind','permalink','revision','source_chars',
+                'excerpt_start','source_bytes','next_offset') if key in source}
+        marker.update(truncated=True,recovery='retrieve_complete_source')
+        if marker not in task.setdefault('incomplete_sources',[]):
+            task['incomplete_sources'].append(marker)
+            task['source_warnings'].append('已存资料未确认包含完整正文，请重新检索授权来源。')
+    if task.get('incomplete_sources'):
+        return False
 
+    # The journal reuses exact prepared requests and completed results on retry.
+    # Never rewrite an old operation in place or accept its partial evidence.
+    def matches(payload):
+        return (isinstance(payload,dict) and payload.get('sources')==sources
+                and payload.get('observations',[])==task.get('observations',[]))
 
-def _window(source,cap,protected):
-    text=source['excerpt']
-    if source['permalink'] in protected or len(text)<=cap:return source
-    first=cap//2
-    last=len(text)-(cap-first)
-    # Keep both endpoints as distinct contiguous quotes. Never join across an omitted interval.
-    return dict(source,excerpt=text[:first],end_excerpt=text[last:],source_chars=len(text),
-                excerpt_ranges=[[0,first],[last,len(text)]],partial=True)
-
-
-def check_visible_support(answer,payload):
-    sources={s['permalink']:s for s in payload['sources'] if s.get('partial')}
-    for item in answer.get('support',[]):
-        source=sources.get(item['citation'])
-        if source and not any(item['quote'] in section for section in (source['excerpt'],source['end_excerpt'])):
-            raise ValueError('Evidence outside the transmitted windows cannot support an answer')
+    valid=not task.get('answer_context') or matches(task['answer_context'])
+    for step in task['steps']:
+        if step['name'] not in ('answer','answer_revision','review','review_revision'):
+            continue
+        try:
+            payload=json.loads(step['messages'][-1]['content'])
+        except (IndexError,KeyError,TypeError,ValueError):
+            payload=None
+        if not matches(payload):
+            valid=False
+            break
+    if not valid:
+        task['evidence_budget']={'reason':'incomplete_saved_request','recoverable':True,
+                                 'source_refs':[s['permalink'] for s in sources]}
+        task['source_warnings'].append('旧请求缺少完整证据。请沿用已保存的完整来源创建新任务。')
+    return valid
 
 
 def fit_request(task,payload,*,role,instructions,schema):
-    """Preserve the full journal. Size only the current answer/review wire representation."""
+    """Try lossless JSON compaction. Every stage must see all the evidence."""
     settings=task['gateway']
     maximum=int(settings.get('max_request_bytes',512*1024))
     model=str(settings.get('models',{}).get(role,'')).strip()
-    def bundle(sources):
-        data=dict(payload,sources=sources)
-        messages=[{'role':'system','content':instructions},
-                  {'role':'user','content':json.dumps(data,ensure_ascii=False,allow_nan=False)}]
-        encoded,_=encode_gateway_request(settings,model,messages,role=role,schema=schema)
-        return len(encoded),messages,data
 
+    def bundle(separators=None):
+        content=json.dumps(payload,ensure_ascii=False,allow_nan=False,separators=separators)
+        messages=[{'role':'system','content':instructions},{'role':'user','content':content}]
+        encoded,_=encode_gateway_request(settings,model,messages,role=role,schema=schema)
+        return len(encoded),messages
+
+    size,messages=bundle()
+    if size<=maximum:
+        return messages,payload
+    compact,messages=bundle((',',':'))
     sources=payload['sources']
-    size,messages,data=bundle(sources)
-    if size<=maximum:return messages,data
-    protected=_required_sources(payload)
-    best=None
-    # Individual sources must fit intact. A missing or irreducible conflict cannot
-    # be hidden by dropping a citation or truncating the supporting evidence.
-    if len(sources)>1 and all(bundle([s])[0]<=maximum for s in sources):
-        low,high=256,max(len(s['excerpt']) for s in sources)
-        while low<=high:
-            cap=(low+high)//2
-            count,trial,parts=bundle([_window(s,cap,protected) for s in sources])
-            if count<=maximum:
-                best=(count,trial,parts)
-                low=cap+1
-            else:
-                high=cap-1
     task['evidence_budget']={'role':role,'limit_bytes':maximum,'full_request_bytes':size,
-                             'recoverable':best is None,'source_count':len(sources),
-                             'source_refs':[s['permalink'] for s in sources]}
-    if best is None:
+                             'compact_request_bytes':compact,'recoverable':compact>maximum,
+                             'source_count':len(sources),'source_refs':[s['permalink'] for s in sources]}
+    if compact>maximum:
         task['evidence_budget']['reason']='required_evidence_exceeds_request'
-        task['source_warnings'].append('请求容量无法容纳必要证据。完整来源仍可回读，请扩大容量或限定问题范围。')
+        task['source_warnings'].append('请求容量无法容纳全部证据。请扩大容量后沿用已保存的完整来源重新提问。')
         insufficient(task)
         return None,None
-    task['evidence_budget'].update(request_bytes=best[0],partial_sources=[
-        s['permalink'] for s in best[2]['sources'] if s.get('partial')])
-    return best[1],best[2]
+    task['evidence_budget'].update(request_bytes=compact,partial_sources=[])
+    return messages,payload

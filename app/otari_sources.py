@@ -11,6 +11,13 @@ class SourceError(ValueError):
     pass
 
 
+class SourceTooLarge(SourceError):
+    """A permitted response supplied more text than this client may read."""
+    def __init__(self, revision):
+        super().__init__('Source exceeds text limits')
+        self.revision = revision
+
+
 def approved_url(url, domains):
     try:
         parts = urlsplit(url)
@@ -98,20 +105,24 @@ def fetch_public_source(url,*,start=0,revision=None):
             if response.status != 200 or content_type not in {'text/html', 'text/plain', 'text/markdown'}:
                 raise SourceError('Source did not return supported text; redirects are not followed')
             raw = response.read(512 * 1024 + 1)
-            if len(raw) > 512 * 1024 or response.getheader('Content-Encoding', 'identity') != 'identity':
-                raise SourceError('Source exceeds text limits')
+            current=response.getheader('ETag') or response.getheader('Last-Modified')
+            if len(raw) > 512 * 1024:
+                raise SourceTooLarge(current)
+            if response.getheader('Content-Encoding', 'identity') != 'identity':
+                raise SourceError('Unsupported source encoding')
             text = raw.decode('utf-8', errors='replace')
             if content_type == 'text/html':
                 text = extract_html_text(text)
             if not text.strip():
                 raise SourceError('Source has no readable text')
             from otari_evidence import bounded_document
-            current=response.getheader('ETag') or response.getheader('Last-Modified')
             if (start and not revision) or (revision is not None and current!=revision):
                 raise SourceError('Continuation requires the original web revision')
             return {'url':url, 'title':host + (parsed.path or '/'),
                     **bounded_document(text,url,revision=current,start=start)}
         finally:
             connection.close()
+    except SourceTooLarge:
+        raise
     except (OSError, http.client.HTTPException, ValueError) as exc:
         raise SourceError('Public source could not be materialized') from exc
