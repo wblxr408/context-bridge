@@ -1,5 +1,6 @@
 """Install the already-reviewed staged upgrade into the user's existing memory stack."""
 import argparse
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -23,6 +24,28 @@ def powershell(script):
     if result.returncode:raise RuntimeError(result.stderr.decode('utf-8',errors='replace')[-1200:])
     return result.stdout.decode('utf-8',errors='replace')
 
+@contextmanager
+def stop_control():
+    # The installed listener's stop subcommand uses this short-lived lock too.
+    # Never hold it while waiting for the listener or a scheduler command.
+    import msvcrt
+    with (SERVICE/'schedule-marker.lock').open('a+b') as guard:
+        guard.seek(0)
+        msvcrt.locking(guard.fileno(),msvcrt.LK_LOCK,1)
+        yield SERVICE/'stop'
+
+def owns_stop(intent,stop):
+    if not intent['marker']:return False
+    raw=stop.read_bytes()
+    if raw==intent['marker'].encode('utf-8'):
+        # Previously installed listeners signalled an operator stop via touch().
+        stamp=stop.stat().st_mtime_ns
+        if intent.get('marker_stamp',stamp)==stamp:return True
+    elif raw:
+        raise RuntimeError('Stop marker belongs to another operation')
+    intent['marker']=None
+    return False
+
 def quiesce(*,runtime_restore=None):
     import msvcrt
     # Disabling a task can hide a still-running writer behind State=Disabled.
@@ -30,22 +53,23 @@ def quiesce(*,runtime_restore=None):
     from runtime_deployment import atomic_json,schedule_receipt
     from uuid import uuid4
     journal=SERVICE/'schedule-recovery.json'
-    stop=SERVICE/'stop'
     current=powershell("(Get-ScheduledTask -TaskName 'EngineeringMemoryListener').State.ToString()").strip()
-    if journal.exists():
-        schedule_receipt(SERVICE,runtime_restore)
-        intent=json.loads(journal.read_text(encoding='utf-8'))
-        if current not in {'Disabled',intent['previous']} and intent['state']!='resuming':
-            raise RuntimeError('Scheduler was changed externally during recovery')
-    else:
-        intent={'previous':current,'state':'preparing','marker':None if stop.exists() else uuid4().hex}
-        atomic_json(journal,intent)
-    state=intent['previous']
-    if intent['marker']:
-        if not stop.exists():
-            with stop.open('x',encoding='utf-8') as stream:stream.write(intent['marker'])
-        elif stop.read_text(encoding='utf-8')!=intent['marker']:
-            raise RuntimeError('Stop marker belongs to another operation')
+    with stop_control() as stop:
+        if journal.exists():
+            schedule_receipt(SERVICE,runtime_restore)
+            intent=json.loads(journal.read_text(encoding='utf-8'))
+            if current not in {'Disabled',intent['previous']} and intent['state']!='resuming':
+                raise RuntimeError('Scheduler was changed externally during recovery')
+        else:
+            intent={'previous':current,'state':'preparing','marker':None if stop.exists() else uuid4().hex}
+            atomic_json(journal,intent)
+        state=intent['previous']
+        if intent['marker']:
+            if not stop.exists():
+                with stop.open('x',encoding='utf-8') as stream:stream.write(intent['marker'])
+                intent['marker_stamp']=stop.stat().st_mtime_ns
+            else:owns_stop(intent,stop)
+            atomic_json(journal,intent)
     powershell("Disable-ScheduledTask -TaskName 'EngineeringMemoryListener' | Out-Null")
     intent['state']='waiting_for_lock'
     atomic_json(journal,intent)
@@ -73,21 +97,18 @@ def quiesce(*,runtime_restore=None):
 def resume_schedule(previous):
     from runtime_deployment import atomic_json
     journal=SERVICE/'schedule-recovery.json'
-    stop=SERVICE/'stop'
-    intent=json.loads(journal.read_text(encoding='utf-8'))
-    if intent['previous']!=previous:
-        raise ValueError('Schedule recovery owner mismatch')
-    intent['state']='resuming'
-    atomic_json(journal,intent)
-    if intent['marker'] and stop.exists():
-        if stop.read_text(encoding='utf-8')!=intent['marker']:
-            raise RuntimeError('Preserving an external stop request')
-        stop.unlink()
+    with stop_control() as stop:
+        intent=json.loads(journal.read_text(encoding='utf-8'))
+        if intent['previous']!=previous:
+            raise ValueError('Schedule recovery owner mismatch')
+        remove=stop.exists() and owns_stop(intent,stop)
+        intent['state']='resuming'
+        atomic_json(journal,intent)
+        if remove:stop.unlink()
     if previous!='Disabled':
-        command="Enable-ScheduledTask -TaskName 'EngineeringMemoryListener' | Out-Null"
-        if previous in {'Running','Queued'} and intent['marker']:
-            command+="; Start-ScheduledTask -TaskName 'EngineeringMemoryListener'"
-        powershell(command)
+        powershell("Enable-ScheduledTask -TaskName 'EngineeringMemoryListener' | Out-Null")
+        if previous in {'Running','Queued'} and intent['marker'] and not stop.exists():
+            powershell("Start-ScheduledTask -TaskName 'EngineeringMemoryListener'")
     journal.unlink()
 
 def install():
@@ -184,6 +205,8 @@ def main():
     if not args.restore and not args.legacy_full:
         from runtime_deployment import run
         result=run(args)
+        if not args.already_stopped and (SERVICE/'stop').exists():
+            result['schedule']='paused_by_request'
         print(json.dumps(result,ensure_ascii=False,indent=2));return
     if args.restore:
         previous,ownership=quiesce()

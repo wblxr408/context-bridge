@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 import json
 import re
 from pathlib import Path
+import sqlite3
 import sys
 from uuid import uuid4
 
@@ -66,10 +67,15 @@ class NoteCatalog:
         if 'stamp' not in {r[1] for r in db.execute('PRAGMA table_info(memory_catalog_notes)')}:
             db.execute('ALTER TABLE memory_catalog_notes ADD COLUMN stamp TEXT')
             db.execute('UPDATE memory_catalog_notes SET stamp=version')
-        with db:
-            db.execute('INSERT OR IGNORE INTO memory_catalog_state(singleton,vault,namespace) VALUES(1,?,?)',
-                       (str(vault), uuid4().hex))
-        if db.execute('SELECT vault FROM memory_catalog_state').fetchone()[0] != str(vault):
+        # Even a no-op INSERT needs the writer lock during a concurrent scan.
+        owner = db.execute('SELECT vault FROM memory_catalog_state WHERE singleton=1').fetchone()
+        if owner is None:
+            with db:
+                db.execute('INSERT OR IGNORE INTO memory_catalog_state(singleton,vault,namespace) VALUES(1,?,?)',
+                           (str(vault), uuid4().hex))
+                # Another initializer can win the first insert.
+                owner = db.execute('SELECT vault FROM memory_catalog_state WHERE singleton=1').fetchone()
+        if owner is None or owner[0] != str(vault):
             raise ValueError('The source catalog database belongs to a different vault')
         # Reviews and scope mappings can be changed by another connection/process.
         # Their committed revision travels with the authority change, not a timer.
@@ -154,16 +160,21 @@ class NoteCatalog:
 
     def _remove(self, name):
         self._evict(name)
+        if not self.db.execute('''SELECT 1 FROM memory_catalog_notes WHERE path=?
+            UNION ALL SELECT 1 FROM memory_catalog_index_pending WHERE path=?
+            UNION ALL SELECT 1 FROM memory_catalog_links WHERE path=? LIMIT 1''', (name, name, name)).fetchone():
+            return False
         self.db.execute('DELETE FROM memory_catalog_fts WHERE rowid=(SELECT rowid FROM memory_catalog_notes WHERE path=?)', (name,))
         self.db.execute('DELETE FROM memory_catalog_index_pending WHERE path=?', (name,))
         self.db.execute('DELETE FROM memory_catalog_links WHERE path=?', (name,))
         return self.db.execute('DELETE FROM memory_catalog_notes WHERE path=?', (name,)).rowcount > 0
 
     @contextmanager
-    def transaction(self):
+    def transaction(self, *, deferred=False):
         nested = self.db.in_transaction
         savepoint = 'catalog_' + uuid4().hex
-        self.db.execute('SAVEPOINT ' + savepoint if nested else 'BEGIN IMMEDIATE')
+        begin = 'BEGIN DEFERRED' if deferred else 'BEGIN IMMEDIATE'
+        self.db.execute('SAVEPOINT ' + savepoint if nested else begin)
         try:
             yield
             if nested:
@@ -222,9 +233,24 @@ class NoteCatalog:
 
     def synchronize(self, paths=None, *, verify=False):
         """One transaction for changed sources, including deletion and denied paths."""
+        if self.db.in_transaction:
+            # Notification acknowledgement and its updates share the outer writer.
+            return self._sync_once(paths, verify, deferred=False)
+        if paths is not None:
+            paths = tuple(paths)
+        try:
+            return self._sync_once(paths, verify, deferred=True)
+        except sqlite3.OperationalError as error:
+            if getattr(error, 'sqlite_errorcode', None) not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_BUSY_SNAPSHOT):
+                raise
+        # The read snapshot could not become a writer. Re-read the sources under
+        # the original writer lock, propagating any further contention to callers.
+        return self._sync_once(paths, verify, deferred=False)
+
+    def _sync_once(self, paths, verify, *, deferred):
         changed, seen = False, set()
         full = paths is None
-        with self.transaction():
+        with self.transaction(deferred=deferred):
             for path in self.vault.rglob('*.md') if full else paths:
                 path = Path(path)
                 if not path.is_absolute():

@@ -283,6 +283,9 @@ def execute(service, batch):
         if len(active) != len(entries):
             batch = _replace_cancelled(db, batch, active)
         if not active:return False
+        # Retrieval and the writer lock can outlast a stop request. Keep the
+        # prepared operation, without reserving or dispatching it on shutdown.
+        if service._stop_requested():return False
         try:
             call = reserve_call(db, service.config, estimate=batch['estimate'], operation_id=batch['id'],
                                 owner=encoded([e['id'] for e in active]), join_transaction=True)

@@ -815,9 +815,15 @@ class MemoryRuntime:
             except (OSError, yaml.YAMLError,TypeError,ValueError):
                 continue
         with self.db:
-            for row in self.db.execute('SELECT id FROM memory_events').fetchall():
-                if row[0] not in present:
-                    self.db.execute('DELETE FROM memory_events WHERE id=?', (row[0],))
+            # A matching upsert still requires SQLite's writer lock on a cold read.
+            removed = []
+            for event, payload in self.db.execute('SELECT id,payload FROM memory_events'):
+                if event not in present:
+                    removed.append(event)
+                elif present[event] == payload:
+                    del present[event]
+            for event in removed:
+                self.db.execute('DELETE FROM memory_events WHERE id=?', (event,))
             for event, payload in present.items():
                 self.db.execute('INSERT INTO memory_events VALUES(?,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload WHERE payload!=excluded.payload', (event,payload))
         self._events_revision=revision

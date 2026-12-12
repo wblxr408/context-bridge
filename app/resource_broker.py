@@ -396,18 +396,26 @@ class ResourceBroker:
             def process_request_thread(self,request,address):
                 try:super().process_request_thread(request,address)
                 finally:self.connections.release()
-        self.server=Server(('127.0.0.1',0),Handler)
-        self.home.mkdir(parents=True,exist_ok=True)
         temporary=self.endpoint.with_suffix('.new')
-        temporary.write_text(json.dumps({'port':self.server.server_address[1],'token':self.token,'pid':os.getpid(),'hook_deadline_version':1}),encoding='utf-8')
-        if os.name=='nt':
-            identity=os.environ.get('USERDOMAIN','')+'\\'+os.environ['USERNAME']
-            completed=subprocess.run(['icacls.exe',str(temporary),'/inheritance:r','/grant:r',identity+':F','*S-1-5-18:F'],
-                capture_output=True,creationflags=subprocess.CREATE_NO_WINDOW)
-            if completed.returncode:self.server.server_close();temporary.unlink();raise PermissionError('Cannot restrict memory endpoint to current user')
-        else:temporary.chmod(0o600)
-        os.replace(temporary,self.endpoint)
-        threading.Thread(target=self.server.serve_forever,daemon=True).start()
+        server=Server(('127.0.0.1',0),Handler)
+        try:
+            self.home.mkdir(parents=True,exist_ok=True)
+            temporary.write_text(json.dumps({'port':server.server_address[1],'token':self.token,'pid':os.getpid(),'hook_deadline_version':1}),encoding='utf-8')
+            if os.name=='nt':
+                identity=os.environ.get('USERDOMAIN','')+'\\'+os.environ['USERNAME']
+                completed=subprocess.run(['icacls.exe',str(temporary),'/inheritance:r','/grant:r',identity+':F','*S-1-5-18:F'],
+                    capture_output=True,creationflags=subprocess.CREATE_NO_WINDOW,timeout=15)
+                if completed.returncode:raise PermissionError('Cannot restrict memory endpoint to current user')
+            else:temporary.chmod(0o600)
+            os.replace(temporary,self.endpoint)
+            threading.Thread(target=server.serve_forever,daemon=True).start()
+        except BaseException:
+            server.server_close()
+            try:temporary.unlink(missing_ok=True)
+            except OSError:logging.warning('Could not remove unpublished memory endpoint')
+            raise
+        # shutdown() waits for serve_forever's exit event, even if it never ran.
+        self.server=server
         if self.warm_on_start:
             threading.Thread(target=self._warm_discovery_once,name='memory-discovery-warmup',daemon=True).start()
         def idle():

@@ -19,6 +19,18 @@ def incident(db,key,generation,reason,offset):
     db.execute('INSERT INTO stream_incidents(logical_key,generation,reason,source_offset,at) VALUES(?,?,?,?,?)',(key,generation,reason,offset,time.time()))
 
 
+def _caught_up(db,key,stream):
+    """A committed cursor can answer an unchanged live read without a writer slot."""
+    row=db.execute("SELECT offset,json_extract(context,'$._file') FROM cursors WHERE path=?",(key,)).fetchone()
+    if not row or not row[1]:return False
+    prior=json.loads(row[1])
+    if prior.get('state') not in ('caught_up','baselined') or prior.get('reason')=='rotated_alias':
+        return False
+    stat=os.fstat(stream.fileno())
+    return (row[0]==prior.get('size')==stat.st_size and prior.get('mtime_ns')==stat.st_mtime_ns
+            and prior.get('identity')==identity(stat))
+
+
 def ingest(store,path,kind,*,baseline=False,history=False,stats=None,line_bytes=8*1024*1024,logical_path=None,rotated=False):
     if kind not in {'codex','claude'} or type(line_bytes) is not int or not 256<=line_bytes<=8*1024*1024:raise ValueError('Unsupported native stream bounds')
     # The original Store resolves these through its strict canonical_path owner.
@@ -26,7 +38,12 @@ def ingest(store,path,kind,*,baseline=False,history=False,stats=None,line_bytes=
     require_safe_identity(logical);key=('backfill:' if history else '')+logical
     db=store.db;count=0
     with db,path.open('rb') as stream:
-        db.execute('BEGIN IMMEDIATE');stat=os.fstat(stream.fileno());physical=identity(stat)
+        if not rotated and not history and logical_path is None and _caught_up(db,key,stream):return 0
+        # On a miss re-read both identities under the writer lock. Another
+        # consumer may have advanced or rotated the cursor while we waited.
+        db.execute('BEGIN IMMEDIATE')
+        deadline=time.monotonic()+0.250
+        stat=os.fstat(stream.fileno());physical=identity(stat)
         row=db.execute('SELECT * FROM cursors WHERE path=?',(key,)).fetchone();archived=None
         if rotated:
             alias=db.execute('SELECT logical_key,client FROM stream_aliases WHERE read_path=?',(logical,)).fetchone()
@@ -97,6 +114,11 @@ def ingest(store,path,kind,*,baseline=False,history=False,stats=None,line_bytes=
                         meta['state']='reading'
                     except (ValueError,TypeError,AttributeError):incident(db,key,gen,'malformed_record',start)
                 if processed_bytes>=16*1024*1024:meta['state']='batch_budget_pending';break
+                # Commit a complete record and its cursor together. A slow
+                # record can overrun this soft limit but is never split.
+                if line.endswith(b'\n') and time.monotonic()>=deadline:
+                    if stream.tell()<stat.st_size:meta['state']='batch_budget_pending'
+                    break
         offset=stream.tell()
         if meta['state']=='reading' and offset>=stat.st_size:meta['state']='caught_up'
         context=sanitize_capture(context,'memory').value;raw=canonical(context)

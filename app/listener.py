@@ -476,18 +476,26 @@ class Service:
     def roots(self):
         return [(s['kind'],Path(s['path']).expanduser().resolve()) for s in self.config['sources'] if s.get('enabled',True)]
 
+    def _stop_requested(self):
+        signal=getattr(self,'stop',None)
+        return (signal is not None and signal.is_set()) or (self.home/'stop').exists()
+
     def discover(self,baseline=False):
         count=0
         for kind,root in self.roots():
             if not root.exists(): continue
             for path in root.rglob('*.jsonl'):
                 if 'subagents' in path.parts: continue
+                # Each source commits its own cursor. Leave subsequent files to
+                # the next owner, except during the initial history baseline.
+                if not baseline and self._stop_requested():return count
                 try: count+=self.store.ingest(path,kind,baseline)
                 except (OSError,sqlite3.Error): logging.exception('Cannot ingest %s',path.name)
         position=self.store.db.execute("SELECT value FROM meta WHERE key='alias_reconcile_offset'").fetchone()
         offset=int(position[0]) if position else 0
         aliases=self.store.db.execute('SELECT * FROM stream_aliases ORDER BY read_path LIMIT 32 OFFSET ?',(offset,)).fetchall()
         for alias in aliases:
+            if not baseline and self._stop_requested():return count
             try:
                 if Path(alias['read_path']).is_file():count+=self.store.ingest_rotated(alias['logical_key'],alias['read_path'],alias['client'])
             except (OSError,sqlite3.Error):logging.exception('Rotated source reconciliation deferred')
@@ -559,11 +567,14 @@ class Service:
         drain_receipts(self)
         from closure_progress import track
         track(self.store)
+        if self._stop_requested():return
         from review_work import tick
         tick(self)
+        if self._stop_requested():return
         track(self.store)
         from closure_queue import sweep,choose
         sweep(self.store)
+        if self._stop_requested():return
         pressure=ingest_delivery.backpressure(self.store,now)
         job=choose(self.store,pressure['judge']['active'],pressure['index']['active'])
         if not job: return
@@ -610,6 +621,7 @@ class Service:
                     return
                 with db: db.execute("UPDATE jobs SET result=? WHERE id=? AND state='ready_to_save'",(json.dumps(envelope,ensure_ascii=False),jid))
                 notes=validate_notes(envelope['judgment'],payload,envelope['existing'])
+                if self._stop_requested():return
                 if ingest_delivery.checkpoint(self.store,jid,'saving',expected='ready_to_save'):return
                 files=save_notes(self.config,jid,payload,notes)
                 retained=capture_claims(self.memory,jid,payload,notes)
@@ -622,6 +634,7 @@ class Service:
                         ('awaiting_index' if files else 'skipped',json.dumps(files),time.time()+10,jid))
                 return
             from closure_queue import judge_group
+            if self._stop_requested():return
             if not judge_group(self,job,payload):return
             # Persisted group results are saved on subsequent idle passes, without another call.
             return
@@ -692,6 +705,7 @@ class Service:
             logging.info('Operational recovery: %s',recover(self.store))
             self.observer.start();observer_started=True
             self.catalog.catalog_reconcile()
+            if self._stop_requested():return
             self.catalog._catalog_events=True
             # Foreground reads/writes must not wait for transcript reconciliation.
             if self.config.get('resource_manager',{}).get('enabled'):
@@ -710,31 +724,43 @@ class Service:
             with self.store.db:
                 self.store.db.execute("INSERT OR REPLACE INTO meta VALUES('initialized','1')")
                 self.store.db.execute("UPDATE jobs SET state='retry' WHERE state='processing'")
+            if self._stop_requested():return
             self.discover()  # Covers the small baseline-to-watcher gap.
             next_scan=time.monotonic()
             logging.info('Listener started')
-            while not (self.home/'stop').exists():
+            # Finish the current operation, then hand off before admitting more
+            # work. The stop marker can arrive during any wait or reconciliation.
+            while not self._stop_requested():
                 self.wake.wait(2); self.wake.clear()
+                if self._stop_requested():break
                 if not self.observer.is_alive() or any(not emitter.is_alive() for emitter in self.observer.emitters):
                     with self.lock:self.catalog_gap=True
                 self.flush_events()
+                if self._stop_requested():break
                 self.store.drain_deliveries(limit=4)
+                if self._stop_requested():break
                 if time.monotonic()>=next_scan:
                     self.discover(); next_scan=time.monotonic()+self.config['reconcile_seconds']
+                    if self._stop_requested():break
                     try:
                         self.catalog.catalog_reconcile()
+                        if self._stop_requested():break
                         from closure_reconcile import reconcile
                         triage=reconcile(self.catalog,limit=64)
                         atomic_json(self.home/'candidate-reconciliation.json',triage)
+                        if self._stop_requested():break
                         atomic_json(self.home/'adapter-reconciliation.json',reconcile_adapters(self.home))
                         recover(self.store)
+                        if self._stop_requested():break
                         audit=self.memory.governance(refresh=True)
                         atomic_json(self.home/'knowledge-governance.json',audit)
+                        if self._stop_requested():break
                         from deferred_writes import WriteQueue
                         compacted=(broker.writes if broker else WriteQueue(self.home)).compact()
                         if compacted['archived']:logging.info('Knowledge receipt archive: %s',compacted)
                     except Exception:
                         logging.exception('Knowledge lifecycle reconciliation deferred; sources retained')
+                    if self._stop_requested():break
                     if self.config.get('checkpoint_lifecycle_enabled'):
                         try:
                             from checkpoint_lifecycle import from_config
@@ -742,7 +768,9 @@ class Service:
                             if result['purged'] or result['blocked']:logging.info('Checkpoint maintenance: %s',result)
                         except Exception:
                             logging.exception('Checkpoint maintenance deferred; originals retained')
+                if self._stop_requested():break
                 self.process_one()
+                if self._stop_requested():break
                 atomic_json(self.home/'status.json',self.status())
         finally:
             if observer_started:self.observer.stop(); self.observer.join(timeout=5)
@@ -861,7 +889,23 @@ def main():
         try: print(json.dumps(identity_status(db,event_id=args.event_id,offset=args.offset,limit=args.limit),ensure_ascii=False))
         finally: db.close()
         return
-    if args.command=='stop': (home/'stop').touch(); return
+    if args.command=='stop':
+        # Serialize only marker ownership with install.stop_control, never the
+        # longer listener lock. Preserve an unrelated operator's marker.
+        with (home/'schedule-marker.lock').open('a+b') as guard:
+            if os.name=='nt':
+                import msvcrt
+                guard.seek(0)
+                msvcrt.locking(guard.fileno(),msvcrt.LK_LOCK,1)
+            stop=home/'stop'
+            try:stop.touch(exist_ok=False)
+            except FileExistsError:
+                try:marker=json.loads((home/'schedule-recovery.json').read_text(encoding='utf-8')).get('marker')
+                except FileNotFoundError:return
+                if marker and stop.read_bytes()==marker.encode('utf-8'):
+                    # An empty stop belongs to the operator and survives recovery.
+                    stop.write_bytes(b'')
+        return
     if args.command=='status':
         print((home/'status.json').read_text(encoding='utf-8') if (home/'status.json').exists() else '{"running":false}')
         return
