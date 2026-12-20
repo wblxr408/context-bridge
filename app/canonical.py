@@ -8,19 +8,29 @@ from pathlib import Path
 import stat
 
 
-def canonical_path(path):
-    pending = list(Path(path).absolute().parts)
-    resolved = Path(pending.pop(0))
+def canonical_path(path, *, verified_dirs=None):
+    """Reuse only ordinary directory prefixes verified during this scan."""
+    absolute = Path(path).absolute()
+    # Path already normalizes separators and dots. Never collapse '..' before
+    # inspecting its predecessor, or fold names in case-sensitive directories.
+    parent = os.path.dirname(str(absolute)) if verified_dirs is not None else None
+    cached = verified_dirs.get(parent) if verified_dirs is not None else None
+    if cached is not None:
+        resolved = str(cached)
+        pending = [absolute.name]
+    else:
+        pending = list(absolute.parts)
+        resolved = pending.pop(0)
     links = 0
     while pending:
         part = pending.pop(0)
         if part in ('', '.'):
             continue
         if part == '..':
-            resolved = resolved.parent
+            resolved = os.path.dirname(resolved)
             continue
-        current = resolved / part
-        info = current.lstat()  # Missing/inaccessible components fail closed.
+        current = os.path.join(resolved, part)
+        info = os.lstat(current)  # Missing/inaccessible components fail closed.
         reparse = bool(getattr(info, 'st_file_attributes', 0) & 0x400)
         if stat.S_ISLNK(info.st_mode) or reparse:
             links += 1
@@ -34,10 +44,13 @@ def canonical_path(path):
             expanded = Path(target)
             if expanded.is_absolute():
                 parts = list(expanded.parts)
-                resolved = Path(parts.pop(0))
+                resolved = parts.pop(0)
                 pending = parts + pending
             else:
                 pending = list(expanded.parts) + pending
         else:
             resolved = current
-    return resolved
+            # Do not cache a redirect or bypass the indirection limit.
+            if not links and current == parent and stat.S_ISDIR(info.st_mode):
+                verified_dirs[parent] = Path(current)
+    return Path(resolved)

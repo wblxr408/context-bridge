@@ -117,6 +117,20 @@ def _project_cli(argv):
 
 
 def main():
+    if sys.argv[1:2] == ['compact-vectors']:
+        import sqlite3
+        from contextlib import closing
+        from memory_runtime import compact_vectors
+        parser = argparse.ArgumentParser(prog='memory_cli.py compact-vectors')
+        parser.add_argument('--home', type=Path, default=Path.home()/'.codex/services/engineering-memory')
+        parser.add_argument('--batch-size', type=int, default=200)
+        args = parser.parse_args(sys.argv[2:])
+        if args.batch_size < 1:
+            parser.error('--batch-size must be positive')
+        uri = (args.home/'state.sqlite').resolve().as_uri() + '?mode=rw'
+        with closing(sqlite3.connect(uri, uri=True, timeout=30)) as db:
+            print(json.dumps(compact_vectors(db, args.batch_size)))
+        return
     if len(sys.argv)>1 and (sys.argv[1].startswith('project-') or sys.argv[1]=='dedup-scan'):
         return _project_cli(sys.argv[1:])
     if sys.argv[1:2]==["context-index"]:

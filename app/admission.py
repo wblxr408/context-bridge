@@ -4,6 +4,7 @@ Raw Markdown remains authoritative evidence. A review only authorizes the exact 
 version it inspected; no caller-supplied frontmatter can authorize itself.
 """
 from datetime import datetime, timezone
+from hashlib import sha256
 import json
 import re
 import sqlite3
@@ -14,8 +15,18 @@ SCHEMA='''CREATE TABLE IF NOT EXISTS admission_reviews(
  id INTEGER PRIMARY KEY,path TEXT,document TEXT,decision TEXT,scope TEXT,reason TEXT,evidence TEXT,reviewed_at TEXT);
  CREATE INDEX IF NOT EXISTS admission_path ON admission_reviews(path,id);'''
 
+_DOCUMENT_ENCODER = json.JSONEncoder(ensure_ascii=False, sort_keys=True, default=str)
+_ONE_OFF = re.compile(r'这次|本次|仅此次|临时|暂时|演示结束|结束后.*(?:还原|恢复)|下次.*再定|this time|for this task|temporary|temporarily', re.I)
+_DECISION = re.compile(r'决定|确定|统一采用|后续|今后|长期|默认|we decided|from now on|by default', re.I)
+_PREFERENCE = re.compile(r'以后|今后|从现在起|请记住|长期偏好|默认|from now on|always|I prefer|by default', re.I)
+_NEGATED = re.compile(r'这次|本次|仅此次|下次.*再定|不是.*长期|不要.*记住|this time|for this task|not.*preference', re.I)
+_CONTINUING = re.compile(r'以后|今后|始终|长期|默认|所有项目|always|from now on|long.term|by default', re.I)
+_REQUEST = re.compile(r'^\s*(?:##?\s*My request:|我的(?:要求|请求)[：:]|</(?:document|attachment)>)', re.I)
+_REFERENCE = re.compile(r'(?:以下|下面).*(?:文档|原文|示例|引用)|(?:文档|资料|原文|示例)如下|<(?:document|attachment)(?:\s|>)|^# Files mentioned', re.I)
+_CONDITION = re.compile(r'但|但是|仅(?:当|限|在|适用)|只有|条件是|除非|except|however|only if', re.I)
+
 def document(note):
-    return json.dumps({'meta':note['meta'],'content':note['content']},ensure_ascii=False,sort_keys=True,default=str)
+    return _DOCUMENT_ENCODER.encode({'meta':note['meta'],'content':note['content']})
 
 def review(db,note,decision,scope,reason,evidence):
     if decision not in {'accepted','candidate','task_record','example','history','rejected','needs_review','reference'}:
@@ -40,11 +51,19 @@ def attach(db,notes):
     paths=list(dict.fromkeys(n['path'] for n in notes));rows={}
     for start in range(0,len(paths),128):
         chunk=paths[start:start+128];placeholders=','.join('?' for _ in chunk)
-        rows.update((r['path'],dict(r)) for r in db.execute(
-            f'SELECT * FROM admission_reviews WHERE id IN (SELECT max(id) FROM admission_reviews WHERE path IN ({placeholders}) GROUP BY path)',chunk))
+        rows.update((r['path'],r) for r in db.execute(
+            f'''SELECT path,id,document,decision,scope,reason,evidence FROM admission_reviews
+                WHERE id IN (SELECT max(id) FROM admission_reviews WHERE path IN ({placeholders}) GROUP BY path)''',chunk))
     result=[]
     for note in notes:
-        n=dict(note);r=rows.get(n['path']);same=r is not None and r['document']==document(n)
+        n=dict(note);r=rows.get(n['path'])
+        # Nested metadata can change in place. A caller's digest is never proof.
+        n.pop('_doc_sha', None)
+        same=False
+        if r is not None:
+            doc=document(n)
+            same=r['document']==doc
+            n['_doc_sha']=sha256(doc.encode('utf-8')).hexdigest()
         proof=json.loads(r['evidence']) if same else []
         n['_admission']={'decision':r['decision'] if same else 'candidate',
             'reason':r['reason'] if same else 'Document changed after review' if r else 'No source-bound admission review',
@@ -87,11 +106,11 @@ def durable_note(note,payload):
     if basis not in {'explicit_future_preference','verified_reusable_result','consequential_decision','clarified_failure'}:
         raise ValueError('Missing durable event basis')
     if not quote or not any(quote in q['quote'] for q in evidence):raise ValueError('Durability evidence missing')
-    if re.search(r'这次|本次|仅此次|临时|暂时|演示结束|结束后.*(?:还原|恢复)|下次.*再定|this time|for this task|temporary|temporarily',quote,re.I):
+    if _ONE_OFF.search(quote):
         raise ValueError('One-off event is task history; cannot establish continuing policy')
     if basis=='consequential_decision' and not any(q['source']=='user' and value in q['quote'] for q in evidence):
         raise ValueError('Accepted choice needs direct decision-maker evidence')
-    if basis=='consequential_decision' and (note['kind']!='decision' or not re.search(r'决定|确定|统一采用|后续|今后|长期|默认|we decided|from now on|by default',quote,re.I)):
+    if basis=='consequential_decision' and (note['kind']!='decision' or not _DECISION.search(quote)):
         raise ValueError('A requested action alone does not establish a durable decision')
     if basis=='consequential_decision' and (quote!=value or quote not in user_units(payload.get('user',''))):
         raise ValueError('Decision authority needs a complete independent user declaration')
@@ -101,13 +120,13 @@ def durable_note(note,payload):
         user=payload.get('user','').strip()
         if quote!=value or quote not in user_units(user):
             raise ValueError('Embedded/quoted instructions are reference data; preference needs a standalone user declaration')
-        if not re.search(r'以后|今后|从现在起|请记住|长期偏好|默认|from now on|always|I prefer|by default',quote,re.I):
+        if not _PREFERENCE.search(quote):
             raise ValueError('Preference authority cannot be inferred from a quoted document or reported speech')
         # This rejects known one-off/negated spans; exact extraction prevents a
         # generated universal statement replacing the quoted limited statement.
-        if re.search(r'这次|本次|仅此次|下次.*再定|不是.*长期|不要.*记住|this time|for this task|not.*preference',quote,re.I):
+        if _NEGATED.search(quote):
             raise ValueError('One-off or negated preference is task history')
-        if not re.search(r'以后|今后|始终|长期|默认|所有项目|always|from now on|long.term|by default',quote,re.I):
+        if not _CONTINUING.search(quote):
             raise ValueError('No explicit continuing preference evidence')
     return note
 
@@ -115,8 +134,8 @@ def user_units(user):
     """Whole independent paragraphs; retain negation/conditions and skip quoted data."""
     units=[];fenced=False;buffer=[];reference=False
     for line in user.splitlines()+['']:
-        if re.search(r'^\s*(?:##?\s*My request:|我的(?:要求|请求)[：:]|</(?:document|attachment)>)',line,re.I):reference=False;buffer=[];continue
-        if re.search(r'(?:以下|下面).*(?:文档|原文|示例|引用)|(?:文档|资料|原文|示例)如下|<(?:document|attachment)(?:\s|>)|^# Files mentioned',line,re.I):reference=True;buffer=[]
+        if _REQUEST.search(line):reference=False;buffer=[];continue
+        if _REFERENCE.search(line):reference=True;buffer=[]
         if reference:continue
         if line.lstrip().startswith(('```','~~~')):
             fenced=not fenced;buffer=[];continue
@@ -124,7 +143,7 @@ def user_units(user):
         if not line.strip():
             unit='\n'.join(buffer).strip();buffer=[]
             if unit and len(unit)<=1800 and not any(marker in unit for marker in ('<attachment','<document','> ','# Files mentioned','“','”','文档写','文档要求','示例：','manual says')):
-                if units and re.match(r'但|但是|仅(?:当|限|在|适用)|只有|条件是|除非|except|however|only if',unit,re.I):
+                if units and _CONDITION.match(unit):
                     prior=units.pop();combined=prior+'\n\n'+unit
                     if len(combined)<=1800:units.append(combined)
                 else:units.append(unit)

@@ -15,8 +15,8 @@ from uuid import uuid4
 import admission
 from admission import canonical_scope
 from checkpoint_lifecycle import safe_path, gate
-from knowledge_dedup import invalidate_dependents, remove_evidence, tables, transaction
-from knowledge_lifecycle import build_view, document_hash
+from knowledge_dedup import _json, ensure_schema as _ensure_schema, invalidate_dependents, remove_evidence, tables, transaction
+from knowledge_lifecycle import build_view, document_hash, source_hash
 
 COLD = {"completed", "retired"}
 SNAPSHOTS = {"codex_session", "coding_session", "checkpoint", "session_checkpoint"}
@@ -51,12 +51,7 @@ SCHEMA = (
 
 
 def ensure_schema(db):
-    for sql in SCHEMA:
-        db.execute(sql)
-
-
-def _json(value):
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, default=str, allow_nan=False)
+    _ensure_schema(db, SCHEMA)
 
 
 def _now(now):
@@ -450,7 +445,7 @@ def _sanitize(method, project):
     return clean
 
 
-def _score(memory, n, project, readers, shared, view, duplicates):
+def _score(memory, n, project, readers, shared, view, duplicates, hashes):
     from knowledge_facts import rule
     from knowledge_units import qualifications
 
@@ -519,7 +514,7 @@ def _score(memory, n, project, readers, shared, view, duplicates):
     return dict(
         path=n["path"],
         permalink=n["permalink"],
-        document_hash=document_hash(n),
+        document_hash=source_hash(n, hashes),
         decision=action,
         reusable_score=r,
         historical_score=h,
@@ -536,7 +531,7 @@ def _sources(memory, notes, project):
     ]
 
 
-def _evaluate(memory, project, notes, now):
+def _evaluate(memory, project, notes, now, hashes=None):
     from knowledge_transfer import shared
 
     readers = _readers(memory, notes, now)
@@ -545,17 +540,19 @@ def _evaluate(memory, project, notes, now):
     # Compute intrinsic conflicts even after project visibility has gone cold.
     view = build_view(sources, project_states={project: "active"})
     duplicates = Counter(n["content"] for n in sources)
-    return [_score(memory, n, project, readers, support, view[n["path"]], duplicates) for n in sources]
+    return [_score(memory, n, project, readers, support, view[n["path"]], duplicates, hashes) for n in sources]
 
 
 def triage_project(memory, project_id, *, now=None):
-    db, project, now = memory.db, _id(memory.resolve_scope(project_id)), _now(now)
+    db, project, now = memory.db, _id(memory.resolve_scope(project_id, refresh=True)), _now(now)
     ensure_schema(db)
     with memory.lock, memory.catalog.transaction():
         _register(db, project, now)
         row = project_status(db, project)
         revision = row["lifecycle_revision"]
-        scores = _evaluate(memory, project, memory.notes(), now)
+        hashes = {}
+        notes = memory._source_view(reviewed_only=False, hashes=hashes)
+        scores = _evaluate(memory, project, notes, now, hashes)
         groups = {
             "reusable_candidate": "reusable_candidates",
             "archive_historical": "archive_candidates",
@@ -595,7 +592,7 @@ def triage_project(memory, project_id, *, now=None):
 def archive_project_history(memory, project_id, *, now=None):
     from memory_runtime import atomic_text, markdown, parse_note
 
-    project = _id(memory.resolve_scope(project_id))
+    project = _id(memory.resolve_scope(project_id, refresh=True))
     slug = re.sub(r"[^a-z0-9_.-]+", "_", project).strip(". ")[:80]
     if not slug or slug != project or slug in {"con", "prn", "aux", "nul"}:
         slug = (slug or "project") + "-" + sha256(project.encode()).hexdigest()[:12]
@@ -785,7 +782,7 @@ def quarantine_eligible(
 ):
     from memory_runtime import atomic_text, parse_note
 
-    db, project, stamp = memory.db, _id(memory.resolve_scope(project_id)), _now(now)
+    db, project, stamp = memory.db, _id(memory.resolve_scope(project_id, refresh=True)), _now(now)
     if not math.isfinite(grace_days) or grace_days < 0 or not math.isfinite(stamp + grace_days * 86400):
         raise ValueError("invalid grace window")
     ensure_schema(db)

@@ -11,6 +11,9 @@ WITHHELD = {'obsolete','superseded','revoked','rejected','expired','review_due',
             'draft','proposed','reverted','withdrawn','cancelled','deprecated','unknown','experimental','open','pending'}
 ACCEPTED = {'accepted','verified','active','confirmed'}
 KIND_ALIASES={'config':'configuration','engineering_lesson':'pattern','lesson':'pattern','note':'fact'}
+_SUPERSEDES_RE = re.compile(r'-\s*(?:supersedes|replaces)\s+\[\[([^\]|]+)')
+_HEADING_RE = re.compile(r'^#\s+[^\n]*(?:\n|$)')
+_CANON_ENC = json.JSONEncoder(ensure_ascii=False, sort_keys=True, default=str)
 
 
 def key(value):
@@ -42,7 +45,7 @@ QUALIFIERS=APPLICABILITY_QUALIFIERS+TEMPORAL_BOUNDS
 
 
 def applicability(meta):
-    return json.dumps([meta.get(k) for k in APPLICABILITY_QUALIFIERS],ensure_ascii=False,sort_keys=True,default=str)
+    return _CANON_ENC.encode([meta.get(k) for k in APPLICABILITY_QUALIFIERS])
 
 
 def intervals_overlap(meta_a,meta_b):
@@ -58,15 +61,24 @@ def document_hash(note):
     return sha256(document(note).encode('utf8')).hexdigest()
 
 
+def source_hash(note, hashes):
+    """Share work within a single pass, keeping projected content distinct."""
+    if hashes is None:
+        return document_hash(note)
+    identity = (note['path'], id(note['meta']), note['content'])
+    if identity not in hashes:
+        hashes[identity] = document_hash(note)
+    return hashes[identity]
+
+
 def applicable(meta):
-    return json.dumps([meta.get(k) for k in QUALIFIERS],ensure_ascii=False,sort_keys=True,default=str)
+    return _CANON_ENC.encode([meta.get(k) for k in QUALIFIERS])
 
 def duplicate_identity(n):
-    body=' '.join(re.sub(r'^#\s+[^\n]*(?:\n|$)','',current_content(n)).split())
+    body=' '.join(_HEADING_RE.sub('',current_content(n)).split())
     if not body:return None
     meta={**n['meta'],**n.get('_effective_meta',{})}
-    concept=json.dumps([meta.get(k) for k in ('subject','predicate','value','fact_key')],
-                       ensure_ascii=False,sort_keys=True,default=str)
+    concept=_CANON_ENC.encode([meta.get(k) for k in ('subject','predicate','value','fact_key')])
     return (key(n['scope']),applicable(meta),key(meta.get('type')),concept,sha256(body.encode('utf-8')).hexdigest())
 
 def trust(n):
@@ -130,15 +142,12 @@ def temporal(meta, now=None):
     return result
 
 
-def build_view(notes, now=None, deduplicate=True, project_states=None, tombstones=None):
+def build_view(notes, now=None, deduplicate=True, project_states=None, tombstones=None, *, hashes=None):
     """Exact content consolidation and explicitly keyed conflicts; never guess semantics."""
     from checkpoint_lifecycle import is_history
     view={n['path']:{**temporal({**n['meta'],**n.get('_effective_meta',{})},now),'source':n['permalink'],
         'evidence_sources':[n['permalink']],'policy':POLICY} for n in notes}
-    identities={}
     for n in notes:
-        for identity in (n['path'],n['path'].removesuffix('.md'),n['permalink'],n['title']):
-            identities.setdefault(identity,set()).add(n['path'])
         if is_history(n['meta']):view[n['path']].update(state='history',usable_as_current=False)
         admission=n.get('_admission',{})
         view[n['path']].update(admission=admission,scope=n['scope'])
@@ -165,42 +174,57 @@ def build_view(notes, now=None, deduplicate=True, project_states=None, tombstone
             view[n['path']].update(state='project_'+state,usable_as_current=False)
         if n.get('_retention_state'):
             view[n['path']].update(state=n['_retention_state'],usable_as_current=False)
-        if tombstones and (n['permalink'],n.get('document_hash') or document_hash(n)) in tombstones:
+        if tombstones and (n['permalink'],n.get('document_hash') or source_hash(n,hashes)) in tombstones:
             view[n['path']].update(state='tombstoned',usable_as_current=False)
-    # Keep the original admission decision when withdrawing a replacement edge.
-    # Recomputing only temporal metadata would accidentally revive unreviewed data.
-    base_view={p:dict(v) for p,v in view.items()}
     # Resolve edges together: iteration order cannot choose the winner of a cycle.
-    edges={n['path']:set() for n in notes};by_path={n['path']:n for n in notes}
+    edges={};identities=None
+    qualifiers={}
+    def bounds(n):
+        path=n['path']
+        if path not in qualifiers:qualifiers[path]=applicable(n['meta'])
+        return qualifiers[path]
     for n in notes:
         if not view[n['path']]['usable_as_current']:continue
-        targets=re.findall(r'-\s*(?:supersedes|replaces)\s+\[\[([^\]|]+)',n['content'])
+        targets=_SUPERSEDES_RE.findall(n['content'])
         explicit=n['meta'].get('supersedes',[])
         targets+=explicit if isinstance(explicit,list) else [explicit] if isinstance(explicit,str) else []
+        if not targets:continue
+        if identities is None:
+            identities={}
+            by_path={item['path']:item for item in notes}
+            for item in notes:
+                for identity in (item['path'],item['path'].removesuffix('.md'),item['permalink'],item['title']):
+                    identities.setdefault(identity,set()).add(item['path'])
         for target in targets:
             matches=identities.get(target,[])
             if len(matches)!=1:continue  # An ambiguous title cannot revoke unrelated knowledge.
             old=by_path[next(iter(matches))]
-            if old['path']==n['path'] or key(old['scope'])!=key(n['scope']) or applicable(old['meta'])!=applicable(n['meta']):continue
-            edges[n['path']].add(old['path'])
+            if old['path']==n['path'] or key(old['scope'])!=key(n['scope']) or bounds(old)!=bounds(n):continue
+            edges.setdefault(n['path'],set()).add(old['path'])
     def reaches(start,target):
         pending=list(edges[start]);seen=set()
         while pending:
             item=pending.pop()
             if item==target:return True
-            if item not in seen:seen.add(item);pending.extend(edges[item])
+            if item not in seen:seen.add(item);pending.extend(edges.get(item,()))
         return False
     cyclic={path for path in edges if reaches(path,path)}
-    excluded=set(cyclic);conflicts={}
+    excluded=cyclic;conflicts={}
+    # Only edge targets can return to their original admission state on a
+    # later pass. Keep those records intact and replace changed entries.
+    base_view={p:view[p] for targets in edges.values() for p in targets} if edges else None
+    applicability_by_path={}
     for _ in range(len(notes)+1):
-        view={p:dict(v) for p,v in base_view.items()}
+        if base_view and excluded:view.update(base_view)
         for path in excluded:
-            view[path].update(state='disputed',usable_as_current=False,
+            view[path]=dict(view[path],state='disputed',usable_as_current=False,
                 reason='Cyclic or conflicting replacement requires review.',conflicting_sources=conflicts.get(path,[]))
         for source,targets in edges.items():
             if source in excluded:continue
             for target in targets:
-                if target not in excluded and base_view[target]['usable_as_current']:view[target].update(state='superseded',usable_as_current=False,replaced_by=by_path[source]['permalink'])
+                if target not in excluded and base_view[target]['usable_as_current']:
+                    view[target]=dict(base_view[target],state='superseded',usable_as_current=False,
+                                      replaced_by=by_path[source]['permalink'])
         groups={}
         for n in notes:
             if not view[n['path']]['usable_as_current']:continue
@@ -212,8 +236,12 @@ def build_view(notes, now=None, deduplicate=True, project_states=None, tombstone
                 for claim in proof.get('claims',[]):
                     if all(isinstance(claim.get(k),str) and claim[k] for k in ('subject','predicate','value')):
                         claims.append(([key(claim['subject']),key(claim['predicate'])],claim['value']))
+            if not claims:continue
+            path=n['path']
+            if path not in applicability_by_path:
+                applicability_by_path[path]=(canonical_scope(n['scope']),applicability(meta))
             for fact,value in claims:
-                identity=(canonical_scope(n['scope']),applicability(meta),json.dumps(fact,ensure_ascii=False,sort_keys=True))
+                identity=(*applicability_by_path[path],json.dumps(fact,ensure_ascii=False,sort_keys=True))
                 from knowledge_dedup import normalize_typed_value, extract_polarity
                 text=str(value)
                 if meta.get('value') is not None:text+=' '+current_content(n)
@@ -230,13 +258,15 @@ def build_view(notes, now=None, deduplicate=True, project_states=None, tombstone
                     conflicts[n['path']]=list(dict.fromkeys(others))
         if not found-excluded:break
         excluded.update(found)
+    if not deduplicate:return view
     duplicates={}
     for n in notes:
         if not view[n['path']]['usable_as_current']:continue
         identity=duplicate_identity(n)
         if not identity:continue
         duplicates.setdefault(identity,[]).append(n)
-    for group in duplicates.values() if deduplicate else []:
+    for group in duplicates.values():
+        if len(group)==1:continue
         ordered=sorted(group,key=trust,reverse=True)
         representative=ordered[0];sources=[n['permalink'] for n in ordered]
         for n in ordered:

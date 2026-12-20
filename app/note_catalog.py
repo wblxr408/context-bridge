@@ -6,6 +6,8 @@ reuse the catalog between events; unwatched callers reconcile before each read.
 from collections import OrderedDict
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from hashlib import sha256
+import io
 import json
 import re
 from pathlib import Path
@@ -16,22 +18,35 @@ from uuid import uuid4
 import yaml
 from canonical import canonical_path
 
+_WIKILINK_RE = re.compile(r'\[\[([^\]|]+)(?:\|[^\]]+)?\]\]')
+
+
+class _SnapshotPath(type(Path())):
+    """Give the path-based parser exactly the bytes bound to the catalog digest."""
+
+    def read_text(self, encoding=None, errors=None, newline=None):
+        with io.TextIOWrapper(io.BytesIO(self.raw_bytes), encoding=encoding,
+                              errors=errors, newline=newline) as stream:
+            return stream.read()
+
 
 def utcnow():
     return datetime.now(timezone.utc)
 
 
-def weight(value, seen=None):
-    seen = set() if seen is None else seen
-    if id(value) in seen:
-        return 0
-    seen.add(id(value))
-    size = sys.getsizeof(value)
+def _entry_weight(value):
     if isinstance(value, dict):
-        size += sum(weight(k, seen) + weight(v, seen) for k, v in value.items())
-    elif isinstance(value, (list, tuple)):
-        size += sum(weight(v, seen) for v in value)
-    return size
+        # Selected notes share nested metadata and evidence with the source view.
+        return (sys.getsizeof(value) + sys.getsizeof(value.get('content')) +
+                sys.getsizeof(value.get('meta')) + 1024)
+    return sys.getsizeof(value)
+
+
+def weight(value):
+    """Estimate retained cache bytes without walking nested object graphs."""
+    if isinstance(value, (list, tuple)):
+        return sys.getsizeof(value) + sum(map(_entry_weight, value))
+    return _entry_weight(value)
 
 
 class NoteCatalog:
@@ -40,13 +55,14 @@ class NoteCatalog:
         self.cache = OrderedDict()
         self.cache_bytes, self.cache_limit = 0, 16 * 1024 * 1024
         db.executescript('''
+          PRAGMA temp_store=MEMORY;
           CREATE TABLE IF NOT EXISTS memory_catalog_state(
             singleton INTEGER PRIMARY KEY CHECK(singleton=1), vault TEXT NOT NULL,
             namespace TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 0,
             next_change TEXT, time_dirty INTEGER NOT NULL DEFAULT 1);
           CREATE TABLE IF NOT EXISTS memory_catalog_notes(
             path TEXT PRIMARY KEY, version TEXT NOT NULL, note TEXT NOT NULL,
-            event_id TEXT,permalink TEXT,stamp TEXT);
+            event_id TEXT,permalink TEXT,stamp TEXT,content_sha TEXT);
           CREATE INDEX IF NOT EXISTS memory_catalog_events ON memory_catalog_notes(event_id);
           CREATE TABLE IF NOT EXISTS memory_catalog_index_pending(path TEXT PRIMARY KEY);
           CREATE TABLE IF NOT EXISTS memory_catalog_index_policy(name TEXT PRIMARY KEY);
@@ -59,14 +75,17 @@ class NoteCatalog:
             path UNINDEXED, original, current,
             tokenize="unicode61 remove_diacritics 0 tokenchars '._-'");
         ''')
-        if 'permalink' not in {r[1] for r in db.execute('PRAGMA table_info(memory_catalog_notes)')}:
+        columns = {r[1] for r in db.execute('PRAGMA table_info(memory_catalog_notes)')}
+        if 'permalink' not in columns:
             db.execute('ALTER TABLE memory_catalog_notes ADD COLUMN permalink TEXT')
             for row in db.execute('SELECT path,note FROM memory_catalog_notes').fetchall():
                 db.execute('UPDATE memory_catalog_notes SET permalink=? WHERE path=?', (json.loads(row[1])['permalink'], row[0]))
         db.execute('CREATE INDEX IF NOT EXISTS memory_catalog_sources ON memory_catalog_notes(permalink)')
-        if 'stamp' not in {r[1] for r in db.execute('PRAGMA table_info(memory_catalog_notes)')}:
+        if 'stamp' not in columns:
             db.execute('ALTER TABLE memory_catalog_notes ADD COLUMN stamp TEXT')
             db.execute('UPDATE memory_catalog_notes SET stamp=version')
+        if 'content_sha' not in columns:
+            db.execute('ALTER TABLE memory_catalog_notes ADD COLUMN content_sha TEXT')
         # Even a no-op INSERT needs the writer lock during a concurrent scan.
         owner = db.execute('SELECT vault FROM memory_catalog_state WHERE singleton=1').fetchone()
         if owner is None:
@@ -103,7 +122,9 @@ class NoteCatalog:
         db.commit()
 
     def _relative(self, path):
-        path = Path(path).absolute()
+        if not isinstance(path, Path):
+            path = Path(path)
+        path = path.absolute()
         try:
             relative = path.relative_to(self.vault)
         except ValueError:
@@ -115,7 +136,9 @@ class NoteCatalog:
         return relative.as_posix()
 
     def _identity(self, path):
-        return self._relative(path) if Path(path).suffix.lower() == '.md' else None
+        if not isinstance(path, Path):
+            path = Path(path)
+        return self._relative(path) if path.suffix.lower() == '.md' else None
 
     def notify(self, paths, *, directory=False, limit=4096):
         """The existing watcher persists a bounded set; readers may drain it too."""
@@ -153,7 +176,7 @@ class NoteCatalog:
     @staticmethod
     def _version(path):
         stamp = path.stat()
-        return json.dumps([stamp.st_mtime_ns, stamp.st_size, stamp.st_ctime_ns])
+        return f'[{stamp.st_mtime_ns}, {stamp.st_size}, {stamp.st_ctime_ns}]'
 
     def _evict(self, name):
         old = self.cache.pop(name, None)
@@ -205,28 +228,44 @@ class NoteCatalog:
                 rows.extend(self.db.execute(f'SELECT path,permalink,version FROM memory_catalog_notes WHERE permalink IN ({placeholders})', chunk))
         return [{'path': r[0], 'source': r[1], 'version': r[2]} for r in rows]
 
-    def _update(self, path, name, verify):
+    def _update(self, path, name, verify, *, existing=None, verified_dirs=None):
         try:
-            if not canonical_path(path).is_relative_to(self.vault):
+            if not canonical_path(path, verified_dirs=verified_dirs).is_relative_to(self.vault):
                 return self._remove(name)
             stamp = self._version(path)
-            prior = self.db.execute('SELECT stamp,note FROM memory_catalog_notes WHERE path=?', (name,)).fetchone()
-            if prior and prior[0] == stamp and not verify:
+            prior = existing.get(name) if existing is not None else self.db.execute(
+                'SELECT stamp,content_sha FROM memory_catalog_notes WHERE path=?', (name,)).fetchone()
+            if not verify and prior and prior[0] == stamp:
                 return False
-            note = self.parser(path, self.vault)
+            raw_bytes = path.read_bytes()
+            if self._version(path) != stamp:
+                return self._remove(name)
+            raw_sha = sha256(raw_bytes).hexdigest()
+            if prior and prior[1] == raw_sha:
+                if prior[0] != stamp:
+                    self.db.execute('UPDATE memory_catalog_notes SET stamp=? WHERE path=?', (stamp, name))
+                return False
+            snapshot = _SnapshotPath(path)
+            snapshot.raw_bytes = raw_bytes
+            note = self.parser(snapshot, self.vault)
             if self._version(path) != stamp:
                 # Do not publish a torn read. A subsequent event/reconciliation retries.
                 return self._remove(name)
             raw = json.dumps(note, ensure_ascii=False, default=str)
-            if prior and prior[1] == raw:
-                if prior[0] != stamp:
-                    self.db.execute('UPDATE memory_catalog_notes SET stamp=? WHERE path=?', (stamp, name))
+            previous = prior and self.db.execute(
+                'SELECT note FROM memory_catalog_notes WHERE path=?', (name,)).fetchone()
+            if previous and previous[0] == raw:
+                # A migration or formatting-only edit keeps existing source bindings.
+                self.db.execute('UPDATE memory_catalog_notes SET stamp=?,content_sha=? WHERE path=?',
+                                (stamp, raw_sha, name))
                 return False
             # File metadata is only a discovery hint. The source version changes
             # when the original parsed document changes, even with identical stats.
-            self.db.execute('''INSERT INTO memory_catalog_notes(path,version,note,event_id,permalink,stamp) VALUES(?,?,?,?,?,?)
-              ON CONFLICT(path) DO UPDATE SET version=excluded.version,note=excluded.note,event_id=excluded.event_id,permalink=excluded.permalink,stamp=excluded.stamp''',
-                            (name, uuid4().hex, raw, str(note['meta']['memory_event']) if note['meta'].get('memory_event') else None, note['permalink'], stamp))
+            self.db.execute('''INSERT INTO memory_catalog_notes(path,version,note,event_id,permalink,stamp,content_sha)
+              VALUES(?,?,?,?,?,?,?) ON CONFLICT(path) DO UPDATE SET version=excluded.version,note=excluded.note,
+              event_id=excluded.event_id,permalink=excluded.permalink,stamp=excluded.stamp,content_sha=excluded.content_sha''',
+                            (name, uuid4().hex, raw, str(note['meta']['memory_event']) if note['meta'].get('memory_event') else None,
+                             note['permalink'], stamp, raw_sha))
             self.db.execute('INSERT OR IGNORE INTO memory_catalog_index_pending VALUES(?)', (name,))
             self._evict(name)
             return True
@@ -250,22 +289,27 @@ class NoteCatalog:
         return self._sync_once(paths, verify, deferred=False)
 
     def _sync_once(self, paths, verify, *, deferred):
-        changed, seen = False, set()
+        changed, verified_dirs = False, {}
         full = paths is None
         with self.transaction(deferred=deferred):
+            existing = None
+            if full:
+                existing = {r[0]: (r[1], r[2]) for r in self.db.execute(
+                    'SELECT path,stamp,content_sha FROM memory_catalog_notes')}
             for path in self.vault.rglob('*.md') if full else paths:
-                path = Path(path)
+                if not isinstance(path, Path):
+                    path = Path(path)
                 if not path.is_absolute():
                     path = self.vault / path
                 name = self._identity(path)
                 if name is None:
                     continue
-                seen.add(name)
-                changed = self._update(path, name, verify) or changed
+                changed = self._update(path, name, verify, existing=existing, verified_dirs=verified_dirs) or changed
+                if full:
+                    existing.pop(name, None)
             if full:
-                for row in self.db.execute('SELECT path FROM memory_catalog_notes').fetchall():
-                    if row[0] not in seen:
-                        changed = self._remove(row[0]) or changed
+                for name in existing:
+                    changed = self._remove(name) or changed
             if changed:
                 self.db.execute('UPDATE memory_catalog_state SET revision=revision+1,time_dirty=1')
         return changed
@@ -291,7 +335,7 @@ class NoteCatalog:
                 continue
             self._evict(name)
             note = json.loads(raw)
-            size = weight(note) + weight(version) + weight(name) + 256
+            size = len(raw) * 2 + 512
             while self.cache and self.cache_bytes + size > self.cache_limit:
                 self.cache_bytes -= self.cache.popitem(last=False)[1][2]
             if size <= self.cache_limit:
@@ -302,6 +346,7 @@ class NoteCatalog:
 
     def _index_pending(self):
         from admission import attach, current_content
+        from knowledge_units import index_note
         if not self.db.execute('SELECT 1 FROM memory_catalog_index_pending LIMIT 1').fetchone():
             return
         with self.transaction():
@@ -315,19 +360,22 @@ class NoteCatalog:
                 identities = {r['path']: r['rowid'] for r in rows}
                 notes = [json.loads(r['note']) for r in rows]
                 self.db.executemany('DELETE FROM memory_catalog_fts WHERE rowid=?', [(i,) for i in identities.values()])
+                self.db.executemany('DELETE FROM memory_catalog_links WHERE path=?', [(p,) for p in pending])
+                links, documents = [], []
                 for note in attach(self.db, notes):
-                    from knowledge_units import index_note
-                    index_note(self.db, note, versions[note['path']])
-                    self.db.execute('DELETE FROM memory_catalog_links WHERE path=?', (note['path'],))
-                    for history, body in ((1, note['content']), (0, current_content(note))):
-                        links = set(re.findall(r'\[\[([^\]|]+)(?:\|[^\]]+)?\]\]', body))
-                        self.db.executemany('INSERT OR IGNORE INTO memory_catalog_links VALUES(?,?,?)',
-                                            [(note['path'], target, history) for target in links])
+                    path = note['path']
+                    index_note(self.db, note, versions[path])
+                    body, projection = note['content'], current_content(note)
+                    targets = set(_WIKILINK_RE.findall(body))
+                    current_targets = targets if projection == body else set(_WIKILINK_RE.findall(projection))
+                    links.extend((path, target, 1) for target in targets)
+                    links.extend((path, target, 0) for target in current_targets)
                     title = (note['title'] + '\n') * 3
-                    original = ' '.join(self.tokenizer(title + note['content']))
-                    current = ' '.join(self.tokenizer(title + current_content(note)))
-                    self.db.execute('INSERT INTO memory_catalog_fts(rowid,path,original,current) VALUES(?,?,?,?)',
-                                    (identities[note['path']], note['path'], original, current))
+                    original = ' '.join(self.tokenizer(title + body))
+                    current = original if projection == body else ' '.join(self.tokenizer(title + projection))
+                    documents.append((identities[path], path, original, current))
+                self.db.executemany('INSERT OR IGNORE INTO memory_catalog_links VALUES(?,?,?)', links)
+                self.db.executemany('INSERT INTO memory_catalog_fts(rowid,path,original,current) VALUES(?,?,?,?)', documents)
                 self.db.executemany('DELETE FROM memory_catalog_index_pending WHERE path=?', [(p,) for p in pending])
 
     def adjacency(self, notes, *, history=False):

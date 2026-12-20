@@ -53,6 +53,8 @@ class ResourceBroker:
         if not owner._catalog_ready or not owner._catalog_events:
             raise ValueError("Context reader requires a reconciled event owner")
         reader=MemoryRuntime(owner.vault,owner.state,use_models=False,catalog_events=True)
+        reader.catalog.cache_limit=4*1024*1024
+        reader.selected_cache_limit=2*1024*1024
         reader.knowledge_config=getattr(owner,"knowledge_config",{})
         reader._catalog_ready=True
         from hook_delivery import _table

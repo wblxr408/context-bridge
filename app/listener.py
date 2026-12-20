@@ -158,6 +158,8 @@ class Store:
         self.db.row_factory = sqlite3.Row
         self.db.executescript('''
         PRAGMA journal_mode=WAL;
+        PRAGMA temp_store=MEMORY;
+        PRAGMA cache_size=-16000;
         CREATE TABLE IF NOT EXISTS cursors(path TEXT PRIMARY KEY, offset INTEGER, context TEXT);
         CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, source TEXT, payload TEXT,
           state TEXT, created REAL, available REAL, attempts INTEGER DEFAULT 0,
@@ -553,10 +555,11 @@ class Service:
             events,self.events=self.events,set()
             moves,self.moves=self.moves,[]
             gap,self.catalog_gap=self.catalog_gap,False
+        did_work=bool(events or moves or gap)
         if self.catalog:
             try:
                 if gap:self.catalog.catalog_reconcile()
-                self.catalog.catalog_flush()
+                did_work=self.catalog.catalog_flush() or did_work
             except (OSError,sqlite3.Error):
                 with self.lock:self.catalog_gap=True
                 logging.exception('Catalog event application deferred; original sources retained')
@@ -586,6 +589,7 @@ class Service:
                     try: self.store.ingest(path,kind)
                     except (OSError,sqlite3.Error): logging.exception('Event ingestion failed')
                     break
+        return did_work
 
     def process_one(self):
         db=self.store.db; now=time.time()
@@ -773,19 +777,29 @@ class Service:
             next_scan=time.monotonic()
             next_topics=0.0
             logging.info('Listener started')
+            last_status_at=0.0
+            did_work=True  # Publish startup status before the first wait.
             # Finish the current operation, then hand off before admitting more
             # work. The stop marker can arrive during any wait or reconciliation.
             while not self._stop_requested():
-                self.wake.wait(.1 if self._pending_streams else 2); self.wake.clear()
+                now=time.monotonic()
+                if did_work or now-last_status_at>=15:
+                    atomic_json(self.home/'status.json',self.status())
+                    last_status_at=now
+                interval=.1 if self._pending_streams else 2
+                self.wake.wait(min(interval,max(0,last_status_at+15-time.monotonic())))
+                self.wake.clear()
                 if self._stop_requested():break
                 if not self.observer.is_alive() or any(not emitter.is_alive() for emitter in self.observer.emitters):
                     with self.lock:self.catalog_gap=True
-                self.flush_events()
+                did_work=self.flush_events()
                 if broker:broker.flush_context()
                 if self._stop_requested():break
-                self.store.drain_deliveries(limit=4)
+                deliveries=self.store.drain_deliveries(limit=4)
+                if deliveries['entries']:did_work=True
                 if self._stop_requested():break
                 if time.monotonic()>=next_scan:
+                    did_work=True
                     self.discover(); next_scan=time.monotonic()+self.config['reconcile_seconds']
                     if self._stop_requested():break
                     try:
@@ -824,6 +838,7 @@ class Service:
                         except Exception:
                             logging.exception('Checkpoint maintenance deferred; originals retained')
                 if self._stop_requested():break
+                if self._pending_streams:did_work=True
                 self._continue_stream()
                 if self._stop_requested():break
                 if self.config.get('memory_models',True) and time.monotonic()>=next_topics:
@@ -838,14 +853,17 @@ class Service:
                                 (model,model)).fetchone()
                         if pending and (not broker or not (broker.active_method or broker.foreground_waiters)):
                             self.memory.refresh_topics(12)
+                            did_work=True
                         next_topics=time.monotonic()+(2 if pending else 15)
                     except Exception:
                         next_topics=time.monotonic()+60
                         logging.exception('Deferred topic maintenance; original sources retained')
                 if self._stop_requested():break
-                self.process_one()
-                if self._stop_requested():break
-                atomic_json(self.home/'status.json',self.status())
+                # Includes review, recovery, retry and filtered jobs, all of
+                # which may complete without process_one returning a result.
+                before=self.store.db.total_changes
+                processed=self.process_one()
+                if processed or self.store.db.total_changes!=before:did_work=True
         finally:
             if observer_started:self.observer.stop(); self.observer.join(timeout=5)
             if broker:broker.close()

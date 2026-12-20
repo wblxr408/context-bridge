@@ -1,5 +1,6 @@
 """Cheap task routing over eligible projections. Labels rank claims; they never admit them."""
 from dataclasses import dataclass
+from functools import cached_property
 from pathlib import PurePosixPath
 import re
 import unicodedata
@@ -83,7 +84,62 @@ def subject(question,workspace):
     return GENERAL_RESEARCH.sub(" ",question.replace(workspace," ") if workspace else question)
 
 
-def reviewed_subject(note,question,body):
+_EXPLICIT_RE = re.compile(r'\b(?:AND|OR|NOT)\b|"[^"]+"')
+_SUBJECT_RE = re.compile(r"[\u3400-\u9fff]{2,}|[a-z0-9_]{3,}")
+
+
+class ReviewMatcher:
+    """Cache only query matches. Admission and exact excerpts remain note-local."""
+    def __init__(self, question):
+        self.question = question
+        self.positions = {}
+        self.matches = {}
+
+    def locations(self, term):
+        if term not in self.positions:
+            word = unicodedata.normalize("NFKC", term).casefold()
+            spans = ()
+            if word in self.question:
+                pattern = re.escape(word)
+                if word.isascii():
+                    pattern = r"(?<![a-z0-9_])" + pattern + r"(?![a-z0-9_])"
+                spans = tuple(hit.span() for hit in re.compile(pattern).finditer(self.question))
+            self.positions[term] = spans
+        return self.positions[term]
+
+    def accepts(self, facets):
+        groups = tuple(tuple(t for t in group[:16] if isinstance(t, str) and 2 <= len(t) <= 48)
+                       for group in facets if isinstance(group, list))
+        if len(groups) != len(facets) or not all(groups):
+            return False
+        if groups not in self.matches:
+            self.matches[groups] = self._disjoint(groups)
+        return self.matches[groups]
+
+    def _disjoint(self, groups):
+        hits = []
+        for index, group in enumerate(groups):
+            start = len(hits)
+            for term in group:
+                for a, b in self.locations(term):
+                    hits.append((a, b, index))
+            if len(hits) == start:
+                return False
+        # A compound such as 请求用量 cannot also supply the 用量 facet.
+        # Keep only the earliest ending interval for each subset.
+        ends = {0: 0}
+        full = (1 << len(groups)) - 1
+        for a, b, index in sorted(hits):
+            for mask, previous in list(ends.items()):
+                if previous <= a:
+                    nxt = mask | (1 << index)
+                    if nxt == full:
+                        return True
+                    ends[nxt] = min(ends.get(nxt, b), b)
+        return False
+
+
+def reviewed_subject(note,question,body,*,matcher=None):
     """Route only reviewed spans. Neither front matter nor lookup terms are evidence."""
     approval=note.get("_admission",{})
     proof=approval.get("evidence")
@@ -95,35 +151,19 @@ def reviewed_subject(note,question,body):
     rules=proof.get("lookup_terms")
     if not isinstance(spans,list) or not isinstance(rules,list):
         return False
-    def locations(term):
-        if not isinstance(term,str) or not 2<=len(term)<=48:
-            return
-        word=unicodedata.normalize("NFKC",term).casefold()
-        pattern=re.escape(word)
-        if word.isascii():
-            pattern=r"(?<![a-z0-9_])"+pattern+r"(?![a-z0-9_])"
-        for hit in re.finditer(pattern,question):
-            yield hit.span()
+    if matcher is None:matcher=ReviewMatcher(question)
+    present={}
     for rule in rules[:8]:
         if not isinstance(rule,dict):
             continue
         i=rule.get("span")
         facets=rule.get("when")
-        if (type(i) is not int or not 0<=i<len(spans) or not spans[i] or spans[i] not in body
+        if (type(i) is not int or not 0<=i<len(spans) or not spans[i]
                 or not isinstance(facets,list) or not 2<=len(facets)<=4):
             continue
-        # A single compound such as 请求用量 cannot also supply the 用量 facet.
-        # Retain only the earliest ending interval per subset of matched facets.
-        hits=sorted((a,b,index) for index,group in enumerate(facets) if isinstance(group,list)
-                    for term in group[:16] for a,b in locations(term))
-        ends={0:0}
-        for a,b,index in hits:
-            for mask,previous in list(ends.items()):
-                if previous<=a:
-                    nxt=mask | (1<<index)
-                    ends[nxt]=min(ends.get(nxt,b),b)
-        if (1<<len(facets))-1 in ends:
-            return True
+        if matcher.accepts(facets):
+            if i not in present:present[i]=spans[i] in body
+            if present[i]:return True
     return False
 
 
@@ -153,22 +193,32 @@ class Task:
         words=subject(q,workspace) if op=="research" else q
         terms = distinctive(set(tokens(words)) - COMMON - set(tokens(workspace)))
         return cls(q, op, frozenset(terms), workspace,
-                   bool(literal_anchors(question) or re.search(r'\b(?:AND|OR|NOT)\b|"[^"]+"',question)))
+                   bool(literal_anchors(question) or _EXPLICIT_RE.search(question)))
+
+    @cached_property
+    def wanted(self):
+        return domains(self.question)
+
+    @cached_property
+    def named_subject(self):
+        return bool(_SUBJECT_RE.search(subject(self.question,self.workspace)))
 
     def prior(self, note, body):
         if self.stage != "research" or self.explicit or canonical_scope(note["scope"]) == "global":
             return False
-        if NEGATIVE_ADOPTION.search(body.casefold()):
+        folded=body.casefold()
+        if NEGATIVE_ADOPTION.search(folded):
             return False
-        wanted = domains(self.question)
-        actual = domains((note["title"]+" "+body).casefold())
-        if wanted and not wanted.intersection(actual) and (actual or not wanted.intersection(domains("记忆"))):
-            return False
-        if not wanted and re.search(r"[\u3400-\u9fff]{2,}|[a-z0-9_]{3,}",subject(self.question,self.workspace)):
+        wanted = self.wanted
+        if wanted:
+            actual = domains(note["title"].casefold()+" "+folded)
+            if not wanted.intersection(actual) and (actual or not wanted.intersection(domains("记忆"))):
+                return False
+        elif self.named_subject:
             from memory_runtime import tokens
             if not (self.terms-WEAK).intersection(tokens(note["title"]+" "+body)):
                 return False
-        if any(phrase in body.casefold() for phrase in PRIOR):
+        if any(phrase in folded for phrase in PRIOR):
             return True
         from knowledge_facts import ADOPTIONS, clause
         detail=clause(body)
@@ -220,14 +270,14 @@ class Task:
                         return None
                 if len(matched)<2 and not strong and len(self.terms)>1:
                     specific=(global_note and (titles & GLOBAL_SUBJECTS or
-                              (domains(self.question)&domains(title)) and titles) or
+                              (self.wanted&domains(title)) and titles) or
                               any(marker in self.question for marker in RELATED))
                     if not specific:
                         return None
                 if count>1 and not topical and len(titles-WEAK)<2:
                     return None
             if global_note and not semantic:
-                wanted,actual=domains(self.question),domains(title)
+                wanted,actual=self.wanted,domains(title)
                 if wanted and actual and not wanted.intersection(actual):
                     return None
                 if not (len(titles-WEAK)>=2 or (titles and wanted.intersection(actual)) or
@@ -265,9 +315,11 @@ def prioritize(query, scope, by_id, order, ranks, reasons, topics, reviewed_ids=
                 ranks[pid]=1/(100+len(order))
                 reasons[pid]={"topic":sorted(shared)}
     leading = []
+    matcher=ReviewMatcher(task.question) if reviewed_ids is None else None
     for pid,note in by_id.items():
         prior=task.prior(note,note["content"])
-        reviewed=pid in reviewed_ids if reviewed_ids is not None else reviewed_subject(note,task.question,note["content"])
+        reviewed=pid in reviewed_ids if reviewed_ids is not None else reviewed_subject(
+            note,task.question,note["content"],matcher=matcher)
         workflow=task.workflow(note,note["content"])
         if prior or reviewed or workflow:
             leading.append(pid)

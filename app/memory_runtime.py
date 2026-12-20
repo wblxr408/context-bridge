@@ -4,16 +4,20 @@ Markdown in the configured vault is authoritative. SQLite tables below are rebui
 retrieval/lifecycle caches inside the listener's existing state database, not another vault.
 """
 from __future__ import annotations
+from array import array
 from collections import Counter, OrderedDict
 from contextlib import contextmanager
 from copy import deepcopy
 from datetime import datetime, timezone
+from itertools import chain
 import json
 import math
 import os
 from pathlib import Path
 import re
 import sqlite3
+import struct
+import sys
 import threading
 import time
 import unicodedata
@@ -39,12 +43,118 @@ def normalize(text):
     return text
 
 
+_WORDS_RE = re.compile(r'[a-z0-9_][a-z0-9_.-]*')
+_CJK_RE = re.compile(r'[\u3400-\u9fff]{2,}')
+_SUPERSEDES_LINK_RE = re.compile(r'-\s*(?:supersedes|replaces)\s+\[\[')
+_STOP = frozenset(('我们', '之前', '怎样', '如何', '什么', '现在', '哪些', '一下',
+                   '是否', '需要', '可以', 'must', 'the', 'and', 'or'))
+
+
 def tokens(text):
     text = normalize(text)
-    result = re.findall(r'[a-z0-9_][a-z0-9_.-]*', text)
-    for run in re.findall(r'[\u3400-\u9fff]+', text):
-        result.extend(run[i:i+2] for i in range(len(run)-1))
-    return [t for t in result if t not in {'我们', '之前', '怎样', '如何', '什么', '现在', '哪些', '一下', '是否', '需要', '可以', 'must', 'the', 'and', 'or'}]
+    result = [word for word in _WORDS_RE.findall(text) if word not in _STOP]
+    runs = _CJK_RE.findall(text)
+    # Repeated headings and boilerplate can reuse bigrams within this input.
+    # Keep the straight comprehension for short or mostly distinct passages.
+    if len(runs) > 16:
+        unique = dict.fromkeys(runs)
+        if len(unique) * 2 < len(runs):
+            for run in unique:
+                unique[run] = [pair for i in range(len(run)-1) if (pair := run[i:i+2]) not in _STOP]
+            result.extend(chain.from_iterable(map(unique.__getitem__, runs)))
+            return result
+    result.extend([pair for run in runs for i in range(len(run)-1)
+                   if (pair := run[i:i+2]) not in _STOP])
+    return result
+
+
+_VECTOR_HEADER = struct.Struct('<4sII')
+
+
+def vector_version(note, source_version):
+    return json.dumps([source_version, note.get('_admission', {}).get('review_id'),
+                       note['content'] if note['meta'].get('memory_event') else None], ensure_ascii=False)
+
+
+def encode_vectors(vectors):
+    """Pack rectangular model output. Keep unusual shapes readable as JSON."""
+    dim = len(vectors[0]) if vectors else 0
+    if any(len(row) != dim for row in vectors):
+        return json.dumps(vectors, default=list)
+    data = array('f')
+    for row in vectors:
+        data.extend(row)
+    if sys.byteorder != 'little':
+        data.byteswap()
+    return _VECTOR_HEADER.pack(b'VEC1', len(vectors), dim) + data.tobytes()
+
+
+def decode_vectors(raw):
+    if isinstance(raw, str):
+        return json.loads(raw)
+    buf = memoryview(raw).cast('B')
+    if buf[:4] != b'VEC1':
+        return json.loads(raw if isinstance(raw, bytes) else buf.tobytes())
+    if len(buf) < _VECTOR_HEADER.size:
+        raise ValueError('Truncated VEC1 header')
+    _, count, dim = _VECTOR_HEADER.unpack_from(buf)
+    width = dim * 4
+    if len(buf) != _VECTOR_HEADER.size + count * width or (not count and dim):
+        raise ValueError('Invalid VEC1 dimensions')
+    data = array('f')
+    data.frombytes(buf[_VECTOR_HEADER.size:])
+    if sys.byteorder != 'little':
+        data.byteswap()
+    if not dim:
+        # Avoid allocating billions of arrays for a corrupt empty payload.
+        if count > 1_000_000:
+            raise ValueError('Too many empty vectors')
+        return [array('f') for _ in range(count)]
+    return [data[i:i+dim] for i in range(0, len(data), dim)]
+
+
+def compact_vectors(db, batch_size=200):
+    """Convert legacy matrices by rowid, committing each batch unless the caller owns it."""
+    from knowledge_dedup import transaction
+    if type(batch_size) is not int or batch_size <= 0:
+        raise ValueError('batch_size must be positive')
+    stats = dict(converted=0, skipped=0, bytes_before=0, bytes_after=0)
+    last = None
+    end = db.execute('SELECT max(rowid) FROM memory_vectors').fetchone()[0]
+    while end is not None and last != end:
+        with transaction(db):
+            rows = db.execute('''SELECT rowid, CAST(vector AS BLOB) FROM memory_vectors
+                                 WHERE rowid BETWEEN ? AND ? ORDER BY rowid LIMIT ?''',
+                              (last+1 if last is not None else -(1 << 63), end, batch_size))
+            # Drain the cursor before writing. Retain only compact payloads,
+            # not an entire batch of potentially megabyte-sized JSON strings.
+            changes = []
+            seen = 0
+            for last, raw in rows:
+                seen += 1
+                size = len(raw) if raw else 0
+                stats['bytes_before'] += size
+                stats['bytes_after'] += size
+                if not raw or not raw.lstrip().startswith(b'['):
+                    continue
+                try:
+                    vectors = decode_vectors(raw)
+                    if not all(isinstance(row, list) and all(
+                            type(v) in (int, float) and abs(v) <= 3.4028234663852886e38
+                            for v in row) for row in vectors):
+                        continue
+                    encoded = encode_vectors(vectors)
+                except (ValueError, OverflowError, RecursionError):
+                    continue
+                if isinstance(encoded, bytes):
+                    changes.append((encoded, last))
+                    stats['bytes_after'] += len(encoded) - size
+            db.executemany('UPDATE memory_vectors SET vector=? WHERE rowid=?', changes)
+            stats['converted'] += len(changes)
+            stats['skipped'] += seen - len(changes)
+            if seen < batch_size:
+                break
+    return stats
 
 
 _IDENTIFIER = re.compile(r'^(?:[A-Z][A-Z0-9_-]*\d[A-Z0-9_-]*|ERR_[A-Z_]+|E[A-Z]{3,15}|0x[0-9a-fA-F]+|[0-9a-f]{8,40})$')
@@ -266,6 +376,9 @@ class MemoryRuntime:
         self._catalog_events=catalog_events
         self._catalog_ready=False
         self._catalog_read_depth=0
+        self._scope_aliases_rev=None
+        self._scope_aliases=()
+        self._scope_aliases_stamp=None
         self._events_revision=None
         self._selected_revision=None
         self._selected_cache=OrderedDict()
@@ -334,50 +447,87 @@ class MemoryRuntime:
     def notes(self):
         return self._source_view(reviewed_only=False)
 
-    def _source_view(self,*,reviewed_only):
+    def _source_view(self,*,reviewed_only,visibility_data=None,hashes=None):
         from admission import attach
         with self.lock,self._catalog_read():
             attached=attach(self.db,self.catalog.notes(reviewed_only=reviewed_only))
             # Resolve replacement targets against every identity, including
             # unreviewed documents with an ambiguous title or permalink.
             if reviewed_only and any(n["meta"].get("supersedes") or
-                    "supersedes" in n["content"] or "replaces" in n["content"] for n in attached):
+                    _SUPERSEDES_LINK_RE.search(n["content"]) for n in attached):
                 attached=attach(self.db,self.catalog.notes())
             from project_lifecycle import visibility
-            from knowledge_lifecycle import document_hash
+            from knowledge_lifecycle import source_hash
             from knowledge_dedup import attach_resolutions
-            states,tombstones,held=visibility(self.db)
+            states,tombstones,held=visibility(self.db) if visibility_data is None else visibility_data
+            if hashes is None:hashes={}
+            self._refresh_scope_aliases()
             for note in attached:
-                note['scope']=self.resolve_scope(note['scope'])
+                note['scope']=self._resolve_scope_loaded(note['scope'])
                 state=states.get(scope_key(note['scope']))
                 if state:note['_project_state']=state
                 if held or tombstones:
-                    identity=(note['permalink'],document_hash(note))
+                    identity=(note['permalink'],source_hash(note,hashes))
                     if identity in held:note['_retention_state']='quarantined'
                     if identity in tombstones:note['_retention_state']='tombstoned'
-            attach_resolutions(self.db,attached)
+            attach_resolutions(self.db,attached,hashes=hashes)
             return attached
 
     def project_lifecycle_revision(self,scope):
         from project_lifecycle import project_status
         with self.lock:
-            scope=scope_key(self.resolve_scope(scope))
+            scope=scope_key(self.resolve_scope(scope,refresh=True))
             if scope in {'global','unknown'}:return 0
             return project_status(self.db,scope)['lifecycle_revision']
 
-    def _build_view(self,notes,**kwargs):
+    def _build_view(self,notes,visibility_data=None,**kwargs):
         from knowledge_lifecycle import build_view
         from project_lifecycle import visibility
-        states,tombstones,_=visibility(self.db)
+        states,tombstones,_=visibility(self.db) if visibility_data is None else visibility_data
         return build_view(notes,project_states=states,tombstones=tombstones,**kwargs)
 
-    def resolve_scope(self,scope):
+    def _scope_alias_stamp(self):
+        return (
+            self.db.total_changes,
+            self.db.in_transaction,
+            self.db.execute('PRAGMA data_version').fetchone()[0],
+        )
+
+    def _refresh_scope_aliases(self, stamp=None, *, force=False):
+        # Track local writes/rollbacks (total_changes, in_transaction) and
+        # cross-connection commits (PRAGMA data_version) so standalone
+        # resolve_scope() calls never observe stale aliases.
+        if stamp is None:
+            stamp = self._scope_alias_stamp()
+        if getattr(self, 'catalog', None) is not None and not stamp[1]:
+            # Read the trigger-maintained token without settling next_change.
+            # catalog.revision() can load every unreviewed note when time_dirty.
+            revision = self.db.execute(
+                "SELECT namespace || ':' || revision FROM memory_catalog_state WHERE singleton=1"
+            ).fetchone()[0]
+        else:
+            revision = stamp
+        if force or revision != getattr(self, '_scope_aliases_rev', None):
+            rows = self.db.execute('SELECT alias,identity FROM admission_scope_aliases ORDER BY length(alias) DESC')
+            self._scope_aliases = tuple((key, key+'/', identity)
+                                        for key, identity in ((scope_key(a), i) for a,i in rows))
+            self._scope_aliases_rev = revision
+        self._scope_aliases_stamp = stamp
+
+    def _resolve_scope_loaded(self, scope):
         if not scope:return scope
         value=scope_key(scope)
-        for row in self.db.execute('SELECT alias,identity FROM admission_scope_aliases ORDER BY length(alias) DESC'):
-            alias=scope_key(row[0])
-            if value==alias or value.startswith(alias+'/'):return row[1]
+        for alias,prefix,identity in self._scope_aliases:
+            if value==alias or value.startswith(prefix):return identity
         return scope
+
+    def resolve_scope(self,scope,*,refresh=False):
+        if not scope:return scope
+        with self.lock:
+            stamp = self._scope_alias_stamp()
+            if refresh or getattr(self,'_scope_aliases_stamp',None) != stamp:
+                self._refresh_scope_aliases(stamp, force=refresh)
+            return self._resolve_scope_loaded(scope)
 
     def _selected(self, scope, after, before, include_history, metadata):
         from note_catalog import weight
@@ -398,16 +548,19 @@ class MemoryRuntime:
         return result
 
     def _select_current(self, scope, after, before, include_history, metadata):
+        from project_lifecycle import visibility
         result = []
         after, before = date_value(after), date_value(before)
-        notes = self._source_view(reviewed_only=not include_history)
-        governance = self._build_view(notes,deduplicate=False)
+        visibility_data=visibility(self.db)
+        hashes={}
+        notes = self._source_view(reviewed_only=not include_history,visibility_data=visibility_data,hashes=hashes)
+        governance = self._build_view(notes,visibility_data,deduplicate=False,hashes=hashes)
         scope=self.resolve_scope(scope)
         fact_events={n['meta'].get('memory_event') for n in notes if n['meta'].get('memory_event') and n.get('_admission',{}).get('decision')=='accepted'}
         current = {}
         proofs = {}
         if not include_history and fact_events:
-            for row in self.observations(scope):
+            for row in self._observations(scope,visibility_data=visibility_data,hashes=hashes):
                 evidence=row['current_evidence']
                 if evidence:
                     # One current observation, all independent source proofs retained.
@@ -446,16 +599,19 @@ class MemoryRuntime:
             result.append(note)
         if include_history:return result
         # Query scope/time/metadata eligibility comes before representative selection.
-        eligible=self._build_view(result)
+        eligible=self._build_view(result,visibility_data,hashes=hashes)
         return [dict(n,governance=eligible[n['path']],evidence_sources=eligible[n['path']]['evidence_sources']) for n in result if eligible[n['path']]['usable_as_current']]
 
     def governance(self, identifier=None, refresh=False, *, deduplicate=True):
         """Current source-derived audit, also used by native search and explicit reads."""
         from knowledge_lifecycle import report
+        from project_lifecycle import visibility
         with self.lock,self._catalog_read():
             if refresh:self._publish_observations()
             revision=self.catalog.revision() if identifier is not None else None
-            notes=self.notes()
+            visibility_data=visibility(self.db)
+            hashes={}
+            notes=self._source_view(reviewed_only=False,visibility_data=visibility_data,hashes=hashes)
             # Native search can see projections; enhanced recall never feeds them back.
             projections=[]
             for folder in ('engineering/observations','engineering/knowledge-pages'):
@@ -469,8 +625,8 @@ class MemoryRuntime:
             for projection in attach(self.db,projections):
                 projection['scope']=self.resolve_scope(projection['scope'])
                 notes.append(projection)
-            view=self._build_view(notes,deduplicate=deduplicate)
-            observations=self.observations()
+            view=self._build_view(notes,visibility_data,deduplicate=deduplicate,hashes=hashes)
+            observations=self._observations(visibility_data=visibility_data,hashes=hashes)
             current_events={}
             for note in notes:
                 state=view[note['path']]
@@ -539,14 +695,18 @@ class MemoryRuntime:
             if bound is not None and (bound['passages'] >= 64 or time.monotonic() >= bound['deadline']):
                 bound['limited'] = True
                 break
-            version = json.dumps([versions[note['path']],note.get('_admission',{}).get('review_id'),
-                                  note['content'] if note['meta'].get('memory_event') else None],ensure_ascii=False)
+            version = vector_version(note, versions[note['path']])
             model = getattr(self.models, 'embedding_name', type(self.models).__name__)
             with self.lock:
                 row = self.db.execute('SELECT vector FROM memory_vectors WHERE path=? AND version=? AND model=?',
                                   (note['path'], version, model)).fetchone()
+            vectors = None
             if row:
-                vectors = json.loads(row[0])
+                try:
+                    vectors = decode_vectors(row[0])
+                except (ValueError, TypeError):
+                    vectors = None
+            if vectors is not None:
                 if bound is not None:
                     cap = min(6, 64 - bound['passages'])
                     bound['limited'] |= len(vectors) > cap
@@ -571,7 +731,7 @@ class MemoryRuntime:
                         if self.catalog.revision()!=revision:return []
                         self.db.execute('DELETE FROM memory_vectors WHERE path=?', (note['path'],))
                         self.db.execute('INSERT INTO memory_vectors VALUES(?,?,?,?)',
-                                        (note['path'], version, model, json.dumps(vectors)))
+                                        (note['path'], version, model, encode_vectors(vectors)))
             if bound is not None:
                 bound['passages'] += len(vectors)
             def cosine(v):
@@ -659,6 +819,7 @@ class MemoryRuntime:
             avg = sum(lengths.values()) / max(1, len(lengths)) or 1
             terms = set(tokens(query))
             lexical = []
+            overlap = {}
             expressions = re.findall(r'"([^"]+)"|\b(AND|OR|NOT)\b|([^\s"]+)', query)
             def literal_match(body):
                 if anchors:
@@ -698,7 +859,9 @@ class MemoryRuntime:
                     note=by_path[path]
                     # Claims can have a narrower current projection than their raw
                     # event note; exact-token validation also guards FTS token limits.
-                    if terms.intersection(tokens(note['title']+'\n'+note['content'])):
+                    matches = terms.intersection(tokens(note['title']+'\n'+note['content']))
+                    if matches:
+                        overlap[note['permalink']] = len(matches)
                         lexical.append((score,note['permalink']))
             if anchors:
                 # Match the approved projection, including literal separators that
@@ -711,13 +874,17 @@ class MemoryRuntime:
         novel_ids = set()
         if mode == 'adaptive':
             if scope and not include_history and not (anchors or boolean):
-                from knowledge_route import reviewed_subject
+                from knowledge_route import reviewed_subject, ReviewMatcher
                 question=unicodedata.normalize("NFKC",query).casefold()
+                matcher=ReviewMatcher(question)
                 reviewed_ids={pid for pid,note in by_id.items() if
-                              reviewed_subject(note,question,note["content"])}
+                              reviewed_subject(note,question,note["content"],matcher=matcher)}
             lexical_ids = {pid for _, pid in lexical}
-            strong = any(len(terms.intersection(tokens(by_id[pid]['title']+'\n'+by_id[pid]['content'])))
-                         >= 0.8 * len(terms) for _, pid in lexical[:5]) if terms else bool(lexical)
+            def match_count(pid):
+                if pid in overlap:return overlap[pid]
+                if pid in counters:return len(terms.intersection(counters[pid]))
+                return len(terms.intersection(tokens(by_id[pid]['title']+'\n'+by_id[pid]['content'])))
+            strong = any(match_count(pid) >= 0.8 * len(terms) for _, pid in lexical[:5]) if terms else bool(lexical)
             routing = {'route':'lexical_exact' if boolean or anchors else 'lexical_sufficient',
                        'model_attempted':False, 'lexical_total':len(lexical), 'new_candidates':0,
                        'passages':0, 'semantic_limited':False}
@@ -964,14 +1131,20 @@ class MemoryRuntime:
         self._events_revision=revision
 
     def observations(self, scope=None, *, as_of=None, include_history=False):
+        return self._observations(scope,as_of=as_of,include_history=include_history)
+
+    def _observations(self, scope=None, *, as_of=None, include_history=False, visibility_data=None, hashes=None):
         from admission import current_content
+        from project_lifecycle import visibility
         from temporal_answers import cutoff, event_time, time_interval
         instant=as_of if isinstance(as_of,datetime) else cutoff(as_of)
         with self.lock,self._catalog_read():
             self._reconcile_events()
+            if visibility_data is None:visibility_data=visibility(self.db)
+            if hashes is None:hashes={}
+            catalog=self._source_view(reviewed_only=True,visibility_data=visibility_data,hashes=hashes)
             scope=self.resolve_scope(scope)
-            catalog=self._source_view(reviewed_only=True)
-            source_view=self._build_view(catalog,now=instant,deduplicate=False)
+            source_view=self._build_view(catalog,visibility_data,now=instant,deduplicate=False,hashes=hashes)
             reviewed={n['meta']['memory_event']:n for n in catalog if n['meta'].get('memory_event')
                       and n['_admission']['decision']=='accepted'
                       and (source_view[n['path']]['usable_as_current'] or include_history and

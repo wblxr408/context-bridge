@@ -10,7 +10,7 @@ import re
 from uuid import uuid4
 
 from admission import canonical_scope, current_content, attach
-from knowledge_lifecycle import applicability, document_hash, instant, intervals_overlap, key, recorded_at
+from knowledge_lifecycle import applicability, instant, intervals_overlap, key, recorded_at, source_hash
 
 SCHEMA = (
     """CREATE TABLE IF NOT EXISTS knowledge_assertion_revisions(
@@ -32,8 +32,11 @@ SCHEMA = (
 )
 
 
-def ensure_schema(db):
-    for sql in SCHEMA:
+_json = json.JSONEncoder(ensure_ascii=False, sort_keys=True, default=str, allow_nan=False).encode
+
+
+def ensure_schema(db, schema=SCHEMA):
+    for sql in schema:
         db.execute(sql)
 
 
@@ -186,7 +189,7 @@ def query_assertions(db, *, scope, effective_at=None, known_at=None):
     return [dict(zip((d[0] for d in cursor.description), r)) for r in cursor]
 
 
-def _claim(note):
+def _claim(note, hashes=None):
     m = {**note["meta"], **note.get("_effective_meta", {})}
     proof = note.get("_admission", {})
     body = current_content(note)
@@ -224,7 +227,7 @@ def _claim(note):
         start=_time(start) if start else None,
         end=_time(end) if end else None,
         link=note["permalink"],
-        digest=document_hash(note),
+        digest=source_hash(note, hashes),
         review=proof.get("review_id"),
         authorized=proof.get("decision") == "accepted"
         and bool(body)
@@ -282,8 +285,29 @@ def _insert(db, c, now, status="ACTIVE", predecessor=None):
     return rid
 
 
+def _passage_vector(raw):
+    """Use the same whole-document pooling as topic navigation."""
+    from memory_runtime import decode_vectors
+    if isinstance(raw, memoryview) and raw.format in ("f", "d"):
+        return raw
+    try:
+        rows = decode_vectors(raw)
+        if not rows or not rows[0] or any(len(row) != len(rows[0]) for row in rows):
+            return None
+        if len(rows) == 1:
+            return rows[0] if math.isfinite(math.hypot(*rows[0])) else None
+        from array import array
+        from knowledge_navigation import document_vector
+        from knowledge_topics import _unit
+        units = [_unit(row) for row in rows]
+        if all(units):
+            return array("f", document_vector(units))
+    except (TypeError, ValueError, OverflowError, KeyError, RecursionError):
+        return None
+
+
 def _similarity(vectors, a, b):
-    if not vectors:
+    if not vectors or a.get("vector_model") != b.get("vector_model"):
         return None
     x, y = (vectors.get(c["note"]["path"], vectors.get(c["link"])) for c in (a, b))
     if x is None or y is None or len(x) != len(y):
@@ -490,30 +514,56 @@ def resolve_candidate(db, incoming_note, existing_notes, *, vectors=None, now=No
                 if old.get("_admission", {}).get("review_id") != note["_admission"]["review_id"]:
                     note["_admission"]["decision"] = "candidate"
             notes = fresh
+        if vectors:
+            vectors = {k: _passage_vector(v) if isinstance(v, (str, bytes, memoryview)) else v
+                       for k, v in vectors.items()}
         return _resolve(db, _claim(notes[0]), map(_claim, notes[1:]), vectors, _time(now))
 
 
 def scan_duplicates(memory, *, scope=None, now=None):
     """Use already indexed local vectors. No inference or generation on the scan path."""
     from array import array
+    from memory_runtime import vector_version
 
     db = memory.db
-    requested = canonical_scope(memory.resolve_scope(scope)) if scope else None
     with memory.lock, memory._catalog_read(), transaction(db):
         ensure_schema(db)
         vectors = {}
-        if "memory_document_topics" in tables(db):
+        names = tables(db)
+        if "memory_document_topics" in names:
             for path, blob in db.execute("""SELECT d.path,d.vector FROM memory_document_topics d
                     JOIN memory_catalog_notes n USING(path,version)"""):
                 vectors[path] = array("f", blob)
-        notes = sorted(memory.notes(), key=lambda n: n["_admission"].get("review_id") or 0)
+        hashes = {}
+        notes = memory._source_view(reviewed_only=False, hashes=hashes)
+        requested = canonical_scope(memory.resolve_scope(scope)) if scope else None
+        notes.sort(key=lambda n: n["_admission"].get("review_id") or 0)
         claims = [
-            _claim(n)
+            _claim(n, hashes)
             for n in notes
             if n["_admission"]["decision"] == "accepted"
             and not n.get("_retention_state")
             and not n["meta"].get("historical")
         ]
+        # Prefer existing document topics. Only compare passage caches from
+        # the same model and the exact source and review used for this scan.
+        if "memory_vectors" in names:
+            missing = {c["note"]["path"]: c for c in claims if c["note"]["path"] not in vectors}
+            paths = list(missing)
+            for start in range(0, len(paths), 128):
+                chunk = paths[start:start+128]
+                params = ",".join("?" for _ in chunk)
+                for path, source, version, model, raw in db.execute(f"""
+                        SELECT v.path,n.version,v.version,v.model,v.vector FROM memory_vectors v
+                        JOIN memory_catalog_notes n USING(path) WHERE v.path IN ({params})""", chunk):
+                    claim = missing.get(path)
+                    if not claim or not model or version != vector_version(claim["note"], source):
+                        continue
+                    vector = _passage_vector(raw)
+                    if vector is not None:
+                        vectors[path] = vector
+                        claim["vector_model"] = model
+                        del missing[path]
         existing = [c for c in claims if requested and c["scope"] != requested]
         counts = Counter()
         stamp = _time(now)
@@ -526,7 +576,7 @@ def scan_duplicates(memory, *, scope=None, now=None):
         return {"scope": requested, "counts": dict(counts)}
 
 
-def attach_resolutions(db, notes):
+def attach_resolutions(db, notes, *, hashes=None):
     """Bind suppressions to exact originals. An unrelated edit cannot inherit them."""
     if "knowledge_assertion_revisions" not in tables(db):
         return
@@ -545,7 +595,7 @@ def attach_resolutions(db, notes):
     suppressed = closed - active
     if suppressed or disputed:
         for n in notes:
-            identity = canonical_scope(n["scope"]), n["permalink"], document_hash(n)
+            identity = canonical_scope(n["scope"]), n["permalink"], source_hash(n, hashes)
             if identity in suppressed:
                 n["_assertion_state"] = "superseded"
             elif identity in disputed:
