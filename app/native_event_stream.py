@@ -33,16 +33,93 @@ SCHEMA += CAPTURE_SCHEMA
 SCHEMA += TIMELINE_SCHEMA
 
 
+def begin_hook_window(home, client, payload):
+    """Remember only a trusted main-session boundary, never prompt or transcript content."""
+    from contextlib import closing
+    from uuid import uuid4
+    session, cwd = payload.get("session_id"), payload.get("cwd")
+    source = payload.get("source")
+    transcript = payload.get("transcript_path")
+    if (client not in ("codex","claude") or source not in ("startup","resume","clear","compact","fork")
+            or not isinstance(session,str) or not 0 < len(session) <= 4096
+            or not isinstance(cwd,str) or not Path(cwd).is_absolute()
+            or payload.get("agent_id") not in (None,session)
+            or (transcript is not None and not isinstance(transcript,str))):
+        return
+    uri=(Path(home)/"state.sqlite").absolute().as_uri()+"?mode=rw"
+    now=time.time()
+    with closing(sqlite3.connect(uri,uri=True,timeout=.65)) as db,db:
+        db.execute("BEGIN IMMEDIATE")
+        schema="""CREATE TABLE IF NOT EXISTS memory_hook_windows(
+            client TEXT, workspace TEXT, session TEXT, transcript TEXT, generation TEXT, opened REAL,
+            PRIMARY KEY(client,workspace,session,transcript))"""
+        # Upgrade only the original, session-keyed layout. Preserve every
+        # identifier so previously delivered evidence remains deduplicated.
+        columns=[(r[1],r[5]) for r in db.execute("PRAGMA table_info(memory_hook_windows)")]
+        if columns==[("client",1),("workspace",2),("session",3),("transcript",0),("generation",0),("opened",0)]:
+            db.execute("ALTER TABLE memory_hook_windows RENAME TO memory_hook_windows_v1")
+            db.execute(schema)
+            db.execute("INSERT INTO memory_hook_windows SELECT * FROM memory_hook_windows_v1")
+            db.execute("DROP TABLE memory_hook_windows_v1")
+        elif not columns:
+            db.execute(schema)
+        db.execute("DELETE FROM memory_hook_windows WHERE opened<?",(now-30*86400,))
+        db.execute("""INSERT INTO memory_hook_windows VALUES(?,?,?,?,?,?)
+            ON CONFLICT(client,workspace,session,transcript) DO UPDATE SET
+            generation=excluded.generation,opened=excluded.opened
+            WHERE ? IN ('compact','clear','fork')""",
+            (client,workspace_key(cwd),session,workspace_key(transcript),uuid4().hex,now,source))
+
+
+def _live_window(db, client, cwd, session, transcript_path, workspace):
+    if transcript_path is not None and not isinstance(transcript_path,str):
+        return None
+    try:
+        row=db.execute("""SELECT generation,opened FROM memory_hook_windows WHERE
+            client=? AND workspace=? AND session=? AND transcript=? AND opened>=?""",
+            (client,workspace_key(cwd),session,workspace_key(transcript_path),time.time()-30*86400)).fetchone()
+    except sqlite3.OperationalError as exc:
+        if "no such table:" not in str(exc):raise
+        return None
+    if not row:return None
+    generation=["native_window",row[0]]
+    if not transcript_path:
+        # An ephemeral client has no on-disk stream. Only its own lifecycle
+        # notification can advance this window.
+        return generation
+    # An indexed compaction can recover a missed SessionStart. Prefer its
+    # occurrence time: catching up with an older record is not a new window.
+    try:
+        events=db.execute("""SELECT event_id,json_extract(metadata,'$.occurred_at'),
+            json_extract(metadata,'$.observed_at'),json_extract(metadata,'$.source.path')
+            FROM normalized_events
+            WHERE workspace=? AND client=? AND native_session=? AND event_type='context.compacted'
+            ORDER BY sequence DESC""",(workspace,client,session))
+        expected=workspace_key(transcript_path)
+        compact=next((event for event in events if workspace_key(event[3])==expected),None)
+    except sqlite3.OperationalError as exc:
+        if "no such table:" not in str(exc):raise
+        compact=None
+    if compact:
+        occurred=datetime.fromisoformat(compact[1]).timestamp() if compact[1] else compact[2]
+        if occurred is not None and occurred>row[1]:
+            return compact[0]
+    return generation
+
+
 def codex_hook_generation(db, cwd, session, transcript_path=None):
     return hook_generation(db,'codex',cwd,session,transcript_path)
 
 
 def hook_generation(db, client, cwd, session, transcript_path=None):
-    """A flush can suppress a native Hook only for a caught-up, scoped stream."""
+    """Only native lifecycle events or a caught-up scoped stream can confirm a window."""
     from listener import Store
     from stream_cursor import identity
 
     workspace=Store.event_workspace(cwd)
+    live=_live_window(db,client,cwd,session,transcript_path,workspace)
+    if live is not None:
+        return live
     try:
         row=db.execute("""SELECT src.path, c.offset, json_extract(c.context,'$._file'),
             (SELECT event_id FROM normalized_events WHERE workspace=? AND client=?

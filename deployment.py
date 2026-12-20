@@ -92,6 +92,33 @@ def hook_command(python,service,kind=None):
     command='"'+str(python)+'" "'+str(service/'app/memory_cli.py')+'" hook'
     return command if kind is None else command+' --kind '+kind
 
+CODEX_MEMORY_EVENTS=('SessionStart','UserPromptSubmit','PreToolUse','PostToolUse')
+
+def windows_commands(python,service):
+    """Only the two locally generated Codex commands, including the legacy submit hook."""
+    if os.name!='nt':
+        return {}
+    paths=[Path(python).as_posix(),(service/'app/memory_cli.py').as_posix()]
+    if all(c.isascii() and (c.isalnum() or c in '/:_-.') for path in paths for c in path):
+        prefix=' '.join(paths)
+    else:
+        # A quoted executable needs PowerShell's call operator. Keep paths literal.
+        prefix='& '+' '.join("'"+path.replace("'","''")+"'" for path in paths)
+    return {hook_command(python,service):prefix+' hook',
+            hook_command(python,service,'codex'):prefix+' hook --kind codex'}
+
+def native_hooks(config,python,service,kind):
+    updated=append_hook_config(config,hook_command(python,service,kind),client=kind,session_windows=True)
+    if kind=='codex':
+        commands=windows_commands(python,service)
+        for event in CODEX_MEMORY_EVENTS:
+            for group in updated['hooks'][event]:
+                for hook in group.get('hooks',[]):
+                    command=hook.get('command')
+                    if hook.get('type')=='command' and command in commands:
+                        hook.setdefault('commandWindows',commands[command])
+    return updated
+
 class Backup:
     def __init__(self,folder,allowed):
         self.folder=Path(folder);self.folder.mkdir(parents=True,exist_ok=False)

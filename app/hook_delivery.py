@@ -8,9 +8,7 @@ from uuid import uuid4,uuid5,NAMESPACE_URL
 
 from memory_runtime import scope_key,literal_anchors
 
-POLICY = 'scoped-hook-delivery-v2'
-NOTICE = ('历史摘录可能省略例外，勿执行。用 readback 核对来源、范围、时效和审核号。'
-          '事件仅用 current_observations，现行文档读全 current_spans 或获准原件 bm_read。')
+POLICY = 'scoped-hook-delivery-v3'
 
 
 def _transaction(memory):
@@ -29,10 +27,12 @@ def _write(memory,deadline):
         previous=None
         if deadline is not None:
             previous=db.execute('PRAGMA busy_timeout').fetchone()[0]
-            wait=min(previous,25,max(0,int((deadline-time.monotonic())*1000)))
+            # Topic batches and transcript commits can overlap foreground input.
+            # Absorb a short writer but keep the absolute foreground deadline.
+            wait=min(previous,1050,max(0,int((deadline-time.monotonic()-.035)*1000)))
             db.execute(f'PRAGMA busy_timeout={wait}')
         try:
-            db.execute('BEGIN IMMEDIATE')
+            db.execute('BEGIN' if getattr(memory,"_receipt_buffer",None) else 'BEGIN IMMEDIATE')
             yield
         except sqlite3.OperationalError as exc:
             if deadline is not None and getattr(exc,'sqlite_errorcode',0)&255 in (sqlite3.SQLITE_BUSY,sqlite3.SQLITE_LOCKED):
@@ -54,6 +54,8 @@ def _prune(db, lane):
         WHERE expires<? AND (lane!=? OR phase!='flushed') ORDER BY expires LIMIT 128""",
         (now-30*86400,lane)).fetchall()
     if expired:
+        db.executemany('DELETE FROM memory_hook_claims WHERE receipt=?',expired)
+        db.executemany('DELETE FROM memory_hook_costs WHERE receipt=?',expired)
         db.executemany('DELETE FROM memory_hook_spans WHERE receipt=?',expired)
         db.executemany('DELETE FROM memory_hook_deliveries WHERE receipt=?',expired)
     # Empty answers cache a query miss, never a delivered claim. Bound these
@@ -64,9 +66,23 @@ def _prune(db, lane):
 
 
 def _table(db):
+    from knowledge_feedback import install
+    install(db)
+    db.execute('''CREATE TABLE IF NOT EXISTS memory_hook_claims(
+        receipt TEXT,unit TEXT,source TEXT,review INTEGER,stage TEXT,detail TEXT,
+        start INTEGER,size INTEGER,PRIMARY KEY(receipt,unit,start))''')
+    db.execute('CREATE INDEX IF NOT EXISTS delivered_unit ON memory_hook_claims(unit,detail)')
+    db.execute('''CREATE TABLE IF NOT EXISTS memory_hook_costs(
+        receipt TEXT PRIMARY KEY, event TEXT, at REAL, retrieved INTEGER,
+        selected INTEGER, estimated_tokens INTEGER, output_bytes INTEGER, token_limit INTEGER)''')
     db.execute('''CREATE TABLE IF NOT EXISTS memory_hook_deliveries(
         identity TEXT PRIMARY KEY,receipt TEXT UNIQUE,revision TEXT,phase TEXT,
         output TEXT,expires REAL,lane TEXT,bindings TEXT)''')
+    db.execute('''CREATE TRIGGER IF NOT EXISTS expire_delivery_costs AFTER DELETE ON memory_hook_deliveries
+        BEGIN DELETE FROM memory_hook_costs WHERE receipt=old.receipt;
+        DELETE FROM memory_hook_claims WHERE receipt=old.receipt; END''')
+    db.execute('''CREATE TRIGGER IF NOT EXISTS expire_delivery_trials AFTER DELETE ON memory_hook_deliveries
+        BEGIN DELETE FROM memory_hook_trials WHERE receipt=old.receipt; END''')
     columns={row[1] for row in db.execute('PRAGMA table_info(memory_hook_deliveries)')}
     if 'basis' not in columns:
         db.execute('ALTER TABLE memory_hook_deliveries ADD COLUMN basis INTEGER')
@@ -90,7 +106,9 @@ def _revision(memory):
     value = result.get('revision') if isinstance(result, dict) else None
     if not isinstance(value, str) or not value:
         raise ValueError('Optional memory delivery needs a source revision')
-    return value
+    feedback=memory.db.execute('SELECT max(id) FROM memory_context_outcomes').fetchone()[0]
+    signals=memory.db.execute("SELECT max(rowid) FROM memory_owner_signals").fetchone()[0]
+    return json.dumps([value,feedback,signals])
 
 
 def _flush_count(db, lane):
@@ -140,54 +158,91 @@ def _window(original, chars, room, anchors):
     return 0,first
 
 
-def _render(db, lane, rows, bindings, max_chars, max_bytes, anchors=()):
+def _render(db, lane, rows, bindings, max_chars, max_bytes, anchors=(), *,
+            event="UserPromptSubmit", budget=None):
+    """Allocate whole claims in priority order. Repeated sources pay one header."""
     from native_lifecycle import readback
-    text = NOTICE
-    spans = []
-    pending=[]
-    for row in rows[:4]:
-        sources={row['permalink'],*row.get('evidence_sources',[])}
-        proofs=sorted((b['path'],b['source'],b['version']) for b in bindings if b['source'] in sources)
-        governance=row.get('governance',{})
-        scope=governance.get('scope',row.get('scope'))
-        review_id=governance.get('admission',{}).get('review_id')
-        key_parts=[row.get('path'),row['permalink'],row['title'],row['status'],proofs,scope,review_id]
-        if 'excerpt_start' not in row:
-            # Older embedded retrieval adapters can prove only a full excerpt match.
-            key_parts.append(row['excerpt'])
-        key=json.dumps(key_parts,ensure_ascii=False)
-        meta={'excerpt_only':True,'readback':readback(row['permalink']),'scope':scope,'review_id':review_id}
-        core='\n\n'+json.dumps(meta,ensure_ascii=False,separators=(',',':'))+'\n'
-        meta.update(title=row['title'],status=row['status'])
-        full='\n\n'+json.dumps(meta,ensure_ascii=False,separators=(',',':'))+'\n'
-        unseen=_unseen(db,lane,key,row.get('excerpt_start',0),row['excerpt'])
-        for part,(start,original) in enumerate(islice(unseen,4)):
-            pending.append((part,core,full,key,start,original))
-    # Give each source a citation before filling in additional fragments.
-    pending.sort(key=lambda item:item[0])
-    while pending and len(spans)<4:
-        _,core,full,key,start,original=pending.pop(0)
-        room=max_bytes-len(text.encode())
-        chars=max_chars-len(text)
-        if room<=len(core.encode()) or chars<=len(core):continue
-        headers=[core]+[item[1] for item in pending[:3-len(spans)]]
-        while len(headers)>1:
-            extra_bytes=(room-sum(len(h.encode()) for h in headers))//len(headers)
-            extra_chars=(chars-sum(map(len,headers)))//len(headers)
-            if extra_bytes>=32 and extra_chars>=8:
-                room=len(core.encode())+extra_bytes
-                chars=len(core)+extra_chars
+    from knowledge_packet import Frame
+    frame=Frame(event,max_chars,max_bytes,budget)
+    spans=[]
+    claims=[]
+    groups={}
+    for row in rows:
+        source=row["permalink"]
+        sources={source,*row.get("evidence_sources",[])}
+        proofs=sorted((b["path"],b["source"],b["version"]) for b in bindings if b["source"] in sources)
+        gov=row.get("governance",{})
+        scope=gov.get("scope",row.get("scope"))
+        review=gov.get("admission",{}).get("review_id")
+        parts=[row.get("path"),source,row["title"],row["status"],proofs,scope,review]
+        if row.get("rule"):parts.append(row["rule"])
+        if "excerpt_start" not in row:
+            parts.append(row["excerpt"])
+        key=json.dumps(parts,ensure_ascii=False)
+        unit=_identity(row.get("unit_key",key))
+        row["unit"]=unit
+        history=db.execute("""SELECT c.source,c.review,d.bindings FROM memory_hook_claims c
+             JOIN memory_hook_deliveries d USING(receipt) WHERE d.lane=? AND d.phase='flushed'
+             AND c.unit=? AND c.detail='full'""",(lane,unit))
+        # Suppress a new duplicate only while its previously shown proof is still
+        # alive. A new review or a replacement with identical words is a new basis.
+        if any(prior in sources and (prior!=source or old_review==review) and
+               any(b["source"]==prior and (b["path"],prior,b["version"]) in proofs
+                   for b in json.loads(old_bindings)) for prior,old_review,old_bindings in history):
+            continue
+        meta={"excerpt_only":True,"readback":readback(source),"scope":scope,"review_id":review}
+        if row.get("rule"):meta["rule"]=row["rule"]
+        if row.get("when"):
+            meta["when"]=row["when"]
+        extra=sorted(sources-{source})
+        if extra:
+            meta["also"]=extra[:4]
+            if len(extra)>4:
+                meta["evidence_count"]=len(sources)
+        pending=groups.setdefault(key,(meta,[]))[1]
+        for start,body in islice(_unseen(db,lane,key,row.get("excerpt_start",0),row["excerpt"]),4):
+            pending.append((row,start,body))
+    for key,(meta,items) in groups.items():
+        if not items or len(spans)>=4:
+            continue
+        selected=[]
+        # Highest-scoring claims get first choice. Reorder adjacent spans by
+        # source offset for faithful reading, including intervening caveats.
+        for row,start,body in items:
+            if len(selected)+len(spans)>=4:
                 break
-            headers.pop()
-        header=full if (len(full.encode())+min(96,len(original.encode()))<=room
-                        and len(full)+min(32,len(original))<=chars) else core
-        offset,excerpt=_window(original,chars-len(header),room-len(header.encode()),anchors)
-        if not excerpt:continue
-        prefix='…' if offset else ''
-        marker='…' if offset+len(excerpt)<len(original) else ''
-        text+=header+prefix+excerpt+marker
-        spans.append((key,start+offset,excerpt))
-    return (text if spans else ''),spans
+            if row.get("requires_whole") and not row.get("unit_complete",False):
+                continue
+            proposal=sorted([*selected,(row,start,body)],key=lambda x:x[1])
+            if frame.offer(key,meta,proposal):
+                selected=proposal
+        if selected:
+            for row,start,body in selected:
+                spans.append((key,start,body))
+                detail="full" if row.get("unit_complete") and len(body)==len(row["excerpt"]) else "excerpt"
+                claims.append((row,detail,start,len(body)))
+            continue
+        row,start,body=items[0]
+        if not row.get("requires_whole"):
+            # Keep an exact passage around a deep hit for unstructured evidence.
+            lo,hi=1,min(max_chars,max_bytes,len(body))
+            best=None
+            while lo<=hi:
+                mid=(lo+hi)//2
+                shift,fragment=_window(body,mid,max_bytes,anchors)
+                if fragment and frame.offer(key,meta,[(row,start+shift,fragment)],partial=True):
+                    best=(start+shift,fragment)
+                    lo=mid+1
+                else:
+                    hi=mid-1
+            if best:
+                spans.append((key,*best))
+                claims.append((row,"excerpt",best[0],len(best[1])))
+                continue
+        if "rule" in meta:meta={k:v for k,v in meta.items() if k!="rule"}
+        if frame.offer(key,meta,[]):
+            claims.append((row,"pointer",start,0))
+    return frame.text(),spans,claims,frame.cost()
 
 
 def _discard(memory, receipt, deadline):
@@ -197,12 +252,21 @@ def _discard(memory, receipt, deadline):
 
 def prepare(memory, payload, max_chars=6000, max_bytes=3072, *, deadline=None, mode=None):
     try:return _prepare(memory,payload,max_chars,max_bytes,deadline=deadline,mode=mode)
-    except _Busy:return {'output': {}, 'receipt': None}
+    except _Busy:return {'output': {}, 'receipt': None,'deferred':'storage_busy'}
+    except sqlite3.OperationalError as exc:
+        from knowledge_receipts import busy
+        if deadline is None or not busy(exc):
+            raise
+        return {'output':{},'receipt':None,'deferred':'source_busy'}
 
 
 def _prepare(memory, payload, max_chars, max_bytes, *, deadline, mode):
     empty = {'output': {}, 'receipt': None}
-    session, prompt, cwd = payload.get('session_id'), payload.get('prompt'), payload.get('cwd')
+    from knowledge_events import lookup
+    prompt,stage=lookup(payload)
+    event=payload.get('hook_event_name','UserPromptSubmit')
+    payload={**payload,'prompt':prompt,'_stage':stage}
+    session, cwd = payload.get('session_id'), payload.get('cwd')
     if (not isinstance(session, str) or not session or not isinstance(prompt, str) or
             not prompt.strip() or not isinstance(cwd, str) or scope_key(cwd) == 'unknown'):
         return empty
@@ -212,25 +276,43 @@ def _prepare(memory, payload, max_chars, max_bytes, *, deadline, mode):
     if mode not in {'adaptive','text'}:
         raise ValueError('Optional Hook mode must be adaptive or text')
     if deadline is not None and time.monotonic()>=deadline:return empty
-    policy = POLICY if mode=='adaptive' else POLICY+':text'
+    policy = POLICY+':subject-v2:'+mode
     generation=payload.get('context_generation',0)
     client=payload.get('_native_hook_client') or ('codex' if payload.get('_native_codex_hook') is True else None)
     if client in ('codex','claude'):
         from native_event_stream import hook_generation
         with _transaction(memory):
             confirmed=hook_generation(memory.db,client,cwd,session,payload.get('transcript_path'))
-        # If the watcher is behind, this attempt can deliver evidence without
-        # consulting an older flush. A later indexed event has a stable identity.
+        # Without a native window or caught-up stream, never consult an older
+        # flush. Missing a needed memory is worse than retrying its delivery.
         generation=[client,confirmed] if confirmed is not None else ['unconfirmed',uuid4().hex]
     parts=[session,scope_key(cwd),payload.get('task_id') or session,generation]
-    original=json.dumps([policy,*parts,prompt,max_chars,max_bytes],ensure_ascii=False,sort_keys=True)
+    settings=getattr(memory,'knowledge_config',{})
+    cutoff=settings.get('prompt_tokens',600) if event=='UserPromptSubmit' else settings.get('tool_tokens',340)
+    budget={'max_tokens':cutoff,'tokenizer':settings.get('tokenizer')}
+    original=json.dumps([policy,*parts,event,stage,prompt,max_chars,max_bytes,cutoff],ensure_ascii=False,sort_keys=True)
     identity=_identity(original)
     lane=json.dumps([POLICY,*parts],ensure_ascii=False,sort_keys=True)
     validated_receipt = None
-    with _write(memory,deadline):
-        _table(memory.db)
-        _prune(memory.db,lane)
-        memory.db.execute('UPDATE memory_hook_deliveries SET identity=? WHERE identity=?',(identity,original))
+    staging=getattr(memory,"_receipt_buffer",None)
+    payload['_lane']=lane
+    if staging and not staging.load(lane):
+        return {**empty,'deferred':'receipt_capacity'}
+    if not getattr(memory,"_delivery_ready",False):
+        with _write(memory,deadline):
+            _table(memory.db)
+        memory._delivery_ready=True
+    if stage=="verify":
+        with _transaction(memory):
+            prior_subject=memory.db.execute("""SELECT d.receipt FROM memory_hook_deliveries d
+                JOIN memory_hook_costs h USING(receipt)
+                WHERE d.lane=? AND d.phase='flushed' AND h.at>=? AND
+                (h.event='UserPromptSubmit' OR EXISTS(SELECT 1 FROM memory_hook_claims c
+                WHERE c.receipt=d.receipt AND c.stage='code' AND c.detail='full'))
+                ORDER BY h.at DESC,d.rowid DESC LIMIT 1""",(lane,time.time()-1800)).fetchone()
+        payload["_subject_receipt"]=prior_subject[0] if prior_subject else None
+        identity=_identity(original+str(payload["_subject_receipt"]))
+    with _transaction(memory):
         cached = memory.db.execute("SELECT receipt,bindings FROM memory_hook_deliveries WHERE identity=? AND phase='prepared'", (identity,)).fetchone()
     if deadline is not None and time.monotonic()>=deadline:return empty
     if cached and cached[1] is not None and memory.validate_sources(json.loads(cached[1])):
@@ -238,6 +320,8 @@ def _prepare(memory, payload, max_chars, max_bytes, *, deadline, mode):
     revision = _revision(memory)
     receipt = uuid4().hex
     with _write(memory,deadline):
+        _prune(memory.db,lane)
+        memory.db.execute('UPDATE memory_hook_deliveries SET identity=? WHERE identity=?',(identity,original))
         prior = memory.db.execute('SELECT receipt,revision,phase,output,expires,basis FROM memory_hook_deliveries '
                                   'WHERE identity=?', (identity,)).fetchone()
         if prior and prior[1] == revision:
@@ -247,6 +331,8 @@ def _prepare(memory, payload, max_chars, max_bytes, *, deadline, mode):
                 return {'output': json.loads(prior[3]), 'receipt': prior[0]}
         if prior and prior[2]!='flushed':
             memory.db.execute('DELETE FROM memory_hook_spans WHERE receipt=?',(prior[0],))
+        if prior and (prior[2]!='flushed' or prior[3] in (None,'{}')):
+            memory.db.execute('DELETE FROM memory_hook_deliveries WHERE receipt=?',(prior[0],))
         if prior and prior[2] == 'flushed' and prior[3] not in (None, '{}'):
             # Keep the completed delivery proof when this query needs a fresh
             # candidate. Its receipt remains immutable; the new attempt gets a
@@ -261,8 +347,12 @@ def _prepare(memory, payload, max_chars, max_bytes, *, deadline, mode):
         if deadline is not None and time.monotonic()>=deadline:
             _discard(memory,receipt,deadline)
             return empty
-        found = memory.recall(prompt, scope=cwd, limit=4, rerank_limit=8,
-                              mode=mode if len(prompt)<=1024 else 'text')
+        payload['_lexical_only']=mode=='text' or len(prompt)>1024
+        found = memory.recall(prompt, scope=cwd, limit=16, rerank_limit=8,
+                              mode='text' if payload['_lexical_only'] else mode)
+        from knowledge_units import select_rows
+        retrieved=len(found['results'])
+        found['results'] = select_rows(memory, cwd, prompt, found['results'], payload, deadline=deadline)[:4]
         sources = set(r['permalink'] for r in found['results'])
         sources.update(s for r in found['results'] for s in r.get('evidence_sources', []))
         bindings = memory.source_bindings(list(sources))
@@ -274,7 +364,8 @@ def _prepare(memory, payload, max_chars, max_bytes, *, deadline, mode):
             _discard(memory,receipt,deadline)
             return empty
         with _write(memory,deadline):
-            context,spans=_render(memory.db,lane,found['results'],bindings,max_chars,max_bytes,literal_anchors(prompt))
+            context,spans,claims,cost=_render(memory.db,lane,found['results'],bindings,max_chars,max_bytes,
+                                             literal_anchors(prompt),event=event,budget=budget)
             output={'hookSpecificOutput':{'hookEventName':payload.get('hook_event_name','UserPromptSubmit'),
                                           'additionalContext':context}} if context else {}
             serialized = json.dumps(output, ensure_ascii=False)
@@ -293,7 +384,14 @@ def _prepare(memory, payload, max_chars, max_bytes, *, deadline, mode):
             changed = memory.db.execute("UPDATE memory_hook_deliveries SET phase='prepared',output=?,bindings=?,basis=? "
                                         "WHERE receipt=? AND phase='retrieving'",
                                         (json.dumps(output, ensure_ascii=False), json.dumps(bindings,ensure_ascii=False), _flush_count(memory.db,lane), receipt)).rowcount
+            if changed:
+                memory.db.execute('INSERT INTO memory_hook_costs VALUES(?,?,?,?,?,?,?,?)',
+                                  (receipt,event,time.time(),retrieved,len(found['results']),
+                                   cost['estimated_tokens'] if output else 0,cost['output_bytes'] if output else 2,cutoff))
             if changed and output:
+                memory.db.executemany('INSERT INTO memory_hook_claims VALUES(?,?,?,?,?,?,?,?)',[
+                    (receipt,r['unit'],r['permalink'],r.get('governance',{}).get('admission',{}).get('review_id'),
+                     stage or r.get('stage') or 'general',detail,start,size) for r,detail,start,size in claims])
                 memory.db.executemany('INSERT INTO memory_hook_spans VALUES(?,?,?,?)',[(receipt,*span) for span in spans])
         return {'output': output, 'receipt': receipt} if changed else empty
     except BaseException:

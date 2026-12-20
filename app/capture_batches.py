@@ -125,6 +125,31 @@ def input_cost(config, entries):
     return estimate, len(wire) <= int(settings.get('max_request_bytes', 512 * 1024))
 
 
+def alternative(config,route):
+    fallback=config.get('capture_fallback_model') or config.get('knowledge_context',{}).get('capture_fallback_model')
+    if (route.get('model_backend')=='codex' and isinstance(fallback,str)
+            and fallback.strip() and route.get('model')!=fallback):
+        return fallback.strip()
+
+
+def refused(reason):
+    return any(t in (reason or '') for t in ('model_not_found','not supported when using Codex with a ChatGPT account'))
+
+
+def dispatch_route(db,config):
+    route=routing(config)
+    fallback=alternative(config,route)
+    if fallback:
+        # Only an explicit, uncharged provider refusal opens this circuit.
+        recent=db.execute("""SELECT l.phase,l.reason FROM memory_capture_batches b
+            JOIN memory_call_ledger l ON l.call_id=b.call_id JOIN calls c ON l.call_id=c.id
+            WHERE c.started>? AND json_extract(b.routing,'$.model_backend')='codex'
+            AND json_extract(b.routing,'$.model')=? ORDER BY c.id DESC LIMIT 1""",
+            (time.time()-86400,route["model"])).fetchone()
+        if recent and recent[0]=='released' and refused(recent[1]):route["model"]=fallback
+    return route
+
+
 def freeze(service, entries, estimate):
     identity = 'capture-' + uuid4().hex
     request = _request(entries, identity)
@@ -135,7 +160,7 @@ def freeze(service, entries, estimate):
         db.execute('BEGIN IMMEDIATE')
         db.execute('INSERT INTO memory_capture_batches(id,request,entries,routing,contract,estimate,policy,state,created,updated) '
                    "VALUES(?,?,?,?,?,?,?,'prepared',?,?)",
-                   (identity, encoded(request), encoded(snapshots), encoded(routing(service.config)), encoded(contract),
+                   (identity, encoded(request), encoded(snapshots), encoded(dispatch_route(db,service.config)), encoded(contract),
                     max(estimate, batch_estimate(request)), POLICY, time.time(), time.time()))
         for e in entries:
             db.execute('INSERT INTO memory_capture_batch_members VALUES(?,?)', (e['id'], identity))
@@ -339,6 +364,17 @@ def execute(service, batch):
         if len(active) != len(entries):
             batch = _replace_inactive(db, batch, active, partial=bool(partial))
         if not active:return False
+        # The refusal must belong to this exact request and have released its
+        # reservation. A changed route gets a new operation, never a replay.
+        route=json.loads(batch['routing'])
+        fallback=alternative(service.config,route)
+        if fallback:
+            refusal=db.execute("SELECT reason FROM memory_call_ledger WHERE call_id=? AND phase='released'",(batch['call_id'],)).fetchone()
+            if refusal and refused(refusal[0]):
+                batch=_replace_inactive(db,batch,active,partial=False)
+                db.execute("UPDATE memory_capture_batches SET routing=? WHERE id=?",
+                           (encoded(dict(route,model=fallback)),batch['id']))
+                batch=for_job(db,active[0]['id'])
         # Retrieval and the writer lock can outlast a stop request. Keep the
         # prepared operation, without reserving or dispatching it on shutdown.
         if service._stop_requested():return False
@@ -348,8 +384,10 @@ def execute(service, batch):
         except BudgetExceeded:
             db.execute("UPDATE memory_capture_batches SET error='model_budget_exhausted',updated=? WHERE id=?",
                        (time.time(),batch['id']))
+            from model_synthesis import available_at
+            capacity=available_at(db,service.config,batch['estimate'])
             db.executemany("UPDATE jobs SET state='retry',available=?,error='model_budget_exhausted' WHERE id=?",
-                           [(time.time()+300,e['id']) for e in active])
+                           [(max(time.time()+1,capacity),e['id']) for e in active])
             return False
         db.execute("UPDATE memory_capture_batches SET state='dispatching',call_id=?,updated=? WHERE id=?",
                    (call, time.time(), batch['id']))
@@ -379,8 +417,12 @@ def execute(service, batch):
         state = 'prepared' if unsent else 'needs_review' if invalid else 'reconciliation_required'
         with db:
             if usage is not None:db.execute('UPDATE memory_capture_batches SET usage=? WHERE id=?', (encoded(usage), batch['id']))
+        attempts=max(db.execute('SELECT attempts FROM jobs WHERE id=?',(e['id'],)).fetchone()[0] for e in active)
+        # Refusals can be retried, but repeated provider outages must not
+        # consume the entire worker. Unknown results still require a receipt.
+        delay=min(21600,300*(2**min(7,max(0,attempts-1))))
         transition(service, batch, state, job_state='retry' if unsent else state,
-                   error=str(exc)[-1200:], delay=300 if unsent else 0)
+                   error=str(exc)[-1200:], delay=delay if unsent else 0)
         return False
 
 

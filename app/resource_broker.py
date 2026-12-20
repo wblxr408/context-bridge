@@ -37,12 +37,46 @@ class ResourceBroker:
         self.execution=threading.Lock();self.stopping=threading.Event()
         self.foreground_lock=threading.Lock();self.foreground_waiters=0
         self.active_method=None;self.active_started=0;self.worker_phase='idle'
+        self.hook_catalog=None
+        self._context_reader=None
+        self.context_idle=threading.Event()
+        self.context_idle.set()
         self.process=None;self.job=None;self.responses=None;self.initialized=None
         self.requests=None;self.writer=None
         self.last_used=time.monotonic();self.serial=0;self.starts=0;self.peak=0
         self.worker_env=worker_env or {};self.worker_command=worker_command
         self.server=None;self.token=secrets.token_urlsafe(32);self.endpoint=self.home/'resource-endpoint.json'
         self.writes=WriteQueue(self.home,recover=True)
+    def attach_context(self,owner):
+        """Share the committed catalog, not the watcher's long reconciliation lock."""
+        from memory_runtime import MemoryRuntime
+        if not owner._catalog_ready or not owner._catalog_events:
+            raise ValueError("Context reader requires a reconciled event owner")
+        reader=MemoryRuntime(owner.vault,owner.state,use_models=False,catalog_events=True)
+        reader.knowledge_config=getattr(owner,"knowledge_config",{})
+        reader._catalog_ready=True
+        from hook_delivery import _table
+        with reader.db:
+            _table(reader.db)
+        reader._delivery_ready=True
+        reader.catalog.revision()
+        from knowledge_signals import warm_scopes
+        try:
+            warm_scopes(reader)
+        except Exception as exc:
+            logging.info("Optional context warm-up deferred (%s)",type(exc).__name__)
+        from knowledge_receipts import Receipts
+        reader._receipt_buffer=Receipts(reader.db)
+        self.hook_catalog=self._context_reader=reader
+
+    def flush_context(self):
+        reader=self._context_reader
+        if reader and reader.lock.acquire(blocking=False):
+            try:
+                return reader._receipt_buffer.flush()
+            finally:
+                reader.lock.release()
+
     @property
     def worker_pid(self):return self.process.pid if self.process and self.process.poll() is None else None
     def _start_worker(self,deadline,*,native=True):
@@ -228,6 +262,15 @@ class ResourceBroker:
             if name in WRITE_NAMES:return self._write_response(message,self.writes.enqueue(message))
             if name=='memory_write_status':return self._write_response(message,self.writes.status(**params.get('arguments',{})))
         budget_end=time.monotonic()+min(135,self.queue_seconds+self.request_seconds)
+        if message['method']=='engineering/ack_context':
+            from memory_integration import mcp_result
+            reader=self._context_reader
+            accepted=False
+            if reader is not None:
+                with reader.lock:
+                    if not self.stopping.is_set():
+                        accepted=reader._receipt_buffer.acknowledge(message['params']['receipt'])
+            return {'jsonrpc':'2.0','id':message.get('id'),'result':mcp_result({'acknowledged':accepted})}
         if message['method']=='engineering/prepare_hook':
             requested=message.get('params',{}).get('deadline')
             if type(requested) not in {int,float} or not math.isfinite(requested):
@@ -235,6 +278,33 @@ class ResourceBroker:
             budget_end=min(budget_end,requested,time.monotonic()+2)
             if budget_end<=time.monotonic():raise TimeoutError('Optional Hook expired before admission')
             message={**message,'params':{**message['params'],'deadline':budget_end}}
+            # Use the watcher's existing current view. No model start, long
+            # inference queue or private Basic Memory child on this deadline.
+            if self.hook_catalog is not None:
+                from memory_integration import mcp_result
+                from hook_delivery import prepare
+                catalog=self.hook_catalog
+                result={'output':{},'receipt':None}
+                started=time.monotonic()
+                if catalog.lock.acquire(timeout=max(0, budget_end-time.monotonic())):
+                    try:
+                        self.context_idle.clear()
+                        if self.stopping.is_set():raise RuntimeError("Memory listener is stopping")
+                        params=message['params']
+                        result=prepare(catalog,params['payload'],params['max_chars'],
+                                       mode=params.get('mode'),deadline=budget_end)
+                        if self._context_reader is catalog and result.get("receipt"):
+                            from knowledge_receipts import PREFIX
+                            result["receipt"]=PREFIX+result["receipt"]
+                    finally:
+                        self.context_idle.set()
+                        catalog.lock.release()
+                elapsed=time.monotonic()-started
+                if elapsed>.7 or result.get("deferred"):
+                    logging.info("Optional context seconds=%.3f receipt=%s deferred=%s",
+                                 elapsed,bool(result["receipt"]),result.get("deferred","deadline" if
+                                 time.monotonic()>=budget_end else "no"))
+                return {'jsonrpc':'2.0','id':message.get('id'),'result':mcp_result(result)}
         if not self.slots.acquire(blocking=False):raise RuntimeError('Memory service busy: queue budget reached')
         acquired=False
         dispatched=False
@@ -254,7 +324,7 @@ class ResourceBroker:
             if time.monotonic()>=deadline:raise TimeoutError('Memory request expired before dispatch')
             dispatched=True
             numeric = (message['method']=='engineering/runtime' and isinstance(message.get('params'),dict)
-                       and message['params'].get('name') in ('classify_evidence','rank_task_passages'))
+                       and message['params'].get('name') in ('classify_evidence','rank_task_passages','refresh_topics'))
             self._start_worker(deadline,native=not numeric)
             response=self._exchange(message,deadline)
             response['id']=message.get('id')
@@ -428,6 +498,11 @@ class ResourceBroker:
         self.discovery_error='Memory listener is stopping';self.discovery_ready.set()
         if self.server:self.server.shutdown();self.server.server_close()
         with self.execution:self._stop_worker()
+        if self._context_reader is not None:
+            with self._context_reader.lock:
+                self._context_reader._receipt_buffer.flush(1200)
+                self._context_reader.close()
+            self._context_reader=self.hook_catalog=None
         try:
             if json.loads(self.endpoint.read_text(encoding='utf-8')).get('token')==self.token:self.endpoint.unlink()
         except (OSError,ValueError):pass

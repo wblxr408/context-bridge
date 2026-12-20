@@ -4,6 +4,7 @@
 !/.gitignore
 !/deployment.py
 !/runtime_deployment.py
+!/knowledge_deployment.py
 !/install.py
 !/install_checkpoint.py
 !/basic-memory-mcp-bridge.py

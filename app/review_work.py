@@ -141,5 +141,13 @@ def tick(service,limit=8):
         if not row or float(row[0])<=time.time():
             enroll(local,service.store)
             with service.store.db:service.store.db.execute("INSERT OR REPLACE INTO meta VALUES('review_enroll_after',?)",(str(time.time()+60),))
+        from knowledge_feedback import reconcile_turns
+        import sqlite3,logging
+        try:
+            reconcile_turns(local,service.store)
+        except (sqlite3.OperationalError,OSError,ValueError) as exc:
+            # Receipt processing is idempotent. Its pending coordinates must
+            # survive a busy writer without stopping the capture owner.
+            logging.warning("Deferred context feedback (%s)",type(exc).__name__)
         return step(local,service.store,limit)
     finally:local.close()

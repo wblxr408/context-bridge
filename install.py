@@ -8,7 +8,7 @@ import subprocess
 import sys
 import time
 from datetime import datetime,timezone
-from deployment import Backup,patch_toml,patch_service,patch_basic_memory,patch_claude,hook_command,append_hook_config,restore
+from deployment import Backup,patch_toml,patch_service,patch_basic_memory,patch_claude,hook_command,native_hooks,restore
 
 ROOT=Path(__file__).parent
 USER=Path.home()
@@ -160,7 +160,7 @@ def install():
             for group in current.get('hooks',{}).get('UserPromptSubmit',[]):
                 for hook in group.get('hooks',[]):
                     if hook.get('command')==previous_command:hook['command']=command
-            updated=append_hook_config(current,command)
+            updated=native_hooks(current,PYTHON,SERVICE,kind)
             backup.write(path,json.dumps(updated,ensure_ascii=False,indent=2))
         for skill,targets in [('context-bridge',[USER/'.codex/skills/context-bridge',USER/'.agents/skills/context-bridge']),
                               ('engineering-memory',[USER/'.codex/skills/engineering-memory',USER/'.agents/skills/engineering-memory',USER/'.claude/skills/engineering-memory'])]:

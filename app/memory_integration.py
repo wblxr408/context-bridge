@@ -80,6 +80,9 @@ def hook_context(memory,payload,max_chars=6000):
 def prepare_hook(memory,payload,max_chars=6000,*,deadline=None,mode=None):
     import time
     if hasattr(memory,'prepare_optional_hook'):
+        from knowledge_events import for_transport
+        payload=for_transport(payload)
+        if not payload:return {"output":{},"receipt":None}
         cutoff=time.monotonic()+2
         return memory.prepare_optional_hook(payload,max_chars,deadline=min(cutoff,deadline) if deadline is not None else cutoff,mode=mode)
     from hook_delivery import prepare
@@ -94,11 +97,31 @@ def acknowledge_hook(memory,receipt):
     acknowledge(memory,receipt)
 
 
-def append_hook_config(config,command):
+def append_hook_config(config,command,*,client="codex",session_windows=False):
+    """Bind read-only context to supported events, preserving unrelated handlers."""
+    if client not in {"codex","claude"}:
+        raise ValueError("Unsupported context client")
     updated=copy.deepcopy(config)
-    hooks=updated.setdefault('hooks',{}).setdefault('UserPromptSubmit',[])
-    if not any(h.get('command')==command for entry in hooks for h in entry.get('hooks',[])):
-        hooks.append({'hooks':[{'type':'command','command':command,'timeout':30}]})
+    events=updated.setdefault('hooks',{})
+    aliases={command}
+    if client=="codex":
+        base=command.removesuffix(" --kind codex")
+        aliases.update((base,base+" --kind codex"))
+    names=("Bash|apply_patch|web_search" if client=="codex"
+           else "Bash|Read|Edit|Write|MultiEdit|WebSearch")
+    handlers={"UserPromptSubmit":None,
+              "PreToolUse":"^("+names+"|mcp__.+__(search_repositories|search_code))$",
+              ("PostToolUse" if client=="codex" else "PostToolUseFailure"):"^Bash$"}
+    if session_windows:
+        handlers["SessionStart"]="^(startup|resume|clear|compact|fork)$"
+    for event,matcher in handlers.items():
+        hooks=events.setdefault(event,[])
+        if any(h.get('command') in aliases for entry in hooks for h in entry.get('hooks',[])):
+            continue
+        group={'hooks':[{'type':'command','command':command,'timeout':3 if matcher else 30}]}
+        if matcher:
+            group["matcher"]=matcher
+        hooks.append(group)
     return updated
 
 

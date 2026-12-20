@@ -91,12 +91,30 @@ class RemoteRuntime:
                 pass
         return {'output':{},'receipt':None}
 
-    def acknowledge_optional_hook(self,receipt):
-        # A busy database leaves the prepared output retryable after transport.
+    def refresh_topics(self, limit=12):
+        return self.invoke('refresh_topics',limit)
+
+    def acknowledge_optional_hook(self,receipt,*,deadline=None):
+        from knowledge_receipts import PREFIX
+        if receipt.startswith(PREFIX):
+            wait=.45 if deadline is None else max(.06,min(.45,deadline-time.monotonic()))
+            try:
+                response=rpc(self.home,{"jsonrpc":"2.0","id":1,"method":"engineering/ack_context",
+                        "params":{"receipt":receipt}},timeout=wait)
+                if response["result"]["structuredContent"]["result"]["acknowledged"]:
+                    return
+            except (OSError,RuntimeError,KeyError,ConnectionError):
+                pass
+            # The listener may have published the prepared receipt before a
+            # restart. Only that exact receipt may be confirmed by this fallback.
+            receipt=receipt[len(PREFIX):]
+        # Spend only unused foreground time after a successful stdout flush.
+        # Stream ingestion can own the writer for several hundred milliseconds.
         import sqlite3
         from contextlib import closing
         try:
-            with closing(sqlite3.connect(self.home/'state.sqlite',timeout=0)) as db,db:
+            wait=.9 if deadline is None else min(1.2,max(0,deadline-time.monotonic()))
+            with closing(sqlite3.connect(self.home/'state.sqlite',timeout=wait)) as db,db:
                 db.execute("UPDATE memory_hook_deliveries SET phase='flushed' WHERE receipt=? AND phase='prepared'",(receipt,))
         except sqlite3.OperationalError as error:
             if getattr(error,'sqlite_errorcode',None) not in {sqlite3.SQLITE_BUSY,sqlite3.SQLITE_LOCKED}:raise

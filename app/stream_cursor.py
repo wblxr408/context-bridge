@@ -44,6 +44,11 @@ def ingest(store,path,kind,*,baseline=False,history=False,stats=None,line_bytes=
     path=Path(path).absolute();logical=str(Path(logical_path).absolute()) if logical_path is not None else str(path)
     require_safe_identity(logical);key=('backfill:' if history else '')+logical
     db=store.db;count=0
+    idle=None if history else getattr(store,"context_idle",None)
+    if idle is not None and not idle.is_set():
+        # Only wait outside the transaction. A continuous stream of foreground
+        # calls may slow catch-up but cannot prevent the next complete record.
+        idle.wait(.65)
     with db,path.open('rb') as stream:
         ordinary=not rotated and not history and logical_path is None
         if ordinary:
@@ -134,7 +139,8 @@ def ingest(store,path,kind,*,baseline=False,history=False,stats=None,line_bytes=
                 if processed_bytes>=16*1024*1024:break
                 # Commit a complete record and its cursor together. A slow
                 # record can overrun this soft limit but is never split.
-                if line.endswith(b'\n') and time.monotonic()>=deadline:break
+                if line.endswith(b'\n') and (time.monotonic()>=deadline or
+                        (idle is not None and not idle.is_set())):break
         offset=stream.tell()
         more=offset<stat.st_size and meta['state'] not in ('partial_line','baselined_partial_pending')
         if more:meta['state']='batch_budget_pending'
