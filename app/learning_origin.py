@@ -3,6 +3,8 @@
 import json
 import re
 
+LIFECYCLE_ARTIFACTS=('project_retrospective','reusable_method','reusable_method_candidate',
+                     'project_lifecycle_event','quarantine_manifest','retention_tombstone','dedup_resolution')
 POLICY='contextrail.learning-origin.v3'
 _WRAPPER=re.compile(r'^\s*<(system-reminder|contextrail-history|codex_internal_context)(?:\s[^>]*)?>')
 
@@ -29,12 +31,15 @@ def _frontmatter(text):
         try:value=json.loads(value)
         except ValueError:value=value.strip('"\'')
         result[key]=value
+        if key=='type' and value in LIFECYCLE_ARTIFACTS:return result
     return {}
 
 
 def _artifact(value):
     if not isinstance(value,dict):return None,[],''
     schema=value.get('schema');refs=[];kind=None;reply=''
+    if value.get('type') in LIFECYCLE_ARTIFACTS:
+        return value['type'],[],''
     if not isinstance(schema,str):schema=None
     if schema=='contextrail.native-context/v1' and isinstance(value.get('task'),dict) and isinstance(value.get('memory'),dict) and isinstance(value.get('origin'),dict):
         kind='native_context';snapshot=value['task'].get('snapshot')
@@ -81,6 +86,8 @@ def project_text(text,*,native_meta=False,source_path=None,depth=0):
     kind,refs,reply=_artifact(value)
     if kind:return {'text':reply,'kinds':[kind],'derived_from':refs}
     meta=_frontmatter(stripped)
+    if meta.get('type') in LIFECYCLE_ARTIFACTS:
+        return {'text':'','kinds':[meta['type']],'derived_from':[meta.get('permalink','')]}
     if meta.get('managed_by')=='context-rail' and meta.get('type')=='context_state_projection' and isinstance(meta.get('source_snapshot'),str):
         return {'text':'','kinds':['context_state_projection'],'derived_from':['rail-snapshot:'+meta['source_snapshot']]}
     if meta.get('type') in {'codex_session','coding_session'} and (meta.get('agent')=='codex' or str(meta.get('title','')).startswith('Codex checkpoint')):

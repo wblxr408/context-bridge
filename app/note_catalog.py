@@ -98,6 +98,8 @@ class NoteCatalog:
         if not db.execute("SELECT 1 FROM memory_catalog_index_policy WHERE name='reviewed-relations-v1'").fetchone():
             db.execute('INSERT OR IGNORE INTO memory_catalog_index_pending SELECT path FROM memory_catalog_notes')
             db.execute("INSERT INTO memory_catalog_index_policy VALUES('reviewed-relations-v1')")
+        from knowledge_units import install
+        install(db)
         db.commit()
 
     def _relative(self, path):
@@ -268,10 +270,17 @@ class NoteCatalog:
                 self.db.execute('UPDATE memory_catalog_state SET revision=revision+1,time_dirty=1')
         return changed
 
-    def notes(self, *, events_only=False):
+    def notes(self, *, events_only=False, reviewed_only=False):
         query = 'SELECT path,version,note FROM memory_catalog_notes'
-        if events_only:
-            query += ' WHERE event_id IS NOT NULL'
+        filters=[]
+        if events_only:filters.append("event_id IS NOT NULL")
+        if reviewed_only:
+            # Only a candidate shortlist. attach() must still verify the entire
+            # original and latest proof before a source can be used as current.
+            filters.append("""path IN (SELECT path FROM admission_reviews
+              WHERE decision='accepted' AND id IN (SELECT max(id) FROM admission_reviews GROUP BY path))""")
+        if filters:
+            query += " WHERE "+" AND ".join(filters)
         found = []
         for row in self.db.execute(query + ' ORDER BY path'):
             name, version, raw = row
@@ -301,11 +310,14 @@ class NoteCatalog:
                 if not pending:
                     break
                 placeholders = ','.join('?' for _ in pending)
-                rows = self.db.execute(f'SELECT rowid,path,note FROM memory_catalog_notes WHERE path IN ({placeholders})', pending).fetchall()
+                rows = self.db.execute(f'SELECT rowid,path,note,version FROM memory_catalog_notes WHERE path IN ({placeholders})', pending).fetchall()
+                versions = {r['path']: r['version'] for r in rows}
                 identities = {r['path']: r['rowid'] for r in rows}
                 notes = [json.loads(r['note']) for r in rows]
                 self.db.executemany('DELETE FROM memory_catalog_fts WHERE rowid=?', [(i,) for i in identities.values()])
                 for note in attach(self.db, notes):
+                    from knowledge_units import index_note
+                    index_note(self.db, note, versions[note['path']])
                     self.db.execute('DELETE FROM memory_catalog_links WHERE path=?', (note['path'],))
                     for history, body in ((1, note['content']), (0, current_content(note))):
                         links = set(re.findall(r'\[\[([^\]|]+)(?:\|[^\]]+)?\]\]', body))
@@ -372,7 +384,7 @@ class NoteCatalog:
                 entries.extend({**claim, 'date': payload.get('occurred_at'), 'type': claim.get('kind', 'fact'),
                                 'status': 'accepted'} for claim in payload.get('claims', []) if isinstance(claim, dict))
             for meta in entries:
-                values = [recorded_at(meta), meta.get('valid_from'), meta.get('valid_until'), temporal(meta, now)['review_after']]
+                values = [recorded_at(meta), meta.get('valid_from'), meta.get('valid_until') or meta.get('valid_to'), temporal(meta, now)['review_after']]
                 for value in values:
                     try:
                         when = instant(value)

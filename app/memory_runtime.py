@@ -304,7 +304,17 @@ class MemoryRuntime:
         with self.lock:
             changed=self.catalog.synchronize(verify=True)
             self._catalog_ready=True
-            return changed
+        if self.models:
+            try:
+                self.refresh_topics()
+            except (RuntimeError, ValueError, ImportError, OSError) as exc:
+                import logging
+                logging.info("Topic inference deferred (%s)",type(exc).__name__)
+        return changed
+
+    def refresh_topics(self, limit=12):
+        from knowledge_topics import refresh
+        return refresh(self, limit)
 
     def source_bindings(self, citations=None):
         with self.lock,self._catalog_read():
@@ -322,11 +332,44 @@ class MemoryRuntime:
             return all(self.catalog.source_version(b['path'])==b['version'] for b in bindings)
 
     def notes(self):
+        return self._source_view(reviewed_only=False)
+
+    def _source_view(self,*,reviewed_only):
         from admission import attach
         with self.lock,self._catalog_read():
-            attached=attach(self.db,self.catalog.notes())
-            for note in attached:note['scope']=self.resolve_scope(note['scope'])
+            attached=attach(self.db,self.catalog.notes(reviewed_only=reviewed_only))
+            # Resolve replacement targets against every identity, including
+            # unreviewed documents with an ambiguous title or permalink.
+            if reviewed_only and any(n["meta"].get("supersedes") or
+                    "supersedes" in n["content"] or "replaces" in n["content"] for n in attached):
+                attached=attach(self.db,self.catalog.notes())
+            from project_lifecycle import visibility
+            from knowledge_lifecycle import document_hash
+            from knowledge_dedup import attach_resolutions
+            states,tombstones,held=visibility(self.db)
+            for note in attached:
+                note['scope']=self.resolve_scope(note['scope'])
+                state=states.get(scope_key(note['scope']))
+                if state:note['_project_state']=state
+                if held or tombstones:
+                    identity=(note['permalink'],document_hash(note))
+                    if identity in held:note['_retention_state']='quarantined'
+                    if identity in tombstones:note['_retention_state']='tombstoned'
+            attach_resolutions(self.db,attached)
             return attached
+
+    def project_lifecycle_revision(self,scope):
+        from project_lifecycle import project_status
+        with self.lock:
+            scope=scope_key(self.resolve_scope(scope))
+            if scope in {'global','unknown'}:return 0
+            return project_status(self.db,scope)['lifecycle_revision']
+
+    def _build_view(self,notes,**kwargs):
+        from knowledge_lifecycle import build_view
+        from project_lifecycle import visibility
+        states,tombstones,_=visibility(self.db)
+        return build_view(notes,project_states=states,tombstones=tombstones,**kwargs)
 
     def resolve_scope(self,scope):
         if not scope:return scope
@@ -341,7 +384,8 @@ class MemoryRuntime:
         revision=self.catalog.revision()
         if self._selected_revision!=revision:
             self._selected_cache.clear();self._selected_bytes=0;self._selected_revision=revision
-        identity=json.dumps([scope,after,before,include_history,metadata],ensure_ascii=False,sort_keys=True,default=str)
+        identity=json.dumps([scope_key(scope) if scope else None,after,before,include_history,metadata],
+                            ensure_ascii=False,sort_keys=True,default=str)
         if identity in self._selected_cache:
             self._selected_cache.move_to_end(identity)
             return self._selected_cache[identity][0]
@@ -356,14 +400,13 @@ class MemoryRuntime:
     def _select_current(self, scope, after, before, include_history, metadata):
         result = []
         after, before = date_value(after), date_value(before)
-        notes = self.notes()
-        from knowledge_lifecycle import build_view
-        governance = build_view(notes,deduplicate=False)
+        notes = self._source_view(reviewed_only=not include_history)
+        governance = self._build_view(notes,deduplicate=False)
         scope=self.resolve_scope(scope)
         fact_events={n['meta'].get('memory_event') for n in notes if n['meta'].get('memory_event') and n.get('_admission',{}).get('decision')=='accepted'}
         current = {}
         proofs = {}
-        if not include_history:
+        if not include_history and fact_events:
             for row in self.observations(scope):
                 evidence=row['current_evidence']
                 if evidence:
@@ -374,6 +417,7 @@ class MemoryRuntime:
         for note in notes:
             note=dict(note,governance=governance[note['path']],
                 evidence_sources=governance[note['path']]['evidence_sources'])
+            if note['governance']['state'] in {'quarantined','tombstoned'}:continue
             if not include_history and not note['governance']['usable_as_current']:continue
             if not include_history:
                 from admission import current_content
@@ -402,12 +446,12 @@ class MemoryRuntime:
             result.append(note)
         if include_history:return result
         # Query scope/time/metadata eligibility comes before representative selection.
-        eligible=build_view(result)
+        eligible=self._build_view(result)
         return [dict(n,governance=eligible[n['path']],evidence_sources=eligible[n['path']]['evidence_sources']) for n in result if eligible[n['path']]['usable_as_current']]
 
     def governance(self, identifier=None, refresh=False, *, deduplicate=True):
         """Current source-derived audit, also used by native search and explicit reads."""
-        from knowledge_lifecycle import build_view, report
+        from knowledge_lifecycle import report
         with self.lock,self._catalog_read():
             if refresh:self._publish_observations()
             revision=self.catalog.revision() if identifier is not None else None
@@ -425,17 +469,18 @@ class MemoryRuntime:
             for projection in attach(self.db,projections):
                 projection['scope']=self.resolve_scope(projection['scope'])
                 notes.append(projection)
-            view=build_view(notes,deduplicate=deduplicate)
+            view=self._build_view(notes,deduplicate=deduplicate)
             observations=self.observations()
             current_events={}
             for note in notes:
                 state=view[note['path']]
+                if state['state'] in {'tombstoned','quarantined','project_completed','project_retired'}:continue
                 if note['meta'].get('memory_event'):
                     if identifier is not None and state['usable_as_current']:
                         current_events[note['path']]=note['meta']['memory_event']
                     state.update(state='source_evidence',usable_as_current=False,
                         reason='Use the current observation projection; exact source remains readable.')
-                elif note['meta'].get('automatic_capture') and any(n['meta'].get('memory_event')==note['meta'].get('source_event') and n.get('_admission',{}).get('decision')=='accepted' for n in notes):
+                elif note['meta'].get('automatic_capture') and note['meta'].get('source_event') and any(n['meta'].get('memory_event')==note['meta'].get('source_event') and n.get('_admission',{}).get('decision')=='accepted' for n in notes):
                     state.update(state='source_evidence',usable_as_current=False)
                 elif note['meta'].get('type')=='knowledge_page':
                     state.update(state='derived_requires_validation',usable_as_current=False,
@@ -452,7 +497,12 @@ class MemoryRuntime:
                         state.update(state='current',usable_as_current=True,
                             evidence_sources=[h['source'] for h in matching[0]['current_evidence']])
                     else:state.update(state='stale_projection',usable_as_current=False,reason='Projection body, identity or metadata does not match the canonical source-derived document.')
+            from knowledge_scope import suggest
+            candidates=suggest(self.db,notes,view)
             audit=report(notes,view)
+            audit["scope_candidates"]=candidates
+            audit["scope_review"]=sorted(({"source":r["source"],"project":r["scope_candidate"],"basis":r["scope_basis"]}
+                for r in audit["records"] if "scope_candidate" in r),key=lambda r:(-len(r["basis"]),r["source"]))
             if identifier is not None:
                 identity=str(identifier).removeprefix('memory://').strip('/')
                 matches=[r for r in audit['records'] if identity in (r['path'],r['path'].removesuffix('.md'),r['source'],r['title'],'main/'+r['path'])]
@@ -592,9 +642,18 @@ class MemoryRuntime:
             if boolean and mode == 'vector':
                 mode = 'text'
             anchors = literal_anchors(query) if mode == 'adaptive' and not boolean else ()
-            patterns = [re.compile(r'(?<![a-z0-9_.-])'+re.escape(anchor)+r'(?![a-z0-9_/-]|\.[a-z0-9])')
-                        for anchor in anchors]
-            counters = {n['permalink']: Counter(tokens(n['title'] * 3 + '\n' + n['content'])) for n in notes} if boolean else {}
+            # A short level code can precede another code in an enumeration
+            # (L0/L1/L2). Keep file paths and longer identifiers exact.
+            patterns = [re.compile(r'(?<![a-z0-9_.-])'+re.escape(anchor)+
+                        (r'(?![a-z0-9_-]|\.[a-z0-9]|/(?![a-z]\d+\b))' if re.fullmatch(r'[a-z]\d+',anchor)
+                         else r'(?![a-z0-9_/-]|\.[a-z0-9])')) for anchor in anchors]
+            # For a small governed view, compute BM25 over only the visible
+            # documents. Hidden history must not set the term frequencies for
+            # the visible decisions, or cause a cold full-catalog FTS traversal.
+            scoped_terms=bool(scope and not include_history and len(notes)<=64 and
+                              sum(len(n['content']) for n in notes)<=131072)
+            local_rank=boolean or scoped_terms
+            counters = {n['permalink']: Counter(tokens((n['title']+'\n') * 3 + n['content'])) for n in notes} if local_rank else {}
             df = Counter(t for c in counters.values() for t in c)
             lengths = {pid: sum(c.values()) for pid, c in counters.items()}
             avg = sum(lengths.values()) / max(1, len(lengths)) or 1
@@ -618,7 +677,7 @@ class MemoryRuntime:
                         hit = (quoted or bare).casefold() in body.casefold()
                         current.append(not hit if negate else hit); negate = False
                 return any(groups + [all(current)])
-            for note in notes if boolean else []:
+            for note in notes if local_rank else []:
                 pid, body = note['permalink'], note['title'] + '\n' + note['content']
                 if not literal_match(body):
                     continue
@@ -632,7 +691,7 @@ class MemoryRuntime:
                 if score or (boolean and literal_match(body)):
                     lexical.append((score or 0.001, pid))
             lexical.sort(reverse=True)
-            if not boolean:
+            if not local_rank:
                 by_path={n['path']:n for n in notes}
                 lexical=[]
                 for path,score in self.catalog.lexical(terms,list(by_path),history=include_history):
@@ -648,8 +707,14 @@ class MemoryRuntime:
                 lexical = sorted(((scores.get(n['permalink'], 0.001), n['permalink']) for n in notes
                                   if literal_match(n['title']+'\n'+n['content'])), reverse=True)
         routing = None
+        reviewed_ids = None
         novel_ids = set()
         if mode == 'adaptive':
+            if scope and not include_history and not (anchors or boolean):
+                from knowledge_route import reviewed_subject
+                question=unicodedata.normalize("NFKC",query).casefold()
+                reviewed_ids={pid for pid,note in by_id.items() if
+                              reviewed_subject(note,question,note["content"])}
             lexical_ids = {pid for _, pid in lexical}
             strong = any(len(terms.intersection(tokens(by_id[pid]['title']+'\n'+by_id[pid]['content'])))
                          >= 0.8 * len(terms) for _, pid in lexical[:5]) if terms else bool(lexical)
@@ -659,6 +724,8 @@ class MemoryRuntime:
             dense = []
             if not notes:
                 routing['route'] = 'lexical_empty_scope'
+            elif reviewed_ids and len(reviewed_ids)==1:
+                routing['route'] = 'reviewed_subject'
             elif not (boolean or anchors or strong):
                 if not allow_semantic:
                     routing['route'] = 'lexical_batch_limit'
@@ -725,6 +792,19 @@ class MemoryRuntime:
                     raise
                 fallback = True
                 routing.update(route='lexical_model_unavailable', new_candidates=0)
+        from knowledge_topics import memberships
+        with self.lock:
+            topics=memberships(self.db,notes)
+        by_topic_path={}
+        for (path,offset),labels in topics.items():
+            by_topic_path.setdefault(path,set()).update(labels)
+        if mode in {'adaptive','hybrid'} and not include_history and not (boolean or anchors):
+            from knowledge_route import prioritize, RELATED
+            if scope and any(word in query.casefold() for word in RELATED):
+                from knowledge_evolution import related_topics
+                with self.lock:
+                    by_topic_path=related_topics(self.db,scope,notes,by_topic_path)
+            order=prioritize(query,scope,by_id,order,ranks,reasons,by_topic_path,reviewed_ids)
         window = slice((page-1)*limit,page*limit)
         if routing and routing['route']=='semantic_candidates_added':
             visible = len(set(order[window]) & novel_ids)
@@ -738,6 +818,8 @@ class MemoryRuntime:
             ranks = {pid:1/(60+rank) for rank,pid in enumerate(order,1)}
             reasons = {pid:{'keyword':rank} for rank,pid in enumerate(order,1)}
             passages.clear()
+            if mode=='adaptive' and not include_history and not (boolean or anchors):
+                order=prioritize(query,scope,by_id,order,ranks,reasons,by_topic_path,reviewed_ids)
         page_ids = order[window]
         from knowledge_lifecycle import governance_summary
         # Ranking uses bounded passages. Generation needs every current, scoped
@@ -759,6 +841,8 @@ class MemoryRuntime:
                     'source_session':by_id[p]['meta'].get('session_id'),
                     'source_event':by_id[p]['meta'].get('source_event') or by_id[p]['meta'].get('memory_event')} for p in page_ids]
         for row in results:
+            if row['path'] in by_topic_path:
+                row['topics']=sorted(by_topic_path[row['path']])
             source = row['permalink']
             row['excerpt_complete'] = not compact or row['excerpt']==by_id[source]['content']
             if not row['excerpt_complete'] and not include_history:
@@ -886,13 +970,12 @@ class MemoryRuntime:
         with self.lock,self._catalog_read():
             self._reconcile_events()
             scope=self.resolve_scope(scope)
-            catalog=self.notes()
-            from knowledge_lifecycle import build_view
-            source_view=build_view(catalog,now=instant,deduplicate=False)
+            catalog=self._source_view(reviewed_only=True)
+            source_view=self._build_view(catalog,now=instant,deduplicate=False)
             reviewed={n['meta']['memory_event']:n for n in catalog if n['meta'].get('memory_event')
                       and n['_admission']['decision']=='accepted'
                       and (source_view[n['path']]['usable_as_current'] or include_history and
-                           source_view[n['path']]['state'] in {'expired','review_due','superseded','disputed'})}
+                           source_view[n['path']]['state'] in {'expired','review_due','superseded','disputed','project_completed','project_retired'})}
             groups = {}
             for row in self.db.execute('SELECT id,payload FROM memory_events'):
                 if row['id'] not in reviewed:continue
@@ -1134,6 +1217,8 @@ def runtime_from_config(config, home):
                          cache=config.get('model_cache') or Path(home)/'models',
                          catalog_events=os.environ.get('ENGINEERING_MEMORY_WORKER')=='1' and
                                         os.environ.get('ENGINEERING_MEMORY_CATALOG_EVENTS')=='1')
+    from knowledge_signals import configure
+    configure(result, config)
     if isinstance(result.models,LocalModels):
         result.models.embedding_name=config.get('memory_embedding_model',result.models.embedding_name)
         result.models.reranker_name=config.get('memory_reranker_model',result.models.reranker_name)

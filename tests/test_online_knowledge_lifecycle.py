@@ -1,0 +1,602 @@
+"""End-to-end owner maintenance in a private service home and vault."""
+
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+APP = Path(__file__).resolve().parents[1] / "app"
+sys.path.insert(0, str(APP))
+# ruff: noqa: E402 -- app modules use the repository's direct-import convention.
+from admission import review
+from knowledge_lifecycle import build_view
+from learning_origin import project_candidate
+from memory_runtime import MemoryRuntime, markdown, parse_note
+
+DAY = 86400
+START = 1796083200
+
+
+class Online(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.home = Path(temp.name) / "service"
+        self.vault = Path(temp.name) / "vault"
+        self.vault.mkdir()
+        self.m = MemoryRuntime(self.vault, self.home / "state.sqlite", use_models=False)
+        self.addCleanup(self.m.close)
+        self.db = self.m.db
+        (self.home / "config.json").write_text(
+            json.dumps(dict(vault=str(self.vault), memory_models=False, resource_manager={"enabled": True})),
+            encoding="utf8",
+        )
+
+    def note(self, name, body="cobalt", scope="alpha", managed=True, proof=None, **fields):
+        meta = dict(type="decision", status="accepted", scope=scope, permalink="main/" + name)
+        if managed:
+            meta["managed_by"] = "engineering-memory"
+        meta.update(fields)
+        path = self.vault / (name + ".md")
+        path.write_text(markdown(meta, body), encoding="utf8")
+        n = parse_note(path, self.vault)
+        review(self.db, n, "accepted", scope, "owner evidence", proof or {"current_spans": [body]})
+        return next(x for x in self.m.notes() if x["path"] == n["path"])
+
+    def claim(self, name, value, **fields):
+        return self.note(name, "timeout " + value, subject="api", predicate="timeout", value=value, **fields)
+
+    def trivia(self, name="temp", **fields):
+        return self.note(name, type="progress", ephemeral=True, **fields)
+
+    def hits(self, history=False):
+        return {
+            x["permalink"]
+            for x in self.m.recall("cobalt", scope="alpha", include_history=history, mode="text", limit=30)[
+                "results"
+            ]
+        }
+
+    def cli(self, *args):
+        call = subprocess.run(
+            [sys.executable, str(APP / "memory_cli.py"), *args, "--home", str(self.home)],
+            capture_output=True,
+            encoding="utf8",
+        )
+        self.assertEqual(call.returncode, 0, call.stderr)
+        return json.loads(call.stdout)
+
+    def test_interval_conflict_and_boundary(self):
+        a = self.claim("a", "120s", valid_from="2026-12-01", valid_to="2026-12-15")
+        b = self.claim("b", "180s", valid_from="2026-12-10")
+        at = datetime(2026, 12, 12, tzinfo=timezone.utc)
+        self.assertEqual({s["state"] for s in build_view([a, b], at).values()}, {"disputed"})
+        a["meta"]["valid_to"] = "2026-12-10"
+        view = build_view([a, b], at)
+        self.assertEqual(view["a.md"]["state"], "expired")
+        self.assertTrue(view["b.md"]["usable_as_current"])
+
+    def test_origin(self):
+        for kind in (
+            "project_retrospective",
+            "reusable_method",
+            "reusable_method_candidate",
+            "project_lifecycle_event",
+            "quarantine_manifest",
+            "retention_tombstone",
+            "dedup_resolution",
+        ):
+            for payload in (
+                markdown({"type": kind}, "relearn"),
+                json.dumps({"type": kind, "text": "relearn"}),
+            ):
+                with self.subTest(kind=kind):
+                    projected = project_candidate({"kind": "document", "final": payload})
+                    self.assertFalse(projected["_origin"]["eligible_for_learning"])
+                    self.assertEqual(projected["final"], "")
+
+    def test_cli_visibility_and_history(self):
+        self.note("architecture", managed=False, rationale="latency")
+        self.note("shared", scope="global")
+        self.assertIn("main/architecture", self.hits())
+        self.assertEqual(
+            self.cli("project-complete", "--scope", "alpha", "--expected-revision", "1", "--reason", "done")[
+                "state"
+            ],
+            "completed",
+        )
+        self.assertEqual(self.hits(), {"main/shared"})
+        self.assertEqual(self.m.project_lifecycle_revision("ALPHA"), 2)
+        self.assertEqual(self.cli("project-status", "--scope", "alpha")["state"], "completed")
+        summary = self.cli("project-archive", "--scope", "alpha")
+        self.assertIn(summary["permalink"], self.hits(True))
+        self.assertIn("main/architecture", self.hits(True))
+        self.cli("project-reopen", "--scope", "alpha", "--reason", "change")
+        self.assertEqual(self.hits(), {"main/architecture", "main/shared"})
+
+    def test_probe_outage_and_reappearance(self):
+        import project_lifecycle as p
+
+        root = self.home / "missing"
+        with self.db:
+            self.db.execute(
+                "INSERT INTO admission_scope_aliases VALUES(?,?,?)", (str(root), "alpha", "owner")
+            )
+        p.reconcile_projects(self.m, now=START)
+
+        def status():
+            return p.project_status(self.db, "alpha")
+
+        self.assertEqual(status()["state"], "missing_observed")
+
+        def denied(path):
+            raise PermissionError()
+
+        for fn in (denied, lambda path: False):
+            p.reconcile_projects(self.m, now=START + 9 * DAY, probe_fn=fn)
+        self.assertEqual(status()["missing_observations"], 1)
+        self.assertEqual(
+            self.db.execute("SELECT missing_streak FROM project_workspace_instances").fetchone()[0], 1
+        )
+        p.reconcile_projects(self.m, now=START + 10 * DAY)
+        p.reconcile_projects(self.m, now=START + 11 * DAY)
+        self.assertEqual(status()["state"], "retired_candidate")
+        self.trivia()
+        with self.assertRaises(ValueError):
+            p.quarantine_eligible(self.m, "alpha")
+        root.mkdir()
+        p.reconcile_projects(self.m, now=START + 12 * DAY)
+        self.assertEqual(status()["state"], "active")
+        self.assertEqual(status()["missing_observations"], 0)
+        root.rmdir()
+        with self.db:
+            self.db.execute(
+                "INSERT INTO admission_scope_aliases VALUES(?,?,?)", (str(self.vault), "alpha", "owner")
+            )
+        p.reconcile_projects(self.m, now=START + 13 * DAY)
+        self.assertEqual(status()["state"], "active")
+
+    def test_event_receipt_and_cas(self):
+        import project_lifecycle as p
+
+        self.trivia()
+        event = dict(
+            event_id="owner-1",
+            project_id="alpha",
+            event_type="complete",
+            expected_revision=1,
+            reason="done",
+            origin={"actor": "owner"},
+        )
+        first = p.apply_lifecycle_event(self.db, event)
+        self.assertEqual(first["applied_revision"], 2)
+        with self.assertRaises(ValueError):
+            p.retire_project(self.db, "alpha", reason="late", expected_revision=1)
+        p.reconcile_projects(self.m)
+        self.assertEqual(
+            self.db.execute("SELECT decision FROM knowledge_triage_records").fetchone()[0],
+            "quarantine_candidate",
+        )
+        p.reopen_project(self.db, "alpha", reason="new")
+        again = p.apply_lifecycle_event(self.db, event)
+        self.assertTrue(again["idempotent"])
+        self.assertEqual(again["applied_revision"], first["applied_revision"])
+        self.assertEqual(self.m.project_lifecycle_revision("alpha"), 3)
+        with self.assertRaisesRegex(ValueError, "event_identity_conflict"):
+            p.apply_lifecycle_event(self.db, dict(event, reason="other"))
+
+    def test_scoring_dependencies_and_cold_summary(self):
+        import project_lifecycle as p
+
+        parts = [
+            "On timeout",
+            r"Retry C:\Users\alice\private /home/alice/db token=sensitive-key",
+            "Check response",
+        ]
+        self.note(
+            "method",
+            "\n\n".join(parts),
+            type="procedure",
+            status="verified",
+            proof=dict(current_spans=parts, rule_roles=["when", "action", "verify"]),
+        )
+        self.note("decision", managed=False, rationale="rejected shared workers")
+        self.note("human", managed=False, type="note", obsolete=True)
+        self.trivia("pin", pinned=True)
+        self.trivia("dispute", status="disputed")
+        self.trivia("live", session_id="s1")
+        (self.home / "checkpoint-lifecycle.json").write_text(
+            json.dumps(dict(schema=1, active_sessions=["s1"]))
+        )
+        self.trivia("used")
+        self.note("reader", scope="beta", depends_on=["main/used"])
+        self.trivia()
+        p.retire_project(self.db, "alpha", reason="done")
+        report = p.triage_project(self.m, "alpha")
+        self.assertEqual(
+            report["counts"], dict(reusable_candidate=1, archive_historical=1, quarantine_candidate=1, hold=5)
+        )
+        sanitized = self.db.execute(
+            "SELECT sanitized_method_json FROM knowledge_triage_records WHERE path='method.md'"
+        ).fetchone()[0]
+        self.assertEqual(json.loads(sanitized)["verify"], ["Check response"])
+        for private in ("alice", "private", "sensitive-key"):
+            self.assertNotIn(private, sanitized)
+        self.assertFalse(self.m.recall("Retry", scope="beta")["results"])
+        summary = p.archive_project_history(self.m, "alpha")
+        self.assertEqual(p.archive_project_history(self.m, "alpha")["summary_revision"], 1)
+        cold = parse_note(self.vault / summary["path"], self.vault)
+        self.assertTrue(cold["meta"]["historical"])
+        self.assertFalse(cold["meta"]["auto_inject"])
+        self.assertEqual([b["permalink"] for b in cold["meta"]["source_bindings"]], ["main/decision"])
+        self.note("decision", "another design", managed=False)
+        self.assertEqual(p.archive_project_history(self.m, "alpha")["summary_revision"], 2)
+        target = self.vault / summary["path"]
+        target.write_text("owner notes", encoding="utf8")
+        with self.assertRaises((ValueError, FileExistsError)):
+            p.archive_project_history(self.m, "alpha")
+        self.assertEqual(target.read_text(), "owner notes")
+        self.assertEqual(
+            [x["path"] for x in p.quarantine_eligible(self.m, "alpha")["quarantined"]], ["temp.md"]
+        )
+
+    def caches(self, name):
+        from derived_pages import TABLES
+        from hook_delivery import _table
+
+        with self.db:
+            for sql in TABLES:
+                self.db.execute(sql)
+            _table(self.db)
+            self.db.execute("INSERT INTO memory_page_current VALUES('guide','1',NULL)")
+            self.db.execute(
+                "INSERT INTO memory_page_versions VALUES('guide','1',?,NULL)",
+                (json.dumps({"citations": ["main/" + name]}),),
+            )
+            self.db.execute(
+                "INSERT INTO memory_hook_deliveries(identity,receipt,bindings) VALUES('h','r',?)",
+                (json.dumps([{"path": name + ".md", "source": "main/" + name}]),),
+            )
+
+    def invalidated(self):
+        self.assertTrue(self.db.execute("SELECT invalid_reason FROM memory_page_current").fetchone()[0])
+        self.assertEqual(self.db.execute("SELECT count(*) FROM memory_hook_deliveries").fetchone()[0], 0)
+
+    def prepare(self):
+        import project_lifecycle as p
+
+        self.trivia()
+        p.complete_project(self.db, "alpha", reason="finished")
+        p.triage_project(self.m, "alpha")
+        return p
+
+    def test_quarantine_restore_purge_and_tombstone(self):
+        p = self.prepare()
+        path = self.vault / "temp.md"
+        original = path.read_bytes()
+        self.caches("temp")
+        p.quarantine_eligible(self.m, "alpha", dry_run=True)
+        self.assertEqual(path.read_bytes(), original)
+        op = p.quarantine_eligible(self.m, "alpha", now=START)["quarantined"][0]
+        self.invalidated()
+        self.assertNotIn("main/temp", self.hits(True))
+        path.write_text("occupied")
+        with self.assertRaises(FileExistsError):
+            p.restore_quarantined(self.m, op["operation_id"])
+        self.assertEqual(path.read_text(), "occupied")
+        path.unlink()
+        p.restore_quarantined(self.m, "main/temp")
+        self.assertEqual(path.read_bytes(), original)
+        self.assertIn("main/temp", self.hits(True))
+        op = p.quarantine_eligible(self.m, "alpha", now=START)["quarantined"][0]
+        self.assertFalse(p.purge_expired(self.m, now=START + 29 * DAY)["purged"])
+        self.assertEqual(len(p.purge_expired(self.m, now=START + 30 * DAY)["purged"]), 1)
+        self.assertFalse(Path(op["quarantine_path"]).exists())
+        self.assertEqual(
+            json.loads(self.db.execute("SELECT document FROM admission_reviews").fetchone()[0]),
+            {"purged": True, "operation_id": op["operation_id"]},
+        )
+        p.reopen_project(self.db, "alpha", reason="new")
+        path.write_bytes(original)
+        self.assertEqual(self.m.governance()["records"][0]["state"], "tombstoned")
+        self.assertNotIn("main/temp", self.hits(True))
+
+    def test_changed_review_document_and_reopen_block_deletion(self):
+        p = self.prepare()
+        path = self.vault / "temp.md"
+        review(self.db, parse_note(path, self.vault), "accepted", "alpha", "new review", {"checked": True})
+        self.assertFalse(p.quarantine_eligible(self.m, "alpha")["quarantined"])
+        p.triage_project(self.m, "alpha")
+        prior = path.read_bytes()
+        path.write_bytes(prior + b"edited")
+        self.assertFalse(p.quarantine_eligible(self.m, "alpha")["quarantined"])
+        path.write_bytes(prior)
+        op = p.quarantine_eligible(self.m, "alpha", now=START)["quarantined"][0]
+        self.note("reader", scope="beta", depends_on="main/temp")
+        self.assertTrue(p.purge_expired(self.m, now=START + 32 * DAY)["blocked"])
+        (self.vault / "reader.md").unlink()
+        p.reopen_project(self.db, "alpha", reason="new")
+        self.assertTrue(p.purge_expired(self.m, now=START + 33 * DAY)["blocked"])
+        self.assertEqual(Path(op["quarantine_path"]).read_bytes(), prior)
+
+    def test_evidence_units_polarity_and_scope(self):
+        import knowledge_dedup as d
+
+        a = self.claim("a", "120 seconds")
+        b = self.claim("b", "2 minutes")
+        self.assertEqual(d.resolve_candidate(self.db, a, [a])["action"], "NOOP")
+        result = d.resolve_candidate(self.db, b, [a])
+        self.assertEqual(result["action"], "MERGE")
+        self.assertEqual(set(result["evidence_sources"]), {"main/a", "main/b"})
+        self.assertEqual(d.resolve_candidate(self.db, b, [a])["action"], "NOOP")
+        c = self.claim("c", "120s", scope="beta")
+        self.assertEqual(d.resolve_candidate(self.db, c, [a])["action"], "TRANSFER_CANDIDATE")
+        self.assertEqual(d.normalize_typed_value("1024 B"), d.normalize_typed_value("1 KB"))
+        self.assertNotEqual(d.normalize_typed_value("1 kB"), d.normalize_typed_value("1 KiB"))
+        for x, y in (("version 1.10", "version 1.1"), ("v2.0", "v2.0.1")):
+            self.assertNotEqual(d.normalize_typed_value(x), d.normalize_typed_value(y))
+        win = self.claim("win", "允许自动删除", applicability="Windows")
+        linux = self.claim("linux", "禁止自动删除", applicability="Linux")
+        self.assertEqual(d.resolve_candidate(self.db, linux, [win])["action"], "SPLIT")
+        no = self.claim("no", "禁止自动删除", applicability="Windows")
+        self.assertEqual(d.resolve_candidate(self.db, no, [win])["action"], "CONFLICT")
+        self.assertTrue(
+            all(
+                not r["usable_as_current"]
+                for r in self.m.governance()["records"]
+                if r["path"] in {"win.md", "no.md"}
+            )
+        )
+
+    def test_correction_preserves_knowledge_time(self):
+        import knowledge_dedup as d
+
+        a = self.claim("a", "120s", valid_from="2026-12-01", automatic_capture=True)
+        b = self.claim("b", "180s", valid_from="2026-12-10", status="verified", type="correction")
+        self.assertEqual(d.resolve_candidate(self.db, a, [], now="2026-12-01")["action"], "ADD")
+        self.caches("a")
+        result = d.resolve_candidate(self.db, b, [a], now="2026-12-14")
+        self.assertEqual(result["action"], "SUPERSEDE")
+        self.invalidated()
+
+        def values(day, known):
+            return [
+                x["value_text"]
+                for x in d.query_assertions(
+                    self.db, scope="alpha", effective_at="2026-12-" + day, known_at="2026-12-" + known
+                )
+            ]
+
+        self.assertEqual(values("12", "12"), ["120s"])
+        self.assertEqual(values("12", "15"), ["180s"])
+        self.assertEqual(values("09", "15"), ["120s"])
+        self.assertEqual(values("10", "14"), ["180s"])
+        states = {x["path"]: x["state"] for x in self.m.governance()["records"]}
+        self.assertEqual(states, {"a.md": "superseded", "b.md": "current"})
+
+    def test_propose_review_and_adjacent_intervals(self):
+        import knowledge_dedup as d
+
+        a = self.claim("owner", "120s", managed=False, valid_until="2026-12-10")
+        original = (self.vault / "owner.md").read_bytes()
+        b = self.claim("new", "180s", valid_from="2026-12-10")
+        self.assertEqual(d.resolve_candidate(self.db, b, [a])["action"], "ADD")
+        c = self.claim("change", "60s", valid_until="2026-12-10")
+        self.assertEqual(d.resolve_candidate(self.db, c, [a])["action"], "PROPOSE")
+        self.assertEqual((self.vault / "owner.md").read_bytes(), original)
+        x, y = self.note("x", "Token refresh"), self.note("y", "Refresh access credentials")
+        sim = {"x.md": [1, 0], "y.md": [0.9, 0.43589]}
+        for _ in range(2):
+            self.assertEqual(d.resolve_candidate(self.db, y, [x], vectors=sim)["action"], "REVIEW_CANDIDATE")
+        self.assertEqual(
+            self.db.execute(
+                "SELECT count(*) FROM knowledge_dedup_candidates WHERE source_path='y.md'"
+            ).fetchone()[0],
+            1,
+        )
+
+    def test_git_sibling_outlives_registered_checkout(self):
+        import project_lifecycle as p
+
+        root = self.home / "source"
+        linked = self.home / "linked"
+
+        def git(*args):
+            subprocess.run(
+                ["git", "-c", "user.name=Fixture", "-c", "user.email=test@example.invalid", *args],
+                cwd=self.home,
+                check=True,
+                capture_output=True,
+            )
+
+        git("init", str(root))
+        git("-C", str(root), "commit", "--allow-empty", "-m", "initial")
+        git("-C", str(root), "worktree", "add", "--detach", str(linked))
+        with self.db:
+            self.db.execute(
+                "INSERT INTO admission_scope_aliases VALUES(?,?,?)", (str(linked), "alpha", "owner")
+            )
+        p.reconcile_projects(self.m)
+        git("-C", str(root), "worktree", "remove", str(linked))
+        p.reconcile_projects(self.m)
+        self.assertEqual(p.project_status(self.db, "alpha")["state"], "active")
+        self.assertEqual(
+            {r[0] for r in self.db.execute("SELECT presence_state FROM project_workspace_instances")},
+            {"present", "missing"},
+        )
+
+    def test_recovery_of_interrupted_move_and_modified_quarantine(self):
+        import sqlite3
+
+        p = self.prepare()
+        with self.db:
+            self.db.execute("""CREATE TRIGGER simulate_failure BEFORE DELETE ON memory_catalog_notes
+                BEGIN SELECT RAISE(ABORT, 'interrupted catalog write'); END""")
+        with self.assertRaises(sqlite3.IntegrityError):
+            p.quarantine_eligible(self.m, "alpha", now=START)
+        with self.db:
+            self.db.execute("DROP TRIGGER simulate_failure")
+        p.reconcile_projects(self.m, now=START + DAY)
+        self.assertFalse(self.hits(True))
+        record = self.db.execute("SELECT * FROM knowledge_quarantine_records").fetchone()
+        self.assertEqual(record["state"], "quarantined")
+        copy = Path(record["quarantine_path"])
+        original = copy.read_bytes()
+        copy.write_bytes(original + b"tampered")
+        self.assertEqual(p.purge_expired(self.m, now=START + 31 * DAY)["blocked"], [record["operation_id"]])
+        self.assertFalse(self.db.execute("SELECT * FROM knowledge_retention_tombstones").fetchall())
+        copy.write_bytes(original)
+        p.restore_quarantined(self.m, record["operation_id"])
+        self.assertEqual((self.vault / "temp.md").read_bytes(), original)
+        self.assertIn("main/temp", self.hits(True))
+
+    def test_active_note_and_hard_protections_survive_retirement(self):
+        import project_lifecycle as p
+
+        self.note(
+            "active",
+            type="pattern",
+            status="verified",
+            verified_at=datetime.now(timezone.utc).isoformat(),
+            ephemeral=True,
+        )
+        self.trivia("multi", projects=["alpha", "beta"])
+        self.trivia("busy", in_use=True)
+        self.assertIn("main/active", self.hits())
+        p.retire_project(self.db, "alpha", reason="retired")
+        self.assertFalse(self.hits())
+        p.triage_project(self.m, "alpha")
+        with self.assertRaises(ValueError):
+            p.quarantine_eligible(self.m, "alpha", expected_revision=1)
+        moved = p.quarantine_eligible(self.m, "alpha", grace_days=0)
+        self.assertEqual([r["path"] for r in moved["quarantined"]], ["active.md"])
+        self.assertEqual(self.hits(True), {"main/multi", "main/busy"})
+        p.purge_expired(self.m)
+        p.reopen_project(self.db, "alpha", reason="returned")
+        self.assertNotIn("main/active", self.hits())
+
+    def test_online_scan_keeps_three_successive_corrections_and_consolidates_current_evidence(self):
+        import knowledge_dedup as d
+
+        self.claim("first", "120s", valid_from="2026-12-01", automatic_capture=True)
+        self.claim(
+            "second", "180s", valid_from="2026-12-10", type="correction", status="verified", date="2026-12-11"
+        )
+        self.claim(
+            "third", "240s", valid_from="2026-12-13", type="correction", status="verified", date="2026-12-13"
+        )
+        d.scan_duplicates(self.m, scope="alpha", now="2026-12-14")
+        self.assertEqual(
+            [
+                r["value_text"]
+                for r in d.query_assertions(
+                    self.db, scope="alpha", effective_at="2026-12-15", known_at="2026-12-15"
+                )
+            ],
+            ["240s"],
+        )
+        self.assertEqual(
+            [
+                r["value_text"]
+                for r in d.query_assertions(
+                    self.db, scope="alpha", effective_at="2026-12-11", known_at="2026-12-15"
+                )
+            ],
+            ["180s"],
+        )
+        self.assertEqual(self.cli("dedup-scan", "--scope", "alpha")["counts"], {"NOOP": 3})
+
+    def test_contradictory_polarity_same_typed_value_and_unauthorized_evidence(self):
+        import knowledge_dedup as d
+
+        a = self.note("yes", "允许自动删除", fact_key="cleanup", value="自动删除")
+        b = self.note("no", "禁止自动删除", fact_key="cleanup", value="自动删除")
+        self.assertEqual(d.resolve_candidate(self.db, b, [a])["action"], "CONFLICT")
+        self.assertFalse(self.m.recall("自动删除")["results"])
+        c = self.note("copy", "允许自动删除", fact_key="cleanup", value="自动删除")
+        review(self.db, c, "rejected", "alpha", "denied", {"verified": False})
+        self.assertEqual(d.resolve_candidate(self.db, c, [a])["action"], "PROPOSE")
+        self.assertFalse(
+            self.db.execute(
+                "SELECT 1 FROM knowledge_assertion_evidence WHERE source_permalink='main/copy'"
+            ).fetchone()
+        )
+
+    def test_cli_reconciliation_is_incremental_and_quarantine_checks_reviewed_bytes(self):
+        self.trivia()
+        self.cli("project-retire", "--scope", "alpha", "--reason", "done")
+        self.assertEqual(self.cli("project-reconcile")["triaged"], {})
+        self.trivia("second")
+        self.assertEqual(self.cli("project-reconcile")["triaged"]["alpha"]["quarantine_candidate"], 2)
+        path = self.vault / "temp.md"
+        # A new BOM changes the physical original without changing the parsed document.
+        path.write_bytes(b"\xef\xbb\xbf" + path.read_bytes())
+        result = self.cli("project-quarantine", "--scope", "alpha", "--dry-run")
+        self.assertEqual(result["eligible"], ["second.md"])
+        self.assertEqual(result["blocked"], ["temp.md"])
+
+    def test_purge_removes_machine_text_from_ledger_and_derived_indexes(self):
+        import knowledge_dedup as d
+
+        p = self.prepare()
+        d.scan_duplicates(self.m, scope="alpha")
+        with self.db:
+            self.db.execute("INSERT INTO memory_vectors VALUES('temp.md','v','local','[1]')")
+            self.db.execute("INSERT INTO memory_document_topics VALUES('temp.md','v',?)", (b"body",))
+            self.db.execute(
+                """INSERT INTO memory_topic_points(path,offset,partition,token,vector)
+                          VALUES('temp.md',0,'alpha','token',?)""",
+                (b"body",),
+            )
+            self.db.execute("INSERT INTO memory_topic_members SELECT id,id,1 FROM memory_topic_points")
+        p.quarantine_eligible(self.m, "alpha", grace_days=0)
+        for table in (
+            "memory_vectors",
+            "memory_document_topics",
+            "memory_topic_points",
+            "memory_topic_members",
+        ):
+            self.assertEqual(self.db.execute("SELECT count(*) FROM " + table).fetchone()[0], 0)
+        self.assertEqual(self.db.execute("SELECT partition FROM memory_topic_dirty").fetchone()[0], "alpha")
+        self.assertEqual(len(p.purge_expired(self.m)["purged"]), 1)
+        self.assertEqual(d.query_assertions(self.db, scope="alpha"), [])
+
+    def test_semantic_vectors_are_local_and_scope_separated(self):
+        import knowledge_dedup as d
+
+        a = self.note("first", "Check the retry limit", value="120 seconds")
+        b = self.note("second", "Retry budget", value="2 minutes")
+        c = self.note("third", "Wait before retry", scope="beta", value="2 minutes")
+        sim = {"first.md": [1, 0], "second.md": [0.96, 0.28], "third.md": [0.96, 0.28]}
+        self.assertEqual(d.resolve_candidate(self.db, b, [a], vectors=sim)["action"], "MERGE")
+        self.assertEqual(d.resolve_candidate(self.db, c, [a], vectors=sim)["action"], "TRANSFER_CANDIDATE")
+        self.assertFalse(d.query_assertions(self.db, scope="beta"))
+        self.assertEqual(
+            self.db.execute("SELECT count(*) FROM knowledge_assertion_evidence").fetchone()[0], 2
+        )
+
+    def test_same_number_alone_is_not_an_equivalent_fact(self):
+        import knowledge_dedup as d
+
+        a = self.note("price", "cost per request", value="2")
+        b = self.note("budget", "maximum concurrent requests", value="2")
+        self.assertEqual(d.resolve_candidate(self.db, b, [a])["action"], "ADD")
+
+    def test_conflict_after_second_review_does_not_rewrite_earlier_status(self):
+        import knowledge_dedup as d
+
+        a, b = self.claim("a", "120s"), self.claim("b", "180s")
+        d.resolve_candidate(self.db, a, [], now="2026-12-01")
+        d.resolve_candidate(self.db, b, [a], now="2026-12-10")
+
+        def status(known):
+            return [
+                r["status"]
+                for r in d.query_assertions(self.db, scope="alpha", known_at=known, effective_at="2026-12-12")
+            ]
+
+        self.assertEqual(status("2026-12-08"), ["ACTIVE"])
+        self.assertEqual(status("2026-12-11"), ["DISPUTED", "DISPUTED"])

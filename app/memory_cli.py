@@ -7,6 +7,26 @@ import sys
 import os
 import subprocess
 
+
+def _native_path(value):
+    """Normalize only unambiguous Windows drive spellings from a native hook."""
+    if os.name != 'nt' or not isinstance(value, str):
+        return value
+    path = value.replace('/', '\\')
+    if path.startswith('\\\\?\\'):
+        drive = path[4:]
+        if (len(drive) < 3 or not drive[0].isascii() or not drive[0].isalpha()
+                or drive[1:3] != ':\\' or any(part.endswith((' ', '.')) or ':' in part
+                                               for part in drive[3:].split('\\'))):
+            return None
+        path = drive
+    # The workspace scope matcher is hierarchical. Never let a lexical
+    # prefix before a parent step choose another project's evidence.
+    if path.startswith('\\\\.\\') or '..' in path.split('\\'):
+        return None
+    return path
+
+
 def _run_hook(home, deadline, kind='codex'):
     # The caller owns stdout and the acknowledgement. The preparation process
     # may block on stdin, SQLite, local inference, or an unavailable listener.
@@ -48,7 +68,63 @@ def _run_hook(home, deadline, kind='codex'):
             process.stdout.close()
 
 
+def _project_cli(argv):
+    from memory_runtime import MemoryRuntime
+    import project_lifecycle as projects
+    from knowledge_dedup import scan_duplicates
+
+    parser=argparse.ArgumentParser()
+    parser.add_argument('--home',default=str(Path.home()/'.codex/services/engineering-memory'))
+    commands=parser.add_subparsers(dest='action',required=True)
+    transitions={'project-complete':projects.complete_project,'project-retire':projects.retire_project,
+                 'project-reopen':projects.reopen_project}
+    for name in (*transitions,'project-status','project-triage','project-archive','project-quarantine',
+                 'project-reconcile','project-restore','project-purge','dedup-scan'):
+        cmd=commands.add_parser(name)
+        cmd.add_argument('--home',default=argparse.SUPPRESS)
+        if name not in ('project-reconcile','project-restore','project-purge'):
+            cmd.add_argument('--scope',required=name not in ('project-status','dedup-scan'))
+        if name in transitions or name=='project-quarantine':
+            cmd.add_argument('--expected-revision',type=int)
+        if name in transitions:cmd.add_argument('--reason',required=True)
+        if name=='project-quarantine':
+            cmd.add_argument('--grace-days',type=int,default=30)
+            cmd.add_argument('--dry-run',action='store_true')
+        if name=='project-restore':cmd.add_argument('identifier')
+    args=parser.parse_args(argv)
+    home=Path(args.home)
+    config=json.loads((home/'config.json').read_text(encoding='utf8'))
+    memory=MemoryRuntime(config['vault'],home/'state.sqlite',use_models=False)
+    try:
+        action=args.action
+        scope=memory.resolve_scope(getattr(args,'scope',None))
+        if action in transitions:
+            result=transitions[action](memory.db,scope,reason=args.reason,expected_revision=args.expected_revision)
+            if result['state'] in projects.COLD:
+                result['counts']=projects.triage_project(memory,scope)['counts']
+        elif action=='project-status':result=projects.project_status(memory.db,scope)
+        elif action=='project-triage':result=projects.triage_project(memory,scope)
+        elif action=='project-reconcile':result=projects.reconcile_projects(memory)
+        elif action=='project-archive':result=projects.archive_project_history(memory,scope)
+        elif action=='project-quarantine':
+            result=projects.quarantine_eligible(memory,scope,grace_days=args.grace_days,
+                dry_run=args.dry_run,expected_revision=args.expected_revision)
+        elif action=='project-restore':result=projects.restore_quarantined(memory,args.identifier)
+        elif action=='project-purge':result=projects.purge_expired(memory)
+        else:result=scan_duplicates(memory,scope=scope)
+        print(json.dumps(result,ensure_ascii=False))
+    finally:memory.close()
+
+
 def main():
+    if len(sys.argv)>1 and (sys.argv[1].startswith('project-') or sys.argv[1]=='dedup-scan'):
+        return _project_cli(sys.argv[1:])
+    if sys.argv[1:2]==["context-index"]:
+        from knowledge_index import cli
+        return cli(sys.argv[2:])
+    if sys.argv[1:2] in (["context-report"],["context-feedback"]):
+        from knowledge_feedback import cli
+        return cli(sys.argv[1:])
     if sys.argv[1:2] == ['study-example']:
         from org_study_example import cli
         raise SystemExit(cli(sys.argv[2:]))
@@ -82,16 +158,48 @@ def main():
     parser.add_argument('--active-session',action='append',default=[])
     parser.add_argument('--prepare-until',type=float,help=argparse.SUPPRESS)
     args=parser.parse_args()
+    if args.action=='hook':
+        # The launcher, child and native host all exchange UTF-8 JSON even
+        # when the Windows pipe defaults to the user's legacy code page.
+        for stream in (sys.stdin, sys.stdout):
+            if hasattr(stream, 'reconfigure'):
+                stream.reconfigure(encoding='utf-8', errors='strict')
     if args.action=='hook' and args.prepare_until is None:
         prepared=_run_hook(args.home,deadline,args.kind or 'codex')
         print(json.dumps(prepared['output'],ensure_ascii=False),flush=True)
         if prepared['receipt']:
             from resource_client import RemoteRuntime
-            RemoteRuntime(args.home).acknowledge_optional_hook(prepared['receipt'])
+            RemoteRuntime(args.home).acknowledge_optional_hook(prepared['receipt'],deadline=deadline)
         return
     if args.action=='hook' and os.environ.get('ENGINEERING_HOOK_JOB'):
         from resource_limits import join_worker_budget
         join_worker_budget(os.environ['ENGINEERING_HOOK_JOB'])
+    if args.action=='hook':
+        payload=json.load(sys.stdin)
+        payload.pop("_context_hint",None)
+        for field in ('cwd', 'transcript_path'):
+            if field in payload:
+                value = _native_path(payload[field])
+                if value is None and field == 'cwd':
+                    print(json.dumps({"output": {}, "receipt": None}), flush=True)
+                    return
+                if value is not None:
+                    payload[field] = value
+        if payload.get("hook_event_name")=="SessionStart":
+            import sqlite3
+            from native_event_stream import begin_hook_window
+            try:
+                begin_hook_window(args.home,args.kind or "codex",payload)
+            except (OSError,sqlite3.Error):
+                # Optional memory never blocks startup. The transcript can still
+                # establish a generation if the listener was busy here.
+                pass
+            print(json.dumps({"output":{},"receipt":None}),flush=True)
+            return
+        from knowledge_events import TOOL_EVENTS,request
+        if payload.get("hook_event_name") in TOOL_EVENTS and not request(payload)[0]:
+            print(json.dumps({"output":{},"receipt":None}),flush=True)
+            return
     from memory_runtime import runtime_from_config
     from canonical import canonical_path
     home=Path(args.home);config=json.loads((home/'config.json').read_text(encoding='utf-8'))
@@ -161,7 +269,6 @@ def main():
     memory=runtime_from_config(config,home)
     try:
         if args.action=='hook':
-            payload=json.load(sys.stdin)
             if os.environ.get("BRIDGE_ORG_DB") and payload.get("hook_event_name") in ("Stop","TaskCompleted"):
                 from org_mcp import Task
                 Task().complete(payload)

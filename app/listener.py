@@ -173,6 +173,7 @@ class Store:
         self.db.executescript(stream_cursor.SCHEMA)
         from capture_batches import SCHEMA as BATCH_SCHEMA
         self.db.executescript(BATCH_SCHEMA)
+        self.db.execute('CREATE TABLE IF NOT EXISTS memory_turn_feedback(job TEXT PRIMARY KEY, client TEXT, session TEXT, at REAL, queued REAL)')
 
     @staticmethod
     def event_workspace(value):
@@ -238,6 +239,9 @@ class Store:
         state='queued' if learning['_origin']['eligible_for_learning'] and meaningful(learning['user'],learning['final']) else 'filtered'
         admitted=admit_event(self.db,event,c,key,legacy_ids=(legacy_id,),state=state,available=time.time()+30,normalize_workspace=self.event_workspace)
         if admitted['outcome'] in {'inserted','duplicate'} and learning['_origin']['eligible_for_learning']:
+            if not history and admitted["outcome"]=="inserted":
+                from knowledge_feedback import stage_turn
+                stage_turn(self.db,admitted["job_id"],kind,context.get("session"),learning)
             from task_experience import retain_turn
             retain_turn(self.db,kind,context.get('session'),event['id'],learning)
             if kind=='claude' and record.get('type')=='assistant':
@@ -711,6 +715,8 @@ class Service:
         self.observer=Observer()
         self.catalog=self.memory if isinstance(self.memory,MemoryRuntime) else MemoryRuntime(
             self.config['vault'],self.home/'state.sqlite',use_models=False,catalog_events=True)
+        from knowledge_signals import configure
+        configure(self.catalog,self.config)
         roots=sorted({root for _,root in self.roots()}|{self.catalog.vault},key=lambda p:len(p.parts))
         watched=[]
         for root in roots:
@@ -729,12 +735,20 @@ class Service:
             logging.info('Operational recovery: %s',recover(self.store))
             self.observer.start();observer_started=True
             self.catalog.catalog_reconcile()
+            # Warm only local, read-only resources on the owner. The first
+            # foreground deadline must not pay for FTS migration or tokenization.
+            self.catalog.catalog._index_pending()
+            if self.catalog.knowledge_config.get("tokenizer"):
+                from knowledge_packet import estimate
+                estimate("knowledge",self.catalog.knowledge_config["tokenizer"])
             if self._stop_requested():return
             self.catalog._catalog_events=True
             # Foreground reads/writes must not wait for transcript reconciliation.
             if self.config.get('resource_manager',{}).get('enabled'):
                 from resource_broker import ResourceBroker
                 broker=ResourceBroker(self.home,self.config,worker_env={'ENGINEERING_MEMORY_CATALOG_EVENTS':'1'})
+                broker.attach_context(self.catalog)
+                self.store.context_idle=broker.context_idle
                 broker.start()
             logging.info('Memory access ready; reconciling transcript sources')
             on_ready=getattr(self,'_on_memory_ready',None)
@@ -757,6 +771,7 @@ class Service:
                     WHERE c.state='batch_budget_pending' ORDER BY c.updated"""):
                 self._stream_progress(path,kind,True,True)
             next_scan=time.monotonic()
+            next_topics=0.0
             logging.info('Listener started')
             # Finish the current operation, then hand off before admitting more
             # work. The stop marker can arrive during any wait or reconciliation.
@@ -766,6 +781,7 @@ class Service:
                 if not self.observer.is_alive() or any(not emitter.is_alive() for emitter in self.observer.emitters):
                     with self.lock:self.catalog_gap=True
                 self.flush_events()
+                if broker:broker.flush_context()
                 if self._stop_requested():break
                 self.store.drain_deliveries(limit=4)
                 if self._stop_requested():break
@@ -791,6 +807,15 @@ class Service:
                     except Exception:
                         logging.exception('Knowledge lifecycle reconciliation deferred; sources retained')
                     if self._stop_requested():break
+                    try:
+                        import project_lifecycle
+                        # Broker mode keeps the local SQLite owner on self.catalog.
+                        result=project_lifecycle.reconcile_projects(self.catalog)
+                        if self._stop_requested():break
+                        atomic_json(self.home/'project-lifecycle.json',result)
+                    except Exception:
+                        logging.exception('Project reconciliation deferred')
+                    if self._stop_requested():break
                     if self.config.get('checkpoint_lifecycle_enabled'):
                         try:
                             from checkpoint_lifecycle import from_config
@@ -800,6 +825,23 @@ class Service:
                             logging.exception('Checkpoint maintenance deferred; originals retained')
                 if self._stop_requested():break
                 self._continue_stream()
+                if self._stop_requested():break
+                if self.config.get('memory_models',True) and time.monotonic()>=next_topics:
+                    try:
+                        with self.catalog.lock:
+                            self.catalog.catalog._index_pending()
+                            model=self.config.get("memory_embedding_model")
+                            pending=self.catalog.db.execute('''SELECT 1 FROM memory_topic_queue
+                                UNION ALL SELECT 1 FROM memory_topic_dirty
+                                UNION ALL SELECT 1 WHERE ? IS NOT NULL AND NOT EXISTS
+                                (SELECT 1 FROM memory_topic_model WHERE model=?) LIMIT 1''',
+                                (model,model)).fetchone()
+                        if pending and (not broker or not (broker.active_method or broker.foreground_waiters)):
+                            self.memory.refresh_topics(12)
+                        next_topics=time.monotonic()+(2 if pending else 15)
+                    except Exception:
+                        next_topics=time.monotonic()+60
+                        logging.exception('Deferred topic maintenance; original sources retained')
                 if self._stop_requested():break
                 self.process_one()
                 if self._stop_requested():break

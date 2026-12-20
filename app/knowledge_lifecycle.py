@@ -6,7 +6,7 @@ import re
 import unicodedata
 from hashlib import sha256
 
-from admission import POLICY
+from admission import POLICY, canonical_scope, current_content
 WITHHELD = {'obsolete','superseded','revoked','rejected','expired','review_due','disputed','needs_review','reference',
             'draft','proposed','reverted','withdrawn','cancelled','deprecated','unknown','experimental','open','pending'}
 ACCEPTED = {'accepted','verified','active','confirmed'}
@@ -36,14 +36,38 @@ def recorded_at(meta):
     return stamp.astimezone(timezone.utc) if stamp.tzinfo is not None else None
 
 
+APPLICABILITY_QUALIFIERS=('applicability','version','conditions','exceptions')
+TEMPORAL_BOUNDS=('valid_from','valid_until','valid_to')
+QUALIFIERS=APPLICABILITY_QUALIFIERS+TEMPORAL_BOUNDS
+
+
+def applicability(meta):
+    return json.dumps([meta.get(k) for k in APPLICABILITY_QUALIFIERS],ensure_ascii=False,sort_keys=True,default=str)
+
+
+def intervals_overlap(meta_a,meta_b):
+    def bounds(m):
+        return instant(m.get('valid_from')),instant(m.get('valid_until') or m.get('valid_to'))
+    a,b=bounds(meta_a)
+    c,d=bounds(meta_b)
+    return all(x is None or y is None or x<y for x,y in ((a,b),(c,d),(a,d),(c,b)))
+
+
+def document_hash(note):
+    from admission import document
+    return sha256(document(note).encode('utf8')).hexdigest()
+
+
 def applicable(meta):
-    return json.dumps([meta.get('applicability'),meta.get('version')],ensure_ascii=False,sort_keys=True,default=str)
+    return json.dumps([meta.get(k) for k in QUALIFIERS],ensure_ascii=False,sort_keys=True,default=str)
 
 def duplicate_identity(n):
-    from admission import current_content
     body=' '.join(re.sub(r'^#\s+[^\n]*(?:\n|$)','',current_content(n)).split())
     if not body:return None
-    return (key(n['scope']),applicable(n['meta']),key(n['meta'].get('type')),sha256(body.encode('utf-8')).hexdigest())
+    meta={**n['meta'],**n.get('_effective_meta',{})}
+    concept=json.dumps([meta.get(k) for k in ('subject','predicate','value','fact_key')],
+                       ensure_ascii=False,sort_keys=True,default=str)
+    return (key(n['scope']),applicable(meta),key(meta.get('type')),concept,sha256(body.encode('utf-8')).hexdigest())
 
 def trust(n):
     meta={**n['meta'],**n.get('_effective_meta',{})}
@@ -81,7 +105,7 @@ def temporal(meta, now=None):
     kind=KIND_ALIASES.get(kind,kind)
     result={'state':'current','usable_as_current':True,'review_after':None,'freshness':'unknown'}
     try:
-        start=instant(meta.get('valid_from'));end=instant(meta.get('valid_until'))
+        start=instant(meta.get('valid_from'));end=instant(meta.get('valid_until') or meta.get('valid_to'))
         review=instant(meta.get('review_after'))
         if start and end and start>=end:raise ValueError('Empty validity interval')
         recorded=recorded_at(meta)
@@ -106,7 +130,7 @@ def temporal(meta, now=None):
     return result
 
 
-def build_view(notes, now=None, deduplicate=True):
+def build_view(notes, now=None, deduplicate=True, project_states=None, tombstones=None):
     """Exact content consolidation and explicitly keyed conflicts; never guess semantics."""
     from checkpoint_lifecycle import is_history
     view={n['path']:{**temporal({**n['meta'],**n.get('_effective_meta',{})},now),'source':n['permalink'],
@@ -118,7 +142,6 @@ def build_view(notes, now=None, deduplicate=True):
         if is_history(n['meta']):view[n['path']].update(state='history',usable_as_current=False)
         admission=n.get('_admission',{})
         view[n['path']].update(admission=admission,scope=n['scope'])
-        from admission import current_content
         if admission.get('decision')=='accepted' and not current_content(n):
             view[n['path']].update(state='invalid_projection',usable_as_current=False)
         if admission.get('decision')!='accepted' and (view[n['path']]['usable_as_current'] or view[n['path']]['state'] in {'unknown','unknown_status'}):
@@ -134,6 +157,16 @@ def build_view(notes, now=None, deduplicate=True):
                 reason='Session state is a historical snapshot; use an exact checkpoint to resume.')
         if n['meta'].get('type') in {'task','task_record','worklog','progress','todo'}:
             view[n['path']].update(state='task_record',usable_as_current=False,reason='Task state is not a reusable knowledge assertion.')
+        state=(project_states or {}).get(canonical_scope(n['scope']),n.get('_project_state'))
+        blocked=n.get('_assertion_state')
+        if blocked:
+            view[n['path']].update(state=blocked,usable_as_current=False)
+        if state in ('completed','retired') and canonical_scope(n['scope'])!='global':
+            view[n['path']].update(state='project_'+state,usable_as_current=False)
+        if n.get('_retention_state'):
+            view[n['path']].update(state=n['_retention_state'],usable_as_current=False)
+        if tombstones and (n['permalink'],n.get('document_hash') or document_hash(n)) in tombstones:
+            view[n['path']].update(state='tombstoned',usable_as_current=False)
     # Keep the original admission decision when withdrawing a replacement edge.
     # Recomputing only temporal metadata would accidentally revive unreviewed data.
     base_view={p:dict(v) for p,v in view.items()}
@@ -167,11 +200,11 @@ def build_view(notes, now=None, deduplicate=True):
         for source,targets in edges.items():
             if source in excluded:continue
             for target in targets:
-                if target not in excluded:view[target].update(state='superseded',usable_as_current=False,replaced_by=by_path[source]['permalink'])
+                if target not in excluded and base_view[target]['usable_as_current']:view[target].update(state='superseded',usable_as_current=False,replaced_by=by_path[source]['permalink'])
         groups={}
         for n in notes:
             if not view[n['path']]['usable_as_current']:continue
-            meta=n['meta'];fact=meta.get('fact_key');claims=[]
+            meta={**n['meta'],**n.get('_effective_meta',{})};fact=meta.get('fact_key');claims=[]
             if not fact and meta.get('subject') and meta.get('predicate'):fact=[key(meta['subject']),key(meta['predicate'])]
             if fact and meta.get('value') is not None:claims.append((fact,meta['value']))
             proof=n.get('_admission',{}).get('evidence',{})
@@ -180,13 +213,21 @@ def build_view(notes, now=None, deduplicate=True):
                     if all(isinstance(claim.get(k),str) and claim[k] for k in ('subject','predicate','value')):
                         claims.append(([key(claim['subject']),key(claim['predicate'])],claim['value']))
             for fact,value in claims:
-                identity=(key(n['scope']),applicable(meta),json.dumps(fact,ensure_ascii=False,sort_keys=True))
-                groups.setdefault(identity,[]).append((n,value))
+                identity=(canonical_scope(n['scope']),applicability(meta),json.dumps(fact,ensure_ascii=False,sort_keys=True))
+                from knowledge_dedup import normalize_typed_value, extract_polarity
+                text=str(value)
+                if meta.get('value') is not None:text+=' '+current_content(n)
+                typed=('version',str(value)) if key(meta.get('predicate'))=='version' else normalize_typed_value(value)
+                signature=(typed,extract_polarity(text))
+                groups.setdefault(identity,[]).append((n,signature,meta))
         found=set()
         for group in groups.values():
-            if len({key(value) for _,value in group})>1:
-                for n,_ in group:
-                    found.add(n['path']);conflicts[n['path']]=list(dict.fromkeys(x['permalink'] for x,_ in group if x['path']!=n['path']))
+            if len({value for _,value,_ in group})<2:continue
+            for n,value,meta in group:
+                others=[x['permalink'] for x,v,m in group if v!=value and intervals_overlap(meta,m)]
+                if others:
+                    found.add(n['path'])
+                    conflicts[n['path']]=list(dict.fromkeys(others))
         if not found-excluded:break
         excluded.update(found)
     duplicates={}
