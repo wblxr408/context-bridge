@@ -214,4 +214,4 @@ accept_*.py           真实客户端业务验收入口
 - [增强记忆契约](engineering-memory/references/enhanced-memory.md)
 - [第三方声明](THIRD_PARTY_NOTICES.md)
 
-仓库保留 vendored watchdog 的原许可和版权文件。项目整体的开源许可尚未指定。
+仓库保留 vendored watchdog 的原许可和版权文件。wblxr408 有权授权的原创部分采用 [MITNC-1.0](LICENSE)。
