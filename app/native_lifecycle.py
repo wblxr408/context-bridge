@@ -11,6 +11,7 @@ from session_scope import (
     note_in_scope,
     out_of_scope_payload,
     record_scope_audit,
+    scope_within,
     utc_now,
 )
 
@@ -1148,21 +1149,33 @@ class NativeLifecycle:
                     grant_id = None
                     if bound_scope is not None:
                         if pre_decision is not None and pre_audited:
-                            # Re-verify against resolved post-read scope without duplicating audit logs.
-                            recheck = gate.evaluate_note('bm_read', note_scope, identifier=str(identifier), audit=False)
-                            if not recheck.allowed:
-                                gate.evaluate_note('bm_read', note_scope, identifier=str(identifier), audit=True)
-                                message['result'] = mcp_error(
-                                    out_of_scope_payload(
-                                        bound_scope=recheck.bound_scope,
-                                        tool_name='bm_read',
-                                        requested_identifier=str(read_id),
-                                        scope_filtered=1,
-                                        reason=recheck.reason,
-                                    )
+                            # Re-verify against resolved post-read scope without duplicating
+                            # audit logs or double-consuming a grant_mode='once' grant.
+                            resolved_post = canonicalize_scope(self.memory.resolve_scope(note_scope)) if note_scope else 'unknown'
+                            authorized_by_pre = note_in_scope(resolved_post, bound_scope) or (
+                                pre_decision.grant_id is not None
+                                and resolved_post not in (None, 'unknown')
+                                and scope_within(
+                                    resolved_post,
+                                    pre_decision.grant_target_scope or pre_decision.effective_scope,
                                 )
-                                return message
-                            decision = pre_decision
+                            )
+                            if not authorized_by_pre:
+                                recheck = gate.evaluate_note('bm_read', note_scope, identifier=str(identifier), audit=True)
+                                if not recheck.allowed:
+                                    message['result'] = mcp_error(
+                                        out_of_scope_payload(
+                                            bound_scope=recheck.bound_scope,
+                                            tool_name='bm_read',
+                                            requested_identifier=str(read_id),
+                                            scope_filtered=1,
+                                            reason=recheck.reason,
+                                        )
+                                    )
+                                    return message
+                                decision = recheck
+                            else:
+                                decision = pre_decision
                         else:
                             decision = gate.evaluate_note('bm_read', note_scope, identifier=str(identifier), audit=True)
                             if not decision.allowed:

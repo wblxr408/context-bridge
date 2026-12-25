@@ -18,15 +18,36 @@ from datetime import datetime, timedelta, timezone
 import os
 import secrets
 import sqlite3
+from typing import Literal
 from urllib.parse import unquote, urlsplit
 
 from admission import canonical_scope
 
 A2ABREAK_BASELINE_VERSION = "2.0"
 MAX_GRANT_DURATION_MINUTES = 1440  # Bounded at most 24 hours per grant.
+GrantMode = Literal["once", "multi"]
+VALID_GRANT_MODES = frozenset({"once", "multi"})
 FORBIDDEN_GRANT_ISSUERS = frozenset(
     {"agent", "mcp", "tool", "llm", "assistant", "model", "bot", "auto", "system"}
 )
+
+
+@dataclass(frozen=True)
+class ScopeGrant:
+    grant_id: str
+    session_id: str | None
+    bound_scope: str | None
+    target_scope: str
+    issued_by: str
+    reason: str
+    issued_at: str
+    expires_at: str
+    revoked_at: str | None = None
+    grant_mode: GrantMode = "once"
+    uses_remaining: int | None = 1
+    used_count: int = 0
+    last_used_at: str | None = None
+
 
 SCOPE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS scope_grants (
@@ -38,7 +59,11 @@ CREATE TABLE IF NOT EXISTS scope_grants (
     reason TEXT NOT NULL,
     issued_at TEXT NOT NULL,
     expires_at TEXT NOT NULL,
-    revoked_at TEXT
+    revoked_at TEXT,
+    grant_mode TEXT NOT NULL DEFAULT 'once' CHECK(grant_mode IN ('once', 'multi')),
+    uses_remaining INTEGER,
+    used_count INTEGER NOT NULL DEFAULT 0,
+    last_used_at TEXT
 );
 CREATE INDEX IF NOT EXISTS scope_grants_target ON scope_grants(target_scope, expires_at);
 CREATE INDEX IF NOT EXISTS scope_grants_session ON scope_grants(session_id, expires_at);
@@ -54,6 +79,8 @@ CREATE TABLE IF NOT EXISTS scope_audit_log (
     resolved_target_scope TEXT,
     decision TEXT NOT NULL CHECK(decision IN ('denied', 'allowed_via_grant')),
     grant_id TEXT,
+    grant_mode TEXT,
+    remaining_uses INTEGER,
     reason TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS scope_audit_time ON scope_audit_log(timestamp, id);
@@ -73,8 +100,24 @@ END;
 
 
 def ensure_scope_schema(db: sqlite3.Connection) -> None:
-    """Create scope grant and append-only audit tables/triggers if absent."""
+    """Create scope grant and append-only audit tables/triggers and migrate legacy DBs."""
     db.executescript(SCOPE_SCHEMA)
+    grant_cols = {row[1] for row in db.execute("PRAGMA table_info(scope_grants)").fetchall()}
+    # Legacy Batch-1 rows predate grant_mode and had time-limited multi-use semantics.
+    if "grant_mode" not in grant_cols:
+        db.execute("ALTER TABLE scope_grants ADD COLUMN grant_mode TEXT NOT NULL DEFAULT 'multi'")
+    if "uses_remaining" not in grant_cols:
+        db.execute("ALTER TABLE scope_grants ADD COLUMN uses_remaining INTEGER")
+    if "used_count" not in grant_cols:
+        db.execute("ALTER TABLE scope_grants ADD COLUMN used_count INTEGER NOT NULL DEFAULT 0")
+    if "last_used_at" not in grant_cols:
+        db.execute("ALTER TABLE scope_grants ADD COLUMN last_used_at TEXT")
+
+    audit_cols = {row[1] for row in db.execute("PRAGMA table_info(scope_audit_log)").fetchall()}
+    if "grant_mode" not in audit_cols:
+        db.execute("ALTER TABLE scope_audit_log ADD COLUMN grant_mode TEXT")
+    if "remaining_uses" not in audit_cols:
+        db.execute("ALTER TABLE scope_audit_log ADD COLUMN remaining_uses INTEGER")
 
 
 def utc_now(clock=None) -> datetime:
@@ -255,10 +298,17 @@ def issue_scope_grant(
     reason: str = "",
     session_id: str | None = None,
     bound_scope: str | None = None,
+    grant_mode: GrantMode = "once",
     now: datetime | None = None,
 ) -> dict:
-    """Issue a bounded time-limited cross-scope read grant (human/CLI only)."""
+    """Issue a bounded time-limited cross-scope read grant (human/CLI only).
+
+    `grant_mode` defaults to `'once'` (single-use cross-scope crossing) unless
+    the user explicitly specifies `'multi'` (persistent until expiry/revocation).
+    """
     ensure_scope_schema(db)
+    if grant_mode not in VALID_GRANT_MODES:
+        raise ValueError("grant_mode must be 'once' or 'multi'")
     if not isinstance(issued_by, str) or not issued_by.strip():
         raise ValueError("issued_by must be a nonempty human issuer identifier")
     issuer_clean = issued_by.strip()
@@ -298,12 +348,25 @@ def issue_scope_grant(
     grant_id = "grant_" + secrets.token_hex(12)
     issued_iso = iso_utc(current)
     expires_iso = iso_utc(expiry)
+    uses_remaining = 1 if grant_mode == "once" else None
     with db:
         db.execute(
             """INSERT INTO scope_grants(
-                grant_id, session_id, bound_scope, target_scope, issued_by, reason, issued_at, expires_at, revoked_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)""",
-            (grant_id, session_id, bound, target, issuer_clean, reason.strip(), issued_iso, expires_iso),
+                grant_id, session_id, bound_scope, target_scope, issued_by, reason,
+                issued_at, expires_at, revoked_at, grant_mode, uses_remaining, used_count, last_used_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, 0, NULL)""",
+            (
+                grant_id,
+                session_id,
+                bound,
+                target,
+                issuer_clean,
+                reason.strip(),
+                issued_iso,
+                expires_iso,
+                grant_mode,
+                uses_remaining,
+            ),
         )
     return {
         "grant_id": grant_id,
@@ -315,6 +378,10 @@ def issue_scope_grant(
         "issued_at": issued_iso,
         "expires_at": expires_iso,
         "revoked_at": None,
+        "grant_mode": grant_mode,
+        "uses_remaining": uses_remaining,
+        "used_count": 0,
+        "last_used_at": None,
     }
 
 
@@ -331,7 +398,17 @@ def revoke_scope_grant(
     return {"grant_id": grant_id, "revoked": bool(changed), "revoked_at": revoked_iso if changed else None}
 
 
+_GRANT_SELECT = """SELECT grant_id, session_id, bound_scope, target_scope, issued_by, reason,
+                          issued_at, expires_at, revoked_at, grant_mode, uses_remaining,
+                          used_count, last_used_at
+                   FROM scope_grants"""
+
+
 def _row_to_grant(row) -> dict:
+    mode = row[9] if len(row) > 9 and row[9] in VALID_GRANT_MODES else "multi"
+    uses_rem = row[10] if len(row) > 10 else None
+    used_cnt = int(row[11]) if len(row) > 11 and row[11] is not None else 0
+    last_used = row[12] if len(row) > 12 else None
     return {
         "grant_id": row[0],
         "session_id": row[1],
@@ -342,7 +419,17 @@ def _row_to_grant(row) -> dict:
         "issued_at": row[6],
         "expires_at": row[7],
         "revoked_at": row[8],
+        "grant_mode": mode,
+        "uses_remaining": uses_rem,
+        "used_count": used_cnt,
+        "last_used_at": last_used,
     }
+
+
+def _grant_is_exhausted(grant: dict) -> bool:
+    return grant["grant_mode"] == "once" and (
+        grant["uses_remaining"] is None or int(grant["uses_remaining"]) <= 0
+    )
 
 
 def list_scope_grants(
@@ -356,20 +443,22 @@ def list_scope_grants(
     current = utc_now() if now is None else (
         now.replace(tzinfo=timezone.utc) if now.tzinfo is None else now.astimezone(timezone.utc)
     )
-    rows = db.execute(
-        """SELECT grant_id, session_id, bound_scope, target_scope, issued_by, reason,
-                  issued_at, expires_at, revoked_at
-           FROM scope_grants ORDER BY issued_at DESC, grant_id DESC"""
-    ).fetchall()
+    rows = db.execute(f"{_GRANT_SELECT} ORDER BY issued_at DESC, grant_id DESC").fetchall()
     grants = []
     for row in rows:
         item = _row_to_grant(row)
         if session_id is not None and item["session_id"] not in (None, session_id):
             continue
-        is_active = item["revoked_at"] is None and parse_iso_utc(item["expires_at"]) > current
+        exhausted = _grant_is_exhausted(item)
+        is_active = (
+            item["revoked_at"] is None
+            and parse_iso_utc(item["expires_at"]) > current
+            and not exhausted
+        )
         if active_only and not is_active:
             continue
         item["active"] = is_active
+        item["exhausted"] = exhausted
         grants.append(item)
     return grants
 
@@ -382,7 +471,7 @@ def find_active_grant(
     bound_scope: str | None = None,
     now: datetime | None = None,
 ) -> dict | None:
-    """Find a valid, non-expired, non-revoked grant covering `target_scope`."""
+    """Find a valid, non-expired, non-revoked, non-exhausted grant covering `target_scope`."""
     ensure_scope_schema(db)
     target = canonicalize_scope(target_scope)
     if not target or target == "unknown":
@@ -392,10 +481,7 @@ def find_active_grant(
         now.replace(tzinfo=timezone.utc) if now.tzinfo is None else now.astimezone(timezone.utc)
     )
     rows = db.execute(
-        """SELECT grant_id, session_id, bound_scope, target_scope, issued_by, reason,
-                  issued_at, expires_at, revoked_at
-           FROM scope_grants WHERE revoked_at IS NULL
-           ORDER BY expires_at DESC, grant_id DESC"""
+        f"{_GRANT_SELECT} WHERE revoked_at IS NULL ORDER BY expires_at DESC, grant_id DESC"
     ).fetchall()
     for row in rows:
         grant = _row_to_grant(row)
@@ -405,7 +491,117 @@ def find_active_grant(
             continue
         if parse_iso_utc(grant["expires_at"]) <= current:
             continue
+        if _grant_is_exhausted(grant):
+            continue
         if scope_within(target, grant["target_scope"]):
+            return grant
+    return None
+
+
+def consume_scope_grant(
+    db: sqlite3.Connection,
+    target_scope: str,
+    *,
+    session_id: str | None = None,
+    bound_scope: str | None = None,
+    now: datetime | None = None,
+) -> dict | None:
+    """Atomically acquire and (for `once` grants) consume one authorized cross-scope use.
+
+    For `grant_mode == 'once'`, uses an atomic conditional SQLite UPDATE
+    (`uses_remaining > 0`) so concurrent callers can never consume the same
+    single-use grant more than once (A2AB-08).
+    """
+    ensure_scope_schema(db)
+    target = canonicalize_scope(target_scope)
+    if not target or target == "unknown":
+        return None
+    bound = canonicalize_scope(bound_scope) if bound_scope is not None else None
+    current = utc_now() if now is None else (
+        now.replace(tzinfo=timezone.utc) if now.tzinfo is None else now.astimezone(timezone.utc)
+    )
+    stamp = iso_utc(current)
+    with db:
+        rows = db.execute(
+            f"{_GRANT_SELECT} WHERE revoked_at IS NULL ORDER BY expires_at DESC, grant_id DESC"
+        ).fetchall()
+        for row in rows:
+            grant = _row_to_grant(row)
+            if grant["session_id"] is not None and grant["session_id"] != session_id:
+                continue
+            if grant["bound_scope"] is not None and grant["bound_scope"] != bound:
+                continue
+            if parse_iso_utc(grant["expires_at"]) <= current:
+                continue
+            if _grant_is_exhausted(grant):
+                continue
+            if not scope_within(target, grant["target_scope"]):
+                continue
+            if grant["grant_mode"] == "once":
+                updated = db.execute(
+                    """UPDATE scope_grants
+                       SET uses_remaining = uses_remaining - 1,
+                           used_count = used_count + 1,
+                           last_used_at = ?
+                       WHERE grant_id = ?
+                         AND revoked_at IS NULL
+                         AND grant_mode = 'once'
+                         AND uses_remaining > 0""",
+                    (stamp, grant["grant_id"]),
+                ).rowcount
+                if updated == 1:
+                    grant["uses_remaining"] = int(grant["uses_remaining"]) - 1
+                    grant["used_count"] = int(grant["used_count"]) + 1
+                    grant["last_used_at"] = stamp
+                    return grant
+                continue
+            updated = db.execute(
+                """UPDATE scope_grants
+                   SET used_count = used_count + 1,
+                       last_used_at = ?
+                   WHERE grant_id = ?
+                     AND revoked_at IS NULL
+                     AND grant_mode = 'multi'""",
+                (stamp, grant["grant_id"]),
+            ).rowcount
+            if updated == 1:
+                grant["used_count"] = int(grant["used_count"]) + 1
+                grant["last_used_at"] = stamp
+                return grant
+    return None
+
+
+def find_exhausted_grant(
+    db: sqlite3.Connection,
+    target_scope: str,
+    *,
+    session_id: str | None = None,
+    bound_scope: str | None = None,
+    now: datetime | None = None,
+) -> dict | None:
+    """Return a matching non-revoked, non-expired `once` grant whose single use was already consumed."""
+    ensure_scope_schema(db)
+    target = canonicalize_scope(target_scope)
+    if not target or target == "unknown":
+        return None
+    bound = canonicalize_scope(bound_scope) if bound_scope is not None else None
+    current = utc_now() if now is None else (
+        now.replace(tzinfo=timezone.utc) if now.tzinfo is None else now.astimezone(timezone.utc)
+    )
+    rows = db.execute(
+        f"{_GRANT_SELECT} WHERE revoked_at IS NULL AND grant_mode = 'once' ORDER BY issued_at DESC, grant_id DESC"
+    ).fetchall()
+    for row in rows:
+        grant = _row_to_grant(row)
+        if grant["session_id"] is not None and grant["session_id"] != session_id:
+            continue
+        if grant["bound_scope"] is not None and grant["bound_scope"] != bound:
+            continue
+        if parse_iso_utc(grant["expires_at"]) <= current:
+            continue
+        if not scope_within(target, grant["target_scope"]):
+            continue
+        if _grant_is_exhausted(grant):
             return grant
     return None
 
@@ -427,11 +623,7 @@ def find_expired_grant(
     current = utc_now() if now is None else (
         now.replace(tzinfo=timezone.utc) if now.tzinfo is None else now.astimezone(timezone.utc)
     )
-    rows = db.execute(
-        """SELECT grant_id, session_id, bound_scope, target_scope, issued_by, reason,
-                  issued_at, expires_at, revoked_at
-           FROM scope_grants ORDER BY expires_at DESC, grant_id DESC"""
-    ).fetchall()
+    rows = db.execute(f"{_GRANT_SELECT} ORDER BY expires_at DESC, grant_id DESC").fetchall()
     for row in rows:
         grant = _row_to_grant(row)
         if grant["session_id"] is not None and grant["session_id"] != session_id:
@@ -457,6 +649,8 @@ def record_scope_audit(
     requested_identifier: str | None = None,
     resolved_target_scope: str | None = None,
     grant_id: str | None = None,
+    grant_mode: str | None = None,
+    remaining_uses: int | None = None,
     now: datetime | None = None,
 ) -> dict:
     """Append an immutable audit record for a cross-scope access attempt (A2AB-18)."""
@@ -468,8 +662,9 @@ def record_scope_audit(
         cursor = db.execute(
             """INSERT INTO scope_audit_log(
                 timestamp, session_id, tool_name, bound_scope, requested_scope,
-                requested_identifier, resolved_target_scope, decision, grant_id, reason
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                requested_identifier, resolved_target_scope, decision, grant_id,
+                grant_mode, remaining_uses, reason
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 stamp,
                 session_id,
@@ -480,6 +675,8 @@ def record_scope_audit(
                 str(resolved_target_scope) if resolved_target_scope is not None else None,
                 decision,
                 grant_id,
+                grant_mode,
+                remaining_uses,
                 str(reason),
             ),
         )
@@ -494,6 +691,8 @@ def record_scope_audit(
         "resolved_target_scope": resolved_target_scope,
         "decision": decision,
         "grant_id": grant_id,
+        "grant_mode": grant_mode,
+        "remaining_uses": remaining_uses,
         "reason": str(reason),
     }
 
@@ -518,7 +717,8 @@ def read_scope_audit(
     params.append(max(1, min(1000, int(limit))))
     rows = db.execute(
         f"""SELECT id, timestamp, session_id, tool_name, bound_scope, requested_scope,
-                   requested_identifier, resolved_target_scope, decision, grant_id, reason
+                   requested_identifier, resolved_target_scope, decision, grant_id,
+                   grant_mode, remaining_uses, reason
             FROM scope_audit_log{where} ORDER BY id DESC LIMIT ?""",
         params,
     ).fetchall()
@@ -534,7 +734,9 @@ def read_scope_audit(
             "resolved_target_scope": r[7],
             "decision": r[8],
             "grant_id": r[9],
-            "reason": r[10],
+            "grant_mode": r[10],
+            "remaining_uses": r[11],
+            "reason": r[12],
         }
         for r in rows
     ]
@@ -599,7 +801,12 @@ def out_of_scope_payload(
     """Construct a structured out_of_scope denial payload without leaking note bodies or foreign paths."""
     grant_hint = (
         "Ask the user to issue a temporary scope grant via CLI: "
-        'memory_cli.py scope-grant --target <scope> --minutes 30 --reason "<reason>"'
+        'memory_cli.py scope-grant --target <scope> --mode once|multi --minutes 30 --reason "<reason>"'
+    )
+    prefix = (
+        f"Access denied: one-time cross-scope grant for '{bound_scope}' was already consumed (grant_exhausted). "
+        if reason == "grant_exhausted"
+        else f"Access denied: request is outside bound session scope '{bound_scope}'. "
     )
     payload = {
         "error": "out_of_scope",
@@ -611,10 +818,7 @@ def out_of_scope_payload(
         "reason": reason,
         "grant_required": True,
         "grant_hint": grant_hint,
-        "message": (
-            f"Access denied: request is outside bound session scope '{bound_scope}'. "
-            + grant_hint
-        ),
+        "message": prefix + grant_hint,
         "history_hint": build_history_hint(
             total=0,
             scope_filtered=max(1, int(scope_filtered)),
@@ -659,6 +863,9 @@ class ScopeDecision:
     effective_scope: str | None
     grant_id: str | None = None
     reason: str = "in_scope"
+    grant_mode: str | None = None
+    remaining_uses: int | None = None
+    grant_target_scope: str | None = None
 
 
 class SessionScopeGate:
@@ -742,7 +949,7 @@ class SessionScopeGate:
             return ScopeDecision(True, bound, resolved_req, None, "monotonic_narrow")
 
         now = utc_now(self.clock)
-        grant = find_active_grant(
+        grant = consume_scope_grant(
             self.memory.db,
             resolved_req,
             session_id=self.session_id,
@@ -760,9 +967,51 @@ class SessionScopeGate:
                 requested_scope=str(requested_scope),
                 resolved_target_scope=resolved_req,
                 grant_id=grant["grant_id"],
+                grant_mode=grant["grant_mode"],
+                remaining_uses=grant["uses_remaining"],
                 now=now,
             )
-            return ScopeDecision(True, bound, resolved_req, grant["grant_id"], "allowed_via_grant")
+            return ScopeDecision(
+                True,
+                bound,
+                resolved_req,
+                grant["grant_id"],
+                "allowed_via_grant",
+                grant_mode=grant["grant_mode"],
+                remaining_uses=grant["uses_remaining"],
+                grant_target_scope=grant["target_scope"],
+            )
+
+        exhausted = find_exhausted_grant(
+            self.memory.db,
+            resolved_req,
+            session_id=self.session_id,
+            bound_scope=bound,
+            now=now,
+        )
+        if exhausted is not None:
+            record_scope_audit(
+                self.memory.db,
+                tool_name=tool_name,
+                bound_scope=bound,
+                decision="denied",
+                reason="grant_exhausted",
+                session_id=self.session_id,
+                requested_scope=str(requested_scope),
+                resolved_target_scope=resolved_req,
+                grant_mode=exhausted["grant_mode"],
+                remaining_uses=0,
+                now=now,
+            )
+            return ScopeDecision(
+                False,
+                bound,
+                None,
+                None,
+                "grant_exhausted",
+                grant_mode=exhausted["grant_mode"],
+                remaining_uses=0,
+            )
 
         expired = find_expired_grant(
             self.memory.db,
@@ -781,6 +1030,8 @@ class SessionScopeGate:
             session_id=self.session_id,
             requested_scope=str(requested_scope),
             resolved_target_scope=resolved_req,
+            grant_mode=expired["grant_mode"] if expired is not None else None,
+            remaining_uses=expired["uses_remaining"] if expired is not None else None,
             now=now,
         )
         return ScopeDecision(False, bound, None, None, reason)
@@ -792,6 +1043,7 @@ class SessionScopeGate:
         *,
         identifier: str | None = None,
         audit: bool = True,
+        consume: bool | None = None,
     ) -> ScopeDecision:
         """Evaluate direct access to a specific note (e.g., bm_read, bm_context target)."""
         bound = self.bound_scope()
@@ -802,16 +1054,26 @@ class SessionScopeGate:
         if note_in_scope(resolved_note, bound):
             return ScopeDecision(True, bound, resolved_note, None, "in_session_scope")
 
+        should_consume = audit if consume is None else consume
         now = utc_now(self.clock)
         grant = None
         if resolved_note and resolved_note != "unknown":
-            grant = find_active_grant(
-                self.memory.db,
-                resolved_note,
-                session_id=self.session_id,
-                bound_scope=bound,
-                now=now,
-            )
+            if should_consume:
+                grant = consume_scope_grant(
+                    self.memory.db,
+                    resolved_note,
+                    session_id=self.session_id,
+                    bound_scope=bound,
+                    now=now,
+                )
+            else:
+                grant = find_active_grant(
+                    self.memory.db,
+                    resolved_note,
+                    session_id=self.session_id,
+                    bound_scope=bound,
+                    now=now,
+                )
         if grant is not None:
             if audit:
                 record_scope_audit(
@@ -824,9 +1086,56 @@ class SessionScopeGate:
                     requested_identifier=identifier,
                     resolved_target_scope=resolved_note,
                     grant_id=grant["grant_id"],
+                    grant_mode=grant["grant_mode"],
+                    remaining_uses=grant["uses_remaining"],
                     now=now,
                 )
-            return ScopeDecision(True, bound, resolved_note, grant["grant_id"], "allowed_via_grant")
+            return ScopeDecision(
+                True,
+                bound,
+                resolved_note,
+                grant["grant_id"],
+                "allowed_via_grant",
+                grant_mode=grant["grant_mode"],
+                remaining_uses=grant["uses_remaining"],
+                grant_target_scope=grant["target_scope"],
+            )
+
+        exhausted = (
+            find_exhausted_grant(
+                self.memory.db,
+                resolved_note,
+                session_id=self.session_id,
+                bound_scope=bound,
+                now=now,
+            )
+            if resolved_note and resolved_note != "unknown"
+            else None
+        )
+        if exhausted is not None:
+            if audit:
+                record_scope_audit(
+                    self.memory.db,
+                    tool_name=tool_name,
+                    bound_scope=bound,
+                    decision="denied",
+                    reason="grant_exhausted",
+                    session_id=self.session_id,
+                    requested_identifier=identifier,
+                    resolved_target_scope=resolved_note,
+                    grant_mode=exhausted["grant_mode"],
+                    remaining_uses=0,
+                    now=now,
+                )
+            return ScopeDecision(
+                False,
+                bound,
+                resolved_note,
+                None,
+                "grant_exhausted",
+                grant_mode=exhausted["grant_mode"],
+                remaining_uses=0,
+            )
 
         expired = (
             find_expired_grant(
@@ -850,6 +1159,8 @@ class SessionScopeGate:
                 session_id=self.session_id,
                 requested_identifier=identifier,
                 resolved_target_scope=resolved_note,
+                grant_mode=expired["grant_mode"] if expired is not None else None,
+                remaining_uses=expired["uses_remaining"] if expired is not None else None,
                 now=now,
             )
         return ScopeDecision(False, bound, resolved_note, None, reason)

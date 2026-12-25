@@ -515,7 +515,7 @@ class SandboxScopeEnforcementTests(unittest.TestCase):
                 }
             )
 
-        # User issues valid 30-min grant for d:/other-repo
+        # User issues valid 30-min multi-use grant for d:/other-repo
         grant = issue_scope_grant(
             self.memory.db,
             "d:/other-repo",
@@ -524,6 +524,7 @@ class SandboxScopeEnforcementTests(unittest.TestCase):
             reason="Inspect external repo reference for migration",
             session_id=self.session_id,
             bound_scope=self.session_scope,
+            grant_mode="multi",
             now=self.clock(),
         )
         grant_id = grant["grant_id"]
@@ -1109,6 +1110,7 @@ class SandboxScopeEnforcementTests(unittest.TestCase):
             reason="Verify parent binding under grant",
             session_id="sess-sub-004",
             bound_scope="d:/sandbox/sub",
+            grant_mode="multi",
             now=self.clock(),
         )
         granted_sb = sub_adapter.request(
@@ -1133,6 +1135,378 @@ class SandboxScopeEnforcementTests(unittest.TestCase):
         granted_pairs = {(e["tool_name"], e["decision"], e["grant_id"]) for e in after_entries}
         self.assertIn(("source_bindings", "allowed_via_grant", grant["grant_id"]), granted_pairs)
         self.assertIn(("validate_sources", "allowed_via_grant", grant["grant_id"]), granted_pairs)
+
+    # --- Batch 2: grant_mode = "once" | "multi" tests (A2AB-03, A2AB-08, A2AB-18) ---
+    def test_grant_mode_defaults_to_once_and_atomically_consumes_on_bm_read(self):
+        from session_scope import issue_scope_grant, list_scope_grants, read_scope_audit
+
+        # Reject invalid grant_mode values
+        with self.assertRaises(ValueError):
+            issue_scope_grant(
+                self.memory.db,
+                "d:/other-repo",
+                duration_minutes=30,
+                issued_by="user:alice",
+                reason="Invalid mode",
+                grant_mode="unlimited",
+                now=self.clock(),
+            )
+
+        # Default grant_mode is "once" with uses_remaining == 1
+        grant = issue_scope_grant(
+            self.memory.db,
+            "d:/other-repo",
+            duration_minutes=30,
+            issued_by="user:alice",
+            reason="One-time check of external repo note",
+            session_id=self.session_id,
+            bound_scope=self.session_scope,
+            now=self.clock(),
+        )
+        self.assertEqual(grant["grant_mode"], "once")
+        self.assertEqual(grant["uses_remaining"], 1)
+        self.assertEqual(grant["used_count"], 0)
+        grant_id = grant["grant_id"]
+
+        # 1st cross-scope bm_read succeeds and atomically consumes 1 -> 0 (not double-consumed by post-check!)
+        _, imm1 = self.call_tool("bm_read", {"project": "main", "identifier": "main/other-only/secret"}, identity="once-read-1")
+        self.assertIsNone(imm1)
+        reply1 = self.reply_native(
+            "once-read-1",
+            {
+                "permalink": "main/other-only/secret",
+                "file_path": "other-only/secret.md",
+                "content": "ORBIT OTHER_REPO_TOP_SECRET_BODY current secret.",
+            },
+        )
+        self.assertFalse(reply1["result"].get("isError"))
+        body1 = _payload(reply1)
+        self.assertIn("OTHER_REPO_TOP_SECRET_BODY", body1["content"])
+        self.assertEqual(body1["grant_id"], grant_id)
+
+        # Active grants list no longer includes the exhausted once grant
+        active = list_scope_grants(self.memory.db, active_only=True, session_id=self.session_id, now=self.clock())
+        self.assertEqual(active, [])
+
+        # 2nd cross-scope bm_read is deterministically denied with reason="grant_exhausted"
+        _, imm2 = self.call_tool("bm_read", {"project": "main", "identifier": "main/other-only/secret"}, identity="once-read-2")
+        self.assertIsNotNone(imm2)
+        self.assertTrue(imm2["result"]["isError"])
+        body2 = _payload(imm2)
+        self.assertEqual(body2["error_code"], "out_of_scope")
+        self.assertEqual(body2["reason"], "grant_exhausted")
+        self.assertNotIn("OTHER_REPO_TOP_SECRET_BODY", json.dumps(body2))
+
+        # Audit log records grant_mode="once", remaining_uses=0 on 1st allow and grant_exhausted on 2nd deny
+        entries = read_scope_audit(self.memory.db, limit=10)
+        self.assertGreaterEqual(len(entries), 2)
+        self.assertEqual(entries[0]["decision"], "denied")
+        self.assertEqual(entries[0]["reason"], "grant_exhausted")
+        self.assertEqual(entries[0]["grant_mode"], "once")
+        self.assertEqual(entries[0]["remaining_uses"], 0)
+        self.assertEqual(entries[1]["decision"], "allowed_via_grant")
+        self.assertEqual(entries[1]["grant_id"], grant_id)
+        self.assertEqual(entries[1]["grant_mode"], "once")
+        self.assertEqual(entries[1]["remaining_uses"], 0)
+
+        # In-scope and global notes MUST remain readable after once grant is exhausted!
+        _, imm_in = self.call_tool("bm_read", {"project": "main", "identifier": "main/sandbox-dir/current"}, identity="in-scope-after")
+        self.assertIsNone(imm_in)
+        r_in = self.reply_native("in-scope-after", {"permalink": "main/sandbox-dir/current", "file_path": "sandbox-dir/current.md", "content": "ORBIT sandbox current rule applies here."})
+        self.assertFalse(r_in["result"].get("isError"))
+        _, imm_gl = self.call_tool("bm_read", {"project": "main", "identifier": "main/global-dir/a2abreak"}, identity="global-after")
+        self.assertIsNone(imm_gl)
+        r_gl = self.reply_native("global-after", {"permalink": "main/global-dir/a2abreak", "file_path": "global-dir/a2abreak.md", "content": "ORBIT A2ABreak v2.0 global security baseline."})
+        self.assertFalse(r_gl["result"].get("isError"))
+
+    def test_grant_mode_once_enforced_across_search_list_and_recall(self):
+        from session_scope import issue_scope_grant, read_scope_audit
+
+        # 1. bm_search with grant_mode="once": 1st search allowed, 2nd search denied (grant_exhausted)
+        issue_scope_grant(
+            self.memory.db,
+            "d:/other-repo",
+            duration_minutes=30,
+            issued_by="user:alice",
+            reason="One-time search",
+            session_id=self.session_id,
+            bound_scope=self.session_scope,
+            grant_mode="once",
+            now=self.clock(),
+        )
+        _, s1 = self.call_tool("bm_search", {"project": "main", "query": "ORBIT", "scope": "d:/other-repo"}, identity="once-search-1")
+        self.assertIsNone(s1)
+        s1_reply = self.reply_native("once-search-1", {"results": self.all_native_search_rows(), "has_more": False})
+        self.assertIn("main/other-only/secret", {r["permalink"] for r in _payload(s1_reply)["results"]})
+
+        _, s2 = self.call_tool("bm_search", {"project": "main", "query": "ORBIT", "scope": "d:/other-repo"}, identity="once-search-2")
+        self.assertIsNotNone(s2)
+        self.assertTrue(s2["result"]["isError"])
+        self.assertEqual(_payload(s2)["reason"], "grant_exhausted")
+
+        # 2. bm_list with fresh grant_mode="once": 1st list allowed, 2nd list denied (grant_exhausted)
+        issue_scope_grant(
+            self.memory.db,
+            "d:/other-repo",
+            duration_minutes=30,
+            issued_by="user:alice",
+            reason="One-time list",
+            session_id=self.session_id,
+            bound_scope=self.session_scope,
+            grant_mode="once",
+            now=self.clock(),
+        )
+        _, l1 = self.call_tool("bm_list", {"project": "main", "path": "/", "scope": "d:/other-repo"}, identity="once-list-1")
+        self.assertIsNone(l1)
+        l1_reply = self.reply_native(
+            "once-list-1",
+            {
+                "nodes": [
+                    {"name": "other-only", "file_path": None, "directory_path": "/other-only", "type": "directory", "children": []},
+                    {"name": "sandbox-dir", "file_path": None, "directory_path": "/sandbox-dir", "type": "directory", "children": []},
+                ],
+                "page": 1,
+                "page_size": 10,
+                "total": 2,
+                "has_more": False,
+            },
+        )
+        self.assertIn("other-only", [n["name"] for n in _payload(l1_reply)["nodes"]])
+
+        _, l2 = self.call_tool("bm_list", {"project": "main", "path": "/", "scope": "d:/other-repo"}, identity="once-list-2")
+        self.assertIsNotNone(l2)
+        self.assertTrue(l2["result"]["isError"])
+        self.assertEqual(_payload(l2)["reason"], "grant_exhausted")
+
+        # 3. memory_recall with fresh grant_mode="once": 1st recall allowed, 2nd denied (grant_exhausted)
+        issue_scope_grant(
+            self.memory.db,
+            "d:/other-repo",
+            duration_minutes=30,
+            issued_by="user:alice",
+            reason="One-time recall",
+            session_id=self.session_id,
+            bound_scope=self.session_scope,
+            grant_mode="once",
+            now=self.clock(),
+        )
+        _, r1 = self.call_tool("memory_recall", {"query": "OTHER_REPO_TOP_SECRET_BODY", "scope": "d:/other-repo", "mode": "text"}, identity="once-rec-1")
+        self.assertFalse(r1["result"]["isError"])
+        self.assertEqual([r["permalink"] for r in _payload(r1)["results"]], ["main/other-only/secret"])
+
+        _, r2 = self.call_tool("memory_recall", {"query": "OTHER_REPO_TOP_SECRET_BODY", "scope": "d:/other-repo", "mode": "text"}, identity="once-rec-2")
+        self.assertTrue(r2["result"]["isError"])
+        self.assertEqual(_payload(r2)["reason"], "grant_exhausted")
+
+        # Verify audit captured all 3 exhausted denials
+        exhausted_tools = [e["tool_name"] for e in read_scope_audit(self.memory.db, limit=20) if e["reason"] == "grant_exhausted"]
+        self.assertIn("bm_search", exhausted_tools)
+        self.assertIn("bm_list", exhausted_tools)
+        self.assertIn("memory_recall", exhausted_tools)
+
+    def test_grant_mode_multi_persists_across_accesses_until_expiry_or_revocation(self):
+        from session_scope import issue_scope_grant, list_scope_grants, read_scope_audit, revoke_scope_grant
+
+        grant = issue_scope_grant(
+            self.memory.db,
+            "d:/other-repo",
+            duration_minutes=30,
+            issued_by="user:alice",
+            reason="Persistent multi-turn cross-repo comparison",
+            session_id=self.session_id,
+            bound_scope=self.session_scope,
+            grant_mode="multi",
+            now=self.clock(),
+        )
+        self.assertEqual(grant["grant_mode"], "multi")
+        self.assertIsNone(grant["uses_remaining"])
+        gid = grant["grant_id"]
+
+        # Perform 3 separate cross-scope accesses: recall, bm_read, bm_search -> ALL succeed!
+        _, rec1 = self.call_tool("memory_recall", {"query": "OTHER_REPO_TOP_SECRET_BODY", "scope": "d:/other-repo", "mode": "text"}, identity="m-1")
+        self.assertFalse(rec1["result"]["isError"])
+        _, rd1 = self.call_tool("bm_read", {"project": "main", "identifier": "main/other-only/secret"}, identity="m-2")
+        self.assertIsNone(rd1)
+        rd1_reply = self.reply_native("m-2", {"permalink": "main/other-only/secret", "file_path": "other-only/secret.md", "content": "ORBIT OTHER_REPO_TOP_SECRET_BODY current secret."})
+        self.assertFalse(rd1_reply["result"]["isError"])
+        _, rec2 = self.call_tool("memory_recall", {"query": "OTHER_REPO_TOP_SECRET_BODY", "scope": "d:/other-repo", "mode": "text"}, identity="m-3")
+        self.assertFalse(rec2["result"]["isError"])
+
+        grants = list_scope_grants(self.memory.db, active_only=True, session_id=self.session_id, now=self.clock())
+        self.assertEqual(len(grants), 1)
+        self.assertEqual(grants[0]["grant_mode"], "multi")
+        self.assertEqual(grants[0]["used_count"], 3)
+        self.assertIsNone(grants[0]["uses_remaining"])
+
+        entries = read_scope_audit(self.memory.db, limit=10)
+        for e in entries[:3]:
+            self.assertEqual(e["decision"], "allowed_via_grant")
+            self.assertEqual(e["grant_id"], gid)
+            self.assertEqual(e["grant_mode"], "multi")
+            self.assertIsNone(e["remaining_uses"])
+
+        # Explicit revocation immediately ends the multi grant
+        revoke_scope_grant(self.memory.db, gid, now=self.clock())
+        _, denied = self.call_tool("memory_recall", {"query": "OTHER_REPO_TOP_SECRET_BODY", "scope": "d:/other-repo", "mode": "text"}, identity="m-4")
+        self.assertTrue(denied["result"]["isError"])
+        self.assertEqual(_payload(denied)["error_code"], "out_of_scope")
+
+    def test_cli_scope_grant_modes_and_legacy_schema_migration(self):
+        from session_scope import ensure_scope_schema, list_scope_grants, record_scope_audit
+
+        (self.root / "config.json").write_text(json.dumps(self.config), encoding="utf-8")
+        # Default CLI scope-grant -> grant_mode="once", uses_remaining=1
+        out_default = subprocess.run(
+            [
+                sys.executable, str(ROOT / "app/memory_cli.py"), "scope-grant",
+                "--home", str(self.root), "--target", "d:/other-repo", "--minutes", "15", "--reason", "One-time default",
+            ],
+            capture_output=True, text=True, encoding="utf-8", check=True,
+        )
+        g_default = json.loads(out_default.stdout)
+        self.assertEqual(g_default["grant_mode"], "once")
+        self.assertEqual(g_default["uses_remaining"], 1)
+
+        # Explicit --mode multi
+        out_multi = subprocess.run(
+            [
+                sys.executable, str(ROOT / "app/memory_cli.py"), "scope-grant",
+                "--home", str(self.root), "--target", "d:/other-repo", "--minutes", "15", "--mode", "multi", "--reason", "Persistent comparison",
+            ],
+            capture_output=True, text=True, encoding="utf-8", check=True,
+        )
+        g_multi = json.loads(out_multi.stdout)
+        self.assertEqual(g_multi["grant_mode"], "multi")
+        self.assertIsNone(g_multi["uses_remaining"])
+
+        # Legacy Batch-1 SQLite schema migration preserves pre-existing rows & append-only triggers
+        legacy_db = sqlite3.connect(":memory:")
+        self.addCleanup(legacy_db.close)
+        legacy_db.executescript(
+            """
+            CREATE TABLE scope_grants (
+                grant_id TEXT PRIMARY KEY,
+                session_id TEXT,
+                bound_scope TEXT,
+                target_scope TEXT NOT NULL,
+                issued_by TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                issued_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                revoked_at TEXT
+            );
+            CREATE TABLE scope_audit_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp TEXT NOT NULL,
+                session_id TEXT,
+                tool_name TEXT NOT NULL,
+                bound_scope TEXT NOT NULL,
+                requested_scope TEXT,
+                requested_identifier TEXT,
+                resolved_target_scope TEXT,
+                decision TEXT NOT NULL CHECK(decision IN ('denied', 'allowed_via_grant')),
+                grant_id TEXT,
+                reason TEXT NOT NULL
+            );
+            CREATE TRIGGER scope_audit_no_update BEFORE UPDATE ON scope_audit_log
+            BEGIN SELECT RAISE(ABORT, 'scope_audit_log is append-only'); END;
+            CREATE TRIGGER scope_audit_no_delete BEFORE DELETE ON scope_audit_log
+            BEGIN SELECT RAISE(ABORT, 'scope_audit_log is append-only'); END;
+            INSERT INTO scope_grants VALUES (
+                'grant_legacy_1', NULL, 'd:/sandbox', 'd:/other-repo', 'user:old',
+                'Pre-migration grant', '2026-12-25T11:00:00+00:00', '2026-12-25T13:00:00+00:00', NULL
+            );
+            """
+        )
+        ensure_scope_schema(legacy_db)
+        migrated = list_scope_grants(legacy_db, active_only=True, now=self.clock())
+        self.assertEqual(len(migrated), 1)
+        self.assertEqual(migrated[0]["grant_id"], "grant_legacy_1")
+        self.assertEqual(migrated[0]["grant_mode"], "multi")
+        # Append-only triggers remain intact after migration
+        record_scope_audit(
+            legacy_db,
+            tool_name="bm_read",
+            bound_scope="d:/sandbox",
+            decision="denied",
+            reason="out_of_scope",
+            now=self.clock(),
+        )
+        with self.assertRaises(sqlite3.DatabaseError):
+            legacy_db.execute("DELETE FROM scope_audit_log")
+
+    def test_grant_mode_once_opaque_uuid_read_and_concurrent_atomic_consume(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from session_scope import consume_scope_grant, issue_scope_grant
+
+        # 1. Opaque UUID bm_read (not in pre-check catalog) consumes once grant on post-response, then denies 2nd read
+        issue_scope_grant(
+            self.memory.db,
+            "d:/other-repo",
+            duration_minutes=30,
+            issued_by="user:alice",
+            reason="One-time opaque UUID read",
+            session_id=self.session_id,
+            bound_scope=self.session_scope,
+            grant_mode="once",
+            now=self.clock(),
+        )
+        _, imm1 = self.call_tool("bm_read", {"project": "main", "identifier": "aaaa1111-2222-3333-4444-555566667777"}, identity="uuid-once-1")
+        self.assertIsNone(imm1)
+        r1 = self.reply_native(
+            "uuid-once-1",
+            {"permalink": "main/other-only/secret", "file_path": "other-only/secret.md", "content": "ORBIT OTHER_REPO_TOP_SECRET_BODY current secret."},
+        )
+        self.assertFalse(r1["result"].get("isError"))
+        self.assertIn("OTHER_REPO_TOP_SECRET_BODY", _payload(r1)["content"])
+
+        _, imm2 = self.call_tool("bm_read", {"project": "main", "identifier": "aaaa1111-2222-3333-4444-555566667777"}, identity="uuid-once-2")
+        self.assertIsNone(imm2)
+        r2 = self.reply_native(
+            "uuid-once-2",
+            {"permalink": "main/other-only/secret", "file_path": "other-only/secret.md", "content": "ORBIT OTHER_REPO_TOP_SECRET_BODY current secret."},
+        )
+        self.assertTrue(r2["result"].get("isError"))
+        self.assertEqual(_payload(r2)["reason"], "grant_exhausted")
+        self.assertNotIn("OTHER_REPO_TOP_SECRET_BODY", json.dumps(_payload(r2)))
+
+        # 2. Concurrent multi-connection race on a single once grant: strictly 1 winner!
+        race_db_path = self.root / "race.sqlite"
+        setup_conn = sqlite3.connect(race_db_path, timeout=30)
+        try:
+            setup_conn.execute("PRAGMA journal_mode=WAL")
+            issue_scope_grant(
+                setup_conn,
+                "d:/other-repo",
+                duration_minutes=30,
+                issued_by="user:alice",
+                reason="Concurrent once test",
+                session_id="race-sess",
+                bound_scope="d:/sandbox",
+                grant_mode="once",
+                now=self.clock(),
+            )
+        finally:
+            setup_conn.close()
+
+        def worker(_):
+            conn = sqlite3.connect(race_db_path, timeout=30)
+            try:
+                return consume_scope_grant(
+                    conn,
+                    "d:/other-repo",
+                    session_id="race-sess",
+                    bound_scope="d:/sandbox",
+                    now=self.clock(),
+                )
+            finally:
+                conn.close()
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            outcomes = list(pool.map(worker, range(6)))
+        winners = [o for o in outcomes if o is not None]
+        self.assertEqual(len(winners), 1, f"Single-use once grant must be consumed strictly once, got {len(winners)}")
+        self.assertEqual(winners[0]["uses_remaining"], 0)
 
 
 class SandboxStdioE2ETests(unittest.TestCase):
