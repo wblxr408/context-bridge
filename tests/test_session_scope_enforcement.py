@@ -16,6 +16,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -1605,7 +1606,12 @@ class SandboxStdioE2ETests(unittest.TestCase):
                             },
                         )
                     )
-                    admit_note(memory, vault / saved["file_path"].removeprefix("main/"), scope=scope)
+                    note_path = vault / saved["file_path"].removeprefix("main/")
+                    deadline = time.monotonic() + 3.0
+                    while not note_path.is_file() and time.monotonic() < deadline:
+                        time.sleep(0.05)
+                    self.assertTrue(note_path.is_file(), f"bm_write did not materialize {note_path}: {saved}")
+                    admit_note(memory, note_path, scope=scope)
 
                 # 1. bm_search without scope -> only sandbox + global
                 search = value(
