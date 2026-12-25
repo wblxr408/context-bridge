@@ -11,15 +11,85 @@ from memory_runtime import runtime_from_config
 from model_synthesis import generator_from_config
 
 class Adapter:
-    def __init__(self,memory,config,home):
+    def __init__(self,memory,config,home,*,session_scope=None,session_id=None,clock=None):
         self.memory,self.config,self.home=memory,config,home
         self.list_ids=set()
         self.context_ids={}
+        from session_scope import resolve_startup_session_scope
+        resolved_scope=resolve_startup_session_scope(explicit_scope=session_scope,config=config)
+        self.session_id=session_id
+        self.clock=clock
         from native_lifecycle import NativeLifecycle
-        self.lifecycle=NativeLifecycle(memory)
+        self.lifecycle=NativeLifecycle(memory,session_scope=resolved_scope,session_id=session_id,clock=clock)
         self.send_native=None
 
+    @property
+    def session_scope(self):
+        return self.lifecycle.scope_gate.bound_scope()
+
+    def _active_gate(self, message):
+        """Derive trusted server-side scope gate; strip spoofed headers on direct stdio."""
+        from session_scope import SessionScopeGate, scope_within
+        transport_session = message.pop('_engineering_session', None)
+        base_gate = self.lifecycle.scope_gate
+        if os.environ.get('ENGINEERING_MEMORY_WORKER') == '1' and isinstance(transport_session, dict):
+            req_scope = transport_session.get('scope')
+            req_session_id = transport_session.get('session_id') or base_gate.session_id
+            if req_scope:
+                base_bound = base_gate.bound_scope()
+                if base_bound is None or scope_within(self.memory.resolve_scope(req_scope), base_bound):
+                    return SessionScopeGate(self.memory, session_scope=req_scope, session_id=req_session_id, clock=self.clock)
+                return SessionScopeGate(self.memory, session_scope=base_gate.raw_bound_scope, session_id=req_session_id, clock=self.clock)
+        return base_gate
+
+    def _governed_audit(self, args, gate):
+        from native_lifecycle import mcp_error
+        from session_scope import note_in_scope, out_of_scope_payload
+        bound = gate.bound_scope()
+        if bound is None:
+            return mcp_result(self.memory.governance(**args))
+        identifier = args.get('identifier')
+        if identifier is not None:
+            rec = self.lifecycle.resolve_identifier_record(identifier)
+            if rec is not None:
+                decision = gate.evaluate_note('memory_governance', rec.get('scope'), identifier=str(identifier))
+                if not decision.allowed:
+                    return mcp_error(out_of_scope_payload(bound_scope=decision.bound_scope, tool_name='memory_governance',
+                        requested_identifier=str(identifier), scope_filtered=1, reason=decision.reason))
+            gov = self.memory.governance(**args)
+            note_scope = gov.get('scope') or 'unknown'
+            if rec is None and gov.get('state') != 'unknown_source':
+                decision = gate.evaluate_note('memory_governance', note_scope, identifier=str(identifier))
+                if not decision.allowed:
+                    return mcp_error(out_of_scope_payload(bound_scope=decision.bound_scope, tool_name='memory_governance',
+                        requested_identifier=str(identifier), scope_filtered=1, reason=decision.reason))
+            return mcp_result(gov)
+        audit = self.memory.governance(**args)
+        all_records = audit.get('records', [])
+        visible = [r for r in all_records if note_in_scope(r.get('scope'), bound)]
+        visible_sources = {r['source'] for r in visible}
+        filtered_count = len(all_records) - len(visible)
+        from collections import Counter
+        audit = dict(audit)
+        audit['records'] = visible
+        audit['notes'] = len(visible)
+        audit['counts'] = dict(Counter(r['state'] for r in visible))
+        audit['review_queue'] = [r for r in audit.get('review_queue', []) if r.get('source') in visible_sources]
+        audit['verification_backlog'] = [r for r in audit.get('verification_backlog', []) if r.get('source') in visible_sources]
+        audit['scope_review'] = [r for r in audit.get('scope_review', []) if r.get('source') in visible_sources]
+        audit['scope_candidates'] = {k: v for k, v in (audit.get('scope_candidates') or {}).items() if note_in_scope(k, bound)}
+        audit['scope_filtered'] = filtered_count
+        audit['bound_scope'] = bound
+        return mcp_result(audit)
+
     def request(self,message):
+        gate = self._active_gate(message)
+        if message.get('method')=='initialize':
+            from session_scope import extract_mcp_roots
+            roots = extract_mcp_roots(message.get('params'))
+            if roots:
+                self.lifecycle.scope_gate.bind_from_roots(roots)
+            return None
         if message.get('method')=='engineering/prepare_hook':
             from hook_delivery import prepare
             params=message['params']
@@ -47,6 +117,34 @@ class Adapter:
                 if type(synthesize) is not bool or synthesize and name not in {'reflect','page'}:
                     raise ValueError('Synthesis is supported only for reflection and knowledge pages')
                 if synthesize:kwargs['generator']=generator_from_config(self.config,self.home,self.memory)
+                bound = gate.bound_scope()
+                if bound is not None and name == 'recall':
+                    kwargs.setdefault('session_scope', gate.raw_bound_scope)
+                    kwargs.setdefault('session_id', gate.session_id)
+                    kwargs.setdefault('clock', gate.clock)
+                elif bound is not None and name in {'observations', 'reflect', 'page'}:
+                    req_scope = kwargs.get('scope')
+                    if req_scope is None and name == 'observations' and args:
+                        req_scope = args[0]; args = args[1:]
+                    elif req_scope is None and name == 'reflect' and len(args) >= 2:
+                        req_scope = args[1]; args = [args[0], *args[2:]]
+                    elif req_scope is None and name == 'page' and len(args) >= 3:
+                        req_scope = args[2]; args = [args[0], args[1], *args[3:]]
+                    decision = gate.evaluate_query(name, req_scope)
+                    if not decision.allowed:
+                        from native_lifecycle import mcp_error
+                        from session_scope import out_of_scope_payload
+                        return {'jsonrpc':'2.0','id':message['id'],'result':mcp_error(
+                            out_of_scope_payload(bound_scope=decision.bound_scope, tool_name=name,
+                                requested_scope=str(req_scope) if req_scope is not None else None,
+                                scope_filtered=1, reason=decision.reason))}
+                    kwargs['scope'] = decision.effective_scope
+                elif bound is not None and name == 'governance':
+                    return {'jsonrpc':'2.0','id':message['id'],'result':self._governed_audit(kwargs if not args else {'identifier': args[0], **kwargs}, gate)}
+                elif bound is not None and name == 'notes':
+                    from session_scope import note_in_scope
+                    value = [n for n in self.memory.notes() if note_in_scope(n.get('scope'), bound)]
+                    return {'jsonrpc':'2.0','id':message['id'],'result':mcp_result(value)}
                 value=getattr(self.memory,name)(*args,**kwargs)
             return {'jsonrpc':'2.0','id':message['id'],'result':mcp_result(value)}
         if message.get('method')=='tools/list':
@@ -66,19 +164,45 @@ class Adapter:
                 mode=arguments.pop('search_type')
                 arguments.setdefault('mode',{'vector':'semantic','keyword':'text'}.get(mode,mode))
         name=params.get('name');args=params.get('arguments',{})
-        self.lifecycle.request(message)
+        early = self.lifecycle.request(message, session_gate=gate)
+        if early is not None:
+            return early
         main=self.lifecycle.main_project(args.get('project')) and not args.get('project_id') and not args.get('search_all_projects')
         if main and name in {'read_note','read_content','bm_read'}:
             from checkpoint_lifecycle import from_config
             retired=from_config(self.config,self.home).read(args.get('identifier') or args.get('path') or '')
             if retired and retired['state']!='restored':
+                if gate.bound_scope() is not None:
+                    retired_scope = retired.get('scope') or retired.get('cwd') or (retired.get('meta') or {}).get('cwd') or 'unknown'
+                    dec = gate.evaluate_note('bm_read', retired_scope, identifier=str(args.get('identifier') or args.get('path') or ''))
+                    if not dec.allowed:
+                        from native_lifecycle import mcp_error
+                        from session_scope import out_of_scope_payload
+                        return {'jsonrpc':'2.0','id':message['id'],'result':mcp_error(
+                            out_of_scope_payload(bound_scope=dec.bound_scope, tool_name='bm_read',
+                                requested_identifier=str(args.get('identifier') or args.get('path') or ''),
+                                scope_filtered=1, reason=dec.reason))}
                 return {'jsonrpc':'2.0','id':message['id'],'result':mcp_result(retired)}
         if main and name in {'recent_activity','build_context','search_notes'}:
             explicit_history=name=='search_notes' and ('checkpoint_history' in args.get('note_types',[]) or
                 (args.get('metadata_filters') or {}).get('historical') is True)
             self.context_ids[message.get('id')]=(name,explicit_history)
             if name in {'recent_activity','build_context'}:args['output_format']='json'
-        result=dispatch(self.memory,params.get('name'),params.get('arguments',{}),generator_from_config(self.config,self.home,self.memory))
+        if name == 'memory_governance':
+            self.context_ids.pop(message.get('id'), None)
+            return {'jsonrpc':'2.0','id':message['id'],'result':self._governed_audit(args, gate)}
+        if name in {'memory_reflect', 'memory_knowledge_page'} and gate.bound_scope() is not None:
+            decision = gate.evaluate_query(name, args.get('scope'))
+            if not decision.allowed:
+                from native_lifecycle import mcp_error
+                from session_scope import out_of_scope_payload
+                return {'jsonrpc':'2.0','id':message['id'],'result':mcp_error(
+                    out_of_scope_payload(bound_scope=decision.bound_scope, tool_name=name,
+                        requested_scope=str(args.get('scope')) if args.get('scope') is not None else None,
+                        scope_filtered=1, reason=decision.reason))}
+            args = {**args, 'scope': decision.effective_scope}
+        result=dispatch(self.memory,params.get('name'),args,generator_from_config(self.config,self.home,self.memory),
+                        session_scope=gate.raw_bound_scope,session_id=gate.session_id,clock=gate.clock)
         if result is not None:self.context_ids.pop(message.get('id'),None)
         return None if result is None else {'jsonrpc':'2.0','id':message['id'],'result':result}
 
@@ -120,16 +244,23 @@ class Adapter:
                 names={t['name'] for t in message['result'].get('tools',[])}
                 message['result'].setdefault('tools',[]).extend(t for t in extra_tools() if t['name'] not in names)
                 for tool in message['result'].get('tools',[]):
-                    if tool['name'] in {'bm_search','bm_context'}:
-                        tool['inputSchema'].setdefault('properties',{})['scope']={'type':'string','description':'Actual workspace/project scope for current knowledge; unknown scope never becomes global.'}
-                        tool['inputSchema'].setdefault('properties',{})['include_history']={'type':'boolean','description':'Include preserved historical, duplicate, expired or disputed sources. Default false.'}
-                        tool['description']+=' Current main knowledge excludes expired, disputed and duplicate sources. Use include_history=true for evidence/history.'
+                    if tool['name'] in {'bm_search','bm_context','recent_activity','bm_list','bm_find'}:
+                        tool['inputSchema'].setdefault('properties',{})['scope']={'type':'string','description':'Narrow within the bound session scope; cannot widen outside session scope without an explicit user grant.'}
+                    if tool['name'] in {'bm_search','bm_context','recent_activity'}:
+                        tool['inputSchema'].setdefault('properties',{})['include_history']={'type':'boolean','description':'Include preserved in-scope historical, duplicate, expired or disputed sources. Never relaxes scope isolation. Default false.'}
+                        tool['description']+=' Current main knowledge excludes expired, disputed and duplicate sources and enforces session scope isolation. Use include_history=true for in-scope history only.'
         return message
 
 def main():
+    import argparse
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument('--session-scope', default=None)
+    parser.add_argument('--session-id', default=None)
+    parsed, _ = parser.parse_known_args(sys.argv[1:])
     home=Path(os.environ.get('ENGINEERING_MEMORY_HOME') or Path.home()/'.codex/services/engineering-memory')
     config=json.loads((home/'config.json').read_text(encoding='utf-8'))
-    memory=runtime_from_config(config,home);adapter=Adapter(memory,config,home)
+    memory=runtime_from_config(config,home)
+    adapter=Adapter(memory,config,home,session_scope=parsed.session_scope,session_id=parsed.session_id)
     # This private native child is already governed by its parent adapter and
     # (when shared) the existing broker's durable write queue. Avoid SDK re-entry.
     from resource_limits import numeric_environment

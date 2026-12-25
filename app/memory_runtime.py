@@ -182,11 +182,11 @@ def concept_key(text):
     return unicodedata.normalize('NFKC',str(text)).strip().casefold()
 
 
-def scope_matches(note_scope, requested):
+def scope_matches(note_scope, requested, *, bound=False):
     if not requested:
         return True
-    note, request = scope_key(note_scope), scope_key(requested)
-    return note != 'unknown' and (note == 'global' or note == request or request.startswith(note + '/'))
+    from session_scope import note_in_scope
+    return note_in_scope(note_scope, requested, allow_parent_inheritance=not bound)
 
 
 def date_value(value):
@@ -331,10 +331,14 @@ class MemoryRuntime:
         if not self.models:
             raise ValueError("Local evidence inference unavailable")
         directory = self.state.parent/"models"/("claim-nli-"+REVISION)
+        nli_cache = getattr(self, "_nli_cache", None)
         with self.models.inference_lock:
-            if isinstance(self.models, LocalModels):
-                self.models.release_retrieval()
-            return predict(directory,claim,premises)
+            def run_onnx(model_dir, c, missing):
+                if isinstance(self.models, LocalModels):
+                    self.models.release_retrieval()
+                from claim_inference import _infer_onnx
+                return _infer_onnx(model_dir, c, missing)
+            return predict(directory, claim, premises, cache=nli_cache, infer_fn=run_onnx)
 
     def rank_task_passages(self, query, passages):
         """Score an already-authorized task shortlist on the existing numeric model owner."""
@@ -349,7 +353,8 @@ class MemoryRuntime:
         dense=[sum(x*y for x,y in zip(first,v))/(length*math.sqrt(sum(y*y for y in v)) or 1) for v in vectors]
         return {"dense":dense,"reranker":self.models.rerank(query,passages)}
 
-    def __init__(self, vault, state, use_models=True, cache=None, model_backend=None, *, catalog_events=False):
+    def __init__(self, vault, state, use_models=True, cache=None, model_backend=None, *,
+                 catalog_events=False, session_scope=None, session_id=None, clock=None):
         self.vault = canonical_path(vault)
         self.state = Path(state).absolute()
         if str(state) != ':memory:':
@@ -369,7 +374,14 @@ class MemoryRuntime:
         from admission import SCHEMA
         self.db.executescript(SCHEMA)
         self.db.execute('CREATE TABLE IF NOT EXISTS admission_scope_aliases(alias TEXT PRIMARY KEY,identity TEXT NOT NULL,evidence TEXT NOT NULL)')
+        from session_scope import ensure_scope_schema, canonicalize_scope
+        ensure_scope_schema(self.db)
+        from claim_inference import NliMemoCache
+        self._nli_cache = NliMemoCache(db=self.db)
         self.db.commit()
+        self.session_scope = canonicalize_scope(session_scope, strict=True) if session_scope is not None else None
+        self.session_id = session_id
+        self.clock = clock
         self.models = model_backend or (LocalModels(cache or self.state.parent / 'models') if use_models else None)
         from note_catalog import NoteCatalog
         self.catalog=NoteCatalog(self.db,self.vault,parse_note,tokens)
@@ -529,25 +541,31 @@ class MemoryRuntime:
                 self._refresh_scope_aliases(stamp, force=refresh)
             return self._resolve_scope_loaded(scope)
 
-    def _selected(self, scope, after, before, include_history, metadata):
+    def _selected(self, scope, after, before, include_history, metadata, *, bound_mode=False, stats=None):
         from note_catalog import weight
         revision=self.catalog.revision()
         if self._selected_revision!=revision:
             self._selected_cache.clear();self._selected_bytes=0;self._selected_revision=revision
-        identity=json.dumps([scope_key(scope) if scope else None,after,before,include_history,metadata],
+        identity=json.dumps([scope_key(scope) if scope else None,after,before,include_history,metadata,bool(bound_mode)],
                             ensure_ascii=False,sort_keys=True,default=str)
         if identity in self._selected_cache:
             self._selected_cache.move_to_end(identity)
-            return self._selected_cache[identity][0]
-        result=self._select_current(scope,after,before,include_history,metadata)
+            cached, _size, cached_stats = self._selected_cache[identity]
+            if stats is not None:
+                stats.update(cached_stats)
+            return cached
+        local_stats={'scope_filtered':0,'lifecycle_filtered':0}
+        result=self._select_current(scope,after,before,include_history,metadata,bound_mode=bound_mode,stats=local_stats)
+        if stats is not None:
+            stats.update(local_stats)
         size=weight(result)+weight(identity)
         if size<=self.selected_cache_limit:
             while self._selected_cache and (len(self._selected_cache)>=4 or self._selected_bytes+size>self.selected_cache_limit):
                 self._selected_bytes-=self._selected_cache.popitem(last=False)[1][1]
-            self._selected_cache[identity]=(result,size);self._selected_bytes+=size
+            self._selected_cache[identity]=(result,size,local_stats);self._selected_bytes+=size
         return result
 
-    def _select_current(self, scope, after, before, include_history, metadata):
+    def _select_current(self, scope, after, before, include_history, metadata, *, bound_mode=False, stats=None):
         from project_lifecycle import visibility
         result = []
         after, before = date_value(after), date_value(before)
@@ -560,33 +578,45 @@ class MemoryRuntime:
         current = {}
         proofs = {}
         if not include_history and fact_events:
-            for row in self._observations(scope,visibility_data=visibility_data,hashes=hashes):
+            for row in self._observations(scope,visibility_data=visibility_data,hashes=hashes,bound_mode=bound_mode):
                 evidence=row['current_evidence']
                 if evidence:
                     # One current observation, all independent source proofs retained.
                     selected=evidence[-1]
                     current.setdefault(selected['event_id'],[]).append(selected)
                     proofs.setdefault(selected['event_id'],set()).update(h['source'] for h in evidence)
+        scope_filtered=0
+        lifecycle_filtered=0
         for note in notes:
             note=dict(note,governance=governance[note['path']],
                 evidence_sources=governance[note['path']]['evidence_sources'])
-            if note['governance']['state'] in {'quarantined','tombstoned'}:continue
-            if not include_history and not note['governance']['usable_as_current']:continue
+            in_scope = scope_matches(note['scope'], scope, bound=bound_mode)
+            if not in_scope:
+                scope_filtered+=1
+                continue
+            if note['governance']['state'] in {'quarantined','tombstoned'}:
+                lifecycle_filtered+=1
+                continue
+            if not include_history and not note['governance']['usable_as_current']:
+                lifecycle_filtered+=1
+                continue
             if not include_history:
                 from admission import current_content
                 note=dict(note,content=current_content(note),status=note.get('_effective_meta',{}).get('status',note['status']))
             if not include_history:
                 from checkpoint_lifecycle import is_history
-                if is_history(note['meta']):continue
+                if is_history(note['meta']):
+                    lifecycle_filtered+=1
+                    continue
             if note['meta'].get('automatic_capture') and note['meta'].get('source_event') in fact_events:
                 continue  # One event's facts carry its source identity; avoid duplicate derived capture results.
-            if not scope_matches(note['scope'], scope):
-                continue
             if not include_history and note['status'] in {'superseded', 'revoked', 'rejected', 'obsolete'}:
+                lifecycle_filtered+=1
                 continue
             if not include_history and note['meta'].get('memory_event'):
                 active = current.get(note['meta']['memory_event'], [])
                 if not active:
+                    lifecycle_filtered+=1
                     continue
                 note = dict(note,content='\n\n'.join(h['value']+'\n\n> '+h['quote'] for h in active))
                 note['evidence_sources']=sorted(proofs[note['meta']['memory_event']])
@@ -597,10 +627,16 @@ class MemoryRuntime:
             if metadata and any({**note['meta'],**note.get('_effective_meta',{})}.get(k) != v for k, v in metadata.items()):
                 continue
             result.append(note)
+        if stats is not None:
+            stats['scope_filtered']=scope_filtered
+            stats['lifecycle_filtered']=lifecycle_filtered
         if include_history:return result
         # Query scope/time/metadata eligibility comes before representative selection.
         eligible=self._build_view(result,visibility_data,hashes=hashes)
-        return [dict(n,governance=eligible[n['path']],evidence_sources=eligible[n['path']]['evidence_sources']) for n in result if eligible[n['path']]['usable_as_current']]
+        kept=[dict(n,governance=eligible[n['path']],evidence_sources=eligible[n['path']]['evidence_sources']) for n in result if eligible[n['path']]['usable_as_current']]
+        if stats is not None:
+            stats['lifecycle_filtered']+=len(result)-len(kept)
+        return kept
 
     def governance(self, identifier=None, refresh=False, *, deduplicate=True):
         """Current source-derived audit, also used by native search and explicit reads."""
@@ -747,14 +783,16 @@ class MemoryRuntime:
 
     def recall(self, query, *, scope=None, after=None, before=None, include_history=False,
                mode='hybrid', limit=5, page=1, metadata=None, graph_hops=2,rerank_limit=20,include_revision=False,
-               allow_semantic=True,compact=True):
+               allow_semantic=True,compact=True,session_scope=None,session_id=None,clock=None):
         return self._verified_recall(query,scope=scope,after=after,before=before,include_history=include_history,
             mode=mode,limit=limit,page=page,metadata=metadata,graph_hops=graph_hops,rerank_limit=rerank_limit,
-            include_revision=include_revision,allow_semantic=allow_semantic,compact=compact)
+            include_revision=include_revision,allow_semantic=allow_semantic,compact=compact,
+            session_scope=session_scope,session_id=session_id,clock=clock)
 
     def _verified_recall(self, query, *, scope=None, after=None, before=None, include_history=False,
                          mode='hybrid', limit=5, page=1, metadata=None, graph_hops=2,rerank_limit=20,
-                         include_revision=False,allow_semantic=True,compact=True,prepared=None):
+                         include_revision=False,allow_semantic=True,compact=True,prepared=None,
+                         session_scope=None,session_id=None,clock=None):
         if type(compact) is not bool:raise ValueError('compact must be boolean')
         if type(include_revision) is not bool:raise ValueError('include_revision must be boolean')
         if type(allow_semantic) is not bool:raise ValueError('allow_semantic must be boolean')
@@ -767,11 +805,34 @@ class MemoryRuntime:
         if mode not in {'text', 'hybrid', 'vector', 'adaptive'} or not 1 <= limit <= 100 or page < 1:
             raise ValueError('Invalid search mode or pagination')
         if type(graph_hops) is not int or not 0<=graph_hops<=3:raise ValueError('Graph hops must be 0..3')
+        active_session_scope = session_scope if session_scope is not None else getattr(self, 'session_scope', None)
+        active_session_id = session_id if session_id is not None else getattr(self, 'session_id', None)
+        active_clock = clock if clock is not None else getattr(self, 'clock', None)
+        bound_scope = None
+        grant_id = None
+        effective_scope = scope
+        if active_session_scope is not None:
+            from session_scope import SessionScopeGate, out_of_scope_payload
+            gate = SessionScopeGate(self, session_scope=active_session_scope, session_id=active_session_id, clock=active_clock)
+            decision = gate.evaluate_query('memory_recall', scope)
+            bound_scope = decision.bound_scope
+            if not decision.allowed:
+                return out_of_scope_payload(
+                    bound_scope=decision.bound_scope,
+                    tool_name='memory_recall',
+                    requested_scope=str(scope) if scope is not None else None,
+                    scope_filtered=1,
+                    reason=decision.reason,
+                    extra={'results': [], 'total': 0, 'page': page, 'mode': mode, 'lifecycle_filtered': 0},
+                )
+            effective_scope = decision.effective_scope
+            grant_id = decision.grant_id
         for _ in range(2):
             if prepared is not None:prepared.clear()
-            revision,result=self._recall(query,scope=scope,after=after,before=before,include_history=include_history,
+            revision,result=self._recall(query,scope=effective_scope,after=after,before=before,include_history=include_history,
                 mode=mode,limit=limit,page=page,metadata=metadata,graph_hops=graph_hops,
-                rerank_limit=rerank_limit,allow_semantic=allow_semantic,compact=compact,prepared=prepared)
+                rerank_limit=rerank_limit,allow_semantic=allow_semantic,compact=compact,prepared=prepared,
+                bound_scope=bound_scope,grant_id=grant_id)
             sources={r['permalink'] for r in result['results']}
             sources.update(s for r in result['results'] for s in r['evidence_sources'])
             with self.lock:
@@ -787,11 +848,14 @@ class MemoryRuntime:
                     **({'catalog_revision':self._query_revision_value()} if include_revision else {})}
 
     def _recall(self, query, *, scope, after, before, include_history, mode, limit, page,
-                metadata, graph_hops, rerank_limit, allow_semantic, compact=True, prepared=None):
+                metadata, graph_hops, rerank_limit, allow_semantic, compact=True, prepared=None,
+                bound_scope=None, grant_id=None):
         passages={}
+        select_stats={'scope_filtered':0,'lifecycle_filtered':0}
+        bound_mode = bound_scope is not None
         with self.lock,self._catalog_read():
             revision=self.catalog.revision()
-            notes = self._selected(scope, after, before, include_history, metadata)
+            notes = self._selected(scope, after, before, include_history, metadata, bound_mode=bound_mode, stats=select_stats)
             # Deduplicate BEFORE ranking/pagination and prefer current/newest source versions.
             by_id = {}
             for note in sorted(notes, key=lambda n: (n['date'], n['path'])):
@@ -999,14 +1063,19 @@ class MemoryRuntime:
             for p in page_ids:
                 note=by_id[p]
                 prepared[note['path']]=(self._evidence_identity(note),excerpts[p][1])
-        results = [{'title': by_id[p]['title'], 'permalink': p, 'path': by_id[p]['path'],
+        from session_scope import annotate_record, build_history_hint
+        results = [annotate_record({'title': by_id[p]['title'], 'permalink': p, 'path': by_id[p]['path'],
                     'excerpt': excerpts[p][1], 'excerpt_start': excerpts[p][0], 'date': by_id[p]['date'],
                     'status': by_id[p]['status'], 'scope': by_id[p]['scope'],
                     'governance':governance_summary(by_id[p]['governance']),'evidence_sources':list(by_id[p]['evidence_sources']),
                     'score': ranks[p], 'retrieval': reasons[p],
                     'time_provenance':deepcopy(by_id[p].get('time_provenance')),
                     'source_session':by_id[p]['meta'].get('session_id'),
-                    'source_event':by_id[p]['meta'].get('source_event') or by_id[p]['meta'].get('memory_event')} for p in page_ids]
+                    'source_event':by_id[p]['meta'].get('source_event') or by_id[p]['meta'].get('memory_event')},
+                    scope=by_id[p]['scope'],
+                    bound_scope=bound_scope,
+                    is_current=bool(by_id[p]['governance'].get('usable_as_current')),
+                    grant_id=grant_id) for p in page_ids]
         for row in results:
             if row['path'] in by_topic_path:
                 row['topics']=sorted(by_topic_path[row['path']])
@@ -1015,9 +1084,20 @@ class MemoryRuntime:
             if not row['excerpt_complete'] and not include_history:
                 from native_lifecycle import readback
                 row['readback'] = readback(source)
+        hint = build_history_hint(
+            total=len(order),
+            scope_filtered=select_stats['scope_filtered'],
+            lifecycle_filtered=select_stats['lifecycle_filtered'],
+            bound_scope=bound_scope,
+            include_history=include_history,
+        )
         return revision, {'results': results, 'total': len(order), 'page': page, 'mode': mode,
                 'model': None if routing and not routing['model_attempted'] else getattr(self.models, 'embedding_name', None),
                 **({'routing':routing} if routing else {}),
+                'scope_filtered': select_stats['scope_filtered'],
+                'lifecycle_filtered': select_stats['lifecycle_filtered'],
+                **({'bound_scope': bound_scope} if bound_scope is not None else {}),
+                **({'history_hint': hint} if hint is not None else {}),
                 'evidence_boundary': 'Retrieved history; verify applicability against current instructions.'}
 
     @staticmethod
@@ -1131,9 +1211,18 @@ class MemoryRuntime:
         self._events_revision=revision
 
     def observations(self, scope=None, *, as_of=None, include_history=False):
-        return self._observations(scope,as_of=as_of,include_history=include_history)
+        bound_mode = False
+        if getattr(self, 'session_scope', None) is not None:
+            from session_scope import SessionScopeGate
+            gate = SessionScopeGate(self, session_scope=self.session_scope, session_id=self.session_id, clock=self.clock)
+            decision = gate.evaluate_query('observations', scope)
+            if not decision.allowed:
+                return []
+            scope = decision.effective_scope
+            bound_mode = True
+        return self._observations(scope,as_of=as_of,include_history=include_history,bound_mode=bound_mode)
 
-    def _observations(self, scope=None, *, as_of=None, include_history=False, visibility_data=None, hashes=None):
+    def _observations(self, scope=None, *, as_of=None, include_history=False, visibility_data=None, hashes=None, bound_mode=False):
         from admission import current_content
         from project_lifecycle import visibility
         from temporal_answers import cutoff, event_time, time_interval
@@ -1161,7 +1250,7 @@ class MemoryRuntime:
                 for claim in payload['claims']:
                     if claim['quote'] not in approved or claim['value'] not in approved:continue
                     claim_scope = reviewed[row['id']]['scope']
-                    if not scope_matches(claim_scope, scope):
+                    if not scope_matches(claim_scope, scope, bound=bound_mode):
                         continue
                     from knowledge_lifecycle import applicable
                     key = (scope_key(claim_scope), concept_key(claim['subject']), concept_key(claim['predicate']),applicable(claim))

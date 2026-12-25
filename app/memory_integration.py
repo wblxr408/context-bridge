@@ -12,7 +12,7 @@ def mcp_result(value):
             'structuredContent':{'result':value},'isError':False}
 
 
-def dispatch(memory, name, args, generator=None):
+def dispatch(memory, name, args, generator=None, *, session_scope=None, session_id=None, clock=None):
     if name == 'search_notes':
         # Preserve contracts outside the configured main bank or outside this adapter's scope.
         if args.get('project_id') or args.get('project') not in (None,'main') or args.get('search_all_projects'):
@@ -34,12 +34,23 @@ def dispatch(memory, name, args, generator=None):
         after=args.get('after_date')
         if after and not str(after)[:4].isdigit():
             return None
-        found=memory.recall(args['query'],mode=mode,page=args.get('page',1),limit=args.get('page_size',10),after=after,metadata=filters)
+        found=memory.recall(args['query'],scope=args.get('scope'),mode=mode,page=args.get('page',1),limit=args.get('page_size',10),
+                            after=after,metadata=filters,session_scope=session_scope,session_id=session_id,clock=clock)
+        if found.get('out_of_scope'):
+            from native_lifecycle import mcp_error
+            return mcp_error(found)
         found.update(current_page=found['page'],page_size=args.get('page_size',10),total_is_exact=True,
                      has_more=found['page']*args.get('page_size',10)<found['total'])
         return mcp_result(found)
     if name=='memory_recall':
-        return mcp_result(memory.recall(**{'compact':False,**args}))
+        recall_args={'compact':False,**args}
+        if session_scope is not None:
+            recall_args.update(session_scope=session_scope,session_id=session_id,clock=clock)
+        found=memory.recall(**recall_args)
+        if isinstance(found,dict) and found.get('out_of_scope'):
+            from native_lifecycle import mcp_error
+            return mcp_error(found)
+        return mcp_result(found)
     if name=='memory_governance':
         return mcp_result(memory.governance(**args))
     if name=='memory_reflect':
