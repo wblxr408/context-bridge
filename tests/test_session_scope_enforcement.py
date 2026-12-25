@@ -786,6 +786,354 @@ class SandboxScopeEnforcementTests(unittest.TestCase):
         self.assertIn("out_of_scope_directory", audit_reasons)
         self.assertIn("unverified_read_withheld", audit_reasons)
 
+    # --- Verifier regression tests (Findings 1-4) ---
+    def test_verifier_finding_1_runtime_recall_cannot_override_session_scope_or_clock(self):
+        from session_scope import issue_scope_grant
+
+        self.write_note(
+            "parent/parent_secret",
+            "PARENT_ONLY_SECRET_999 belongs to d:/sandbox only.",
+            scope="d:/sandbox",
+            approved=True,
+        )
+        sub_adapter = Adapter(
+            self.memory,
+            self.config,
+            self.root,
+            session_scope="d:/sandbox/sub",
+            session_id="sess-sub-001",
+            clock=self.clock,
+        )
+        # Attempt to override session_scope to parent or None via engineering/runtime kwargs
+        for injected in (
+            {"session_scope": "d:/sandbox"},
+            {"session_scope": None},
+            {"session_scope": "d:/other-repo", "scope": "d:/other-repo"},
+        ):
+            reply = sub_adapter.request(
+                {
+                    "jsonrpc": "2.0",
+                    "id": "rpc-override",
+                    "method": "engineering/runtime",
+                    "params": {
+                        "name": "recall",
+                        "args": ["PARENT_ONLY_SECRET_999"],
+                        "kwargs": {"mode": "text", **injected},
+                    },
+                }
+            )
+            body = _payload(reply)
+            self.assertEqual(body.get("results", []), [], f"Injected kwargs {injected} leaked parent/foreign data")
+            self.assertNotIn("PARENT_ONLY_SECRET_999", json.dumps(body))
+
+        # Attempt to revive an expired grant by injecting a past clock
+        issue_scope_grant(
+            self.memory.db,
+            "d:/sandbox",
+            duration_minutes=10,
+            issued_by="user:alice",
+            reason="Short grant",
+            session_id="sess-sub-001",
+            bound_scope="d:/sandbox/sub",
+            now=self.clock(),
+        )
+        past_clock = lambda: self.now[0] - timedelta(minutes=5)
+        self.now[0] = self.now[0] + timedelta(minutes=20)
+        forged_clock_reply = sub_adapter.request(
+            {
+                "jsonrpc": "2.0",
+                "id": "rpc-clock",
+                "method": "engineering/runtime",
+                "params": {
+                    "name": "recall",
+                    "args": ["PARENT_ONLY_SECRET_999"],
+                    "kwargs": {"scope": "d:/sandbox", "mode": "text", "clock": past_clock},
+                },
+            }
+        )
+        self.assertTrue(forged_clock_reply["result"]["isError"])
+        self.assertEqual(_payload(forged_clock_reply)["error_code"], "out_of_scope")
+        self.assertNotIn("PARENT_ONLY_SECRET_999", json.dumps(forged_clock_reply))
+
+        # Also verify tools/call memory_recall ignores caller-injected session_scope=None
+        tool_reply = sub_adapter.request(
+            {
+                "jsonrpc": "2.0",
+                "id": "tool-override",
+                "method": "tools/call",
+                "params": {
+                    "name": "memory_recall",
+                    "arguments": {"query": "PARENT_ONLY_SECRET_999", "mode": "text", "session_scope": None},
+                },
+            }
+        )
+        self.assertEqual(_payload(tool_reply)["results"], [])
+
+    def test_verifier_finding_2_subscope_reflect_page_and_observations_do_not_leak_parent(self):
+        self.write_note(
+            "parent/parent_secret",
+            "PARENT_ONLY_SECRET_999 parent-scope decision.",
+            scope="d:/sandbox",
+            approved=True,
+        )
+        self.write_note(
+            "sandbox-sub/sub_rule",
+            "SUB_ONLY_RULE_777 nested sub-scope decision.",
+            scope="d:/sandbox/sub",
+            approved=True,
+        )
+        # Retain an admitted observation fact in parent d:/sandbox
+        retained = self.memory.retain(
+            "parent-fact-ev",
+            [
+                {
+                    "subject": "ParentObs",
+                    "predicate": "secret_policy",
+                    "value": "PARENT_OBS_SECRET_888",
+                    "quote": "PARENT_OBS_SECRET_888",
+                    "source": "user",
+                    "scope": "d:/sandbox",
+                }
+            ],
+            {"user": "PARENT_OBS_SECRET_888", "final": ""},
+            "2026-12-20T00:00:00Z",
+        )
+        admit_note(self.memory, Path(retained["source"]), scope="d:/sandbox")
+
+        # Shared MemoryRuntime has session_scope=None (as in mcp_proxy.main())
+        self.assertIsNone(self.memory.session_scope)
+        sub_adapter = Adapter(
+            self.memory,
+            self.config,
+            self.root,
+            session_scope="d:/sandbox/sub",
+            session_id="sess-sub-002",
+            clock=self.clock,
+        )
+
+        # 1. tools/call memory_reflect (current and historical temporal_answers path) must NOT see parent note
+        for extra in ({}, {"history": True}):
+            ref_reply = sub_adapter.request(
+                {
+                    "jsonrpc": "2.0",
+                    "id": "ref-parent",
+                    "method": "tools/call",
+                    "params": {
+                        "name": "memory_reflect",
+                        "arguments": {"query": "PARENT_ONLY_SECRET_999", **extra},
+                    },
+                }
+            )
+            ref_body = _payload(ref_reply)
+            self.assertEqual(ref_body["status"], "insufficient_evidence", ref_body)
+            self.assertEqual(ref_body["citations"], [])
+            self.assertNotIn("PARENT_ONLY_SECRET_999", json.dumps(ref_body))
+
+        # 2. tools/call memory_knowledge_page must NOT materialize parent note
+        page_reply = sub_adapter.request(
+            {
+                "jsonrpc": "2.0",
+                "id": "page-parent",
+                "method": "tools/call",
+                "params": {
+                    "name": "memory_knowledge_page",
+                    "arguments": {"name": "leak-test", "query": "parent-scope decision", "refresh": True},
+                },
+            }
+        )
+        page_body = _payload(page_reply)
+        self.assertEqual(page_body["status"], "refresh_rejected")
+        self.assertIsNone(page_body["content"])
+        self.assertEqual(page_body["citations"], [])
+        self.assertNotIn("PARENT_ONLY_SECRET_999", json.dumps(page_body))
+
+        # 3. engineering/runtime observations, reflect, and page must NOT leak parent note or observation
+        obs_reply = sub_adapter.request(
+            {
+                "jsonrpc": "2.0",
+                "id": "rpc-obs",
+                "method": "engineering/runtime",
+                "params": {"name": "observations", "args": [], "kwargs": {}},
+            }
+        )
+        self.assertNotIn("PARENT_OBS_SECRET_888", json.dumps(_payload(obs_reply)))
+
+        rpc_ref = sub_adapter.request(
+            {
+                "jsonrpc": "2.0",
+                "id": "rpc-ref",
+                "method": "engineering/runtime",
+                "params": {"name": "reflect", "args": ["parent-scope decision"], "kwargs": {}},
+            }
+        )
+        self.assertEqual(_payload(rpc_ref)["status"], "insufficient_evidence")
+        self.assertNotIn("PARENT_ONLY_SECRET_999", json.dumps(rpc_ref))
+
+        rpc_page = sub_adapter.request(
+            {
+                "jsonrpc": "2.0",
+                "id": "rpc-page",
+                "method": "engineering/runtime",
+                "params": {"name": "page", "args": ["rpc-leak", "parent-scope decision"], "kwargs": {"refresh": True}},
+            }
+        )
+        self.assertEqual(_payload(rpc_page)["status"], "refresh_rejected")
+        self.assertIsNone(_payload(rpc_page)["content"])
+        self.assertEqual(_payload(rpc_page)["citations"], [])
+        self.assertNotIn("PARENT_ONLY_SECRET_999", json.dumps(rpc_page))
+
+        # 4. In-scope sub-scope reflect & page STILL succeed cleanly, and shared self.memory remains unmutated
+        ok_ref = sub_adapter.request(
+            {
+                "jsonrpc": "2.0",
+                "id": "ref-sub-ok",
+                "method": "engineering/runtime",
+                "params": {"name": "reflect", "args": ["SUB_ONLY_RULE_777"], "kwargs": {}},
+            }
+        )
+        self.assertIn("main/sandbox-sub/sub_rule", _payload(ok_ref)["citations"])
+        self.assertIn("SUB_ONLY_RULE_777", _payload(ok_ref)["answer"])
+        ok_page = sub_adapter.request(
+            {
+                "jsonrpc": "2.0",
+                "id": "page-sub-ok",
+                "method": "engineering/runtime",
+                "params": {"name": "page", "args": ["sub-ok", "SUB_ONLY_RULE_777"], "kwargs": {"refresh": True}},
+            }
+        )
+        self.assertEqual(_payload(ok_page)["status"], "current")
+        self.assertIn("main/sandbox-sub/sub_rule", _payload(ok_page)["citations"])
+        self.assertIsNone(self.memory.session_scope)
+
+    def test_verifier_finding_3_unrecognized_listing_dict_fails_closed_and_audits(self):
+        from session_scope import read_scope_audit
+
+        for tool_name in ("bm_list", "bm_find"):
+            req_id = f"weird-{tool_name}"
+            _, immediate = self.call_tool(tool_name, {"project": "main", "path": "/"}, identity=req_id)
+            self.assertIsNone(immediate)
+            reply = self.reply_native(req_id, {"items": ["other/secret.md"]})
+            self.assertTrue(reply["result"]["isError"], f"{tool_name} unrecognized shape must fail closed")
+            body = _payload(reply)
+            self.assertEqual(body["error_code"], "out_of_scope")
+            self.assertEqual(body["reason"], "unverified_listing_withheld")
+            self.assertNotIn("other/secret.md", json.dumps(body))
+
+        entries = read_scope_audit(self.memory.db, limit=10)
+        self.assertTrue(any(e["tool_name"] == "bm_list" and e["reason"] == "unverified_listing_withheld" for e in entries))
+        self.assertTrue(any(e["tool_name"] == "bm_find" and e["reason"] == "unverified_listing_withheld" for e in entries))
+
+    def test_verifier_finding_4_source_bindings_and_validate_sources_enforce_scope(self):
+        from session_scope import issue_scope_grant, read_scope_audit
+
+        self.write_note(
+            "parent/parent_secret",
+            "PARENT_ONLY_SECRET_999 parent binding target.",
+            scope="d:/sandbox",
+            approved=True,
+        )
+        real_parent_bindings = self.memory.source_bindings(["main/parent/parent_secret"])
+        real_sub_bindings = self.memory.source_bindings(["main/sandbox-sub/nested"])
+        self.assertEqual(len(real_parent_bindings), 1)
+        self.assertEqual(len(real_sub_bindings), 1)
+
+        sub_adapter = Adapter(
+            self.memory,
+            self.config,
+            self.root,
+            session_scope="d:/sandbox/sub",
+            session_id="sess-sub-004",
+            clock=self.clock,
+        )
+
+        # 1. Explicit out-of-scope source_bindings returns [] (zero path/version leak) + logs denied
+        denied_sb = sub_adapter.request(
+            {
+                "jsonrpc": "2.0",
+                "id": "sb-parent",
+                "method": "engineering/runtime",
+                "params": {"name": "source_bindings", "args": [["main/parent/parent_secret"]], "kwargs": {}},
+            }
+        )
+        self.assertEqual(_payload(denied_sb), [])
+        self.assertNotIn("parent_secret", json.dumps(denied_sb))
+
+        # 2. Unfiltered source_bindings() returns only d:/sandbox/sub + global bindings
+        all_sb = sub_adapter.request(
+            {
+                "jsonrpc": "2.0",
+                "id": "sb-all",
+                "method": "engineering/runtime",
+                "params": {"name": "source_bindings", "args": [], "kwargs": {}},
+            }
+        )
+        all_sources = {b["source"] for b in _payload(all_sb)}
+        self.assertIn("main/sandbox-sub/nested", all_sources)
+        self.assertIn("main/global-dir/a2abreak", all_sources)
+        self.assertNotIn("main/parent/parent_secret", all_sources)
+        self.assertNotIn("main/other-only/secret", all_sources)
+
+        # 3. validate_sources on out-of-scope binding returns False (no existence/version oracle) + logs denied
+        denied_val = sub_adapter.request(
+            {
+                "jsonrpc": "2.0",
+                "id": "val-parent",
+                "method": "engineering/runtime",
+                "params": {"name": "validate_sources", "args": [real_parent_bindings], "kwargs": {}},
+            }
+        )
+        self.assertIs(_payload(denied_val), False)
+
+        # 4. validate_sources on in-scope binding returns True
+        ok_val = sub_adapter.request(
+            {
+                "jsonrpc": "2.0",
+                "id": "val-sub",
+                "method": "engineering/runtime",
+                "params": {"name": "validate_sources", "args": [real_sub_bindings], "kwargs": {}},
+            }
+        )
+        self.assertIs(_payload(ok_val), True)
+
+        # 5. Audit log recorded both denials, and active grant allows access + logs allowed_via_grant
+        entries = read_scope_audit(self.memory.db, limit=10)
+        tools_denied = {(e["tool_name"], e["decision"]) for e in entries}
+        self.assertIn(("source_bindings", "denied"), tools_denied)
+        self.assertIn(("validate_sources", "denied"), tools_denied)
+
+        grant = issue_scope_grant(
+            self.memory.db,
+            "d:/sandbox",
+            duration_minutes=30,
+            issued_by="user:alice",
+            reason="Verify parent binding under grant",
+            session_id="sess-sub-004",
+            bound_scope="d:/sandbox/sub",
+            now=self.clock(),
+        )
+        granted_sb = sub_adapter.request(
+            {
+                "jsonrpc": "2.0",
+                "id": "sb-granted",
+                "method": "engineering/runtime",
+                "params": {"name": "source_bindings", "args": [["main/parent/parent_secret"]], "kwargs": {}},
+            }
+        )
+        self.assertEqual(len(_payload(granted_sb)), 1)
+        granted_val = sub_adapter.request(
+            {
+                "jsonrpc": "2.0",
+                "id": "val-granted",
+                "method": "engineering/runtime",
+                "params": {"name": "validate_sources", "args": [real_parent_bindings], "kwargs": {}},
+            }
+        )
+        self.assertIs(_payload(granted_val), True)
+        after_entries = read_scope_audit(self.memory.db, limit=10)
+        granted_pairs = {(e["tool_name"], e["decision"], e["grant_id"]) for e in after_entries}
+        self.assertIn(("source_bindings", "allowed_via_grant", grant["grant_id"]), granted_pairs)
+        self.assertIn(("validate_sources", "allowed_via_grant", grant["grant_id"]), granted_pairs)
+
 
 class SandboxStdioE2ETests(unittest.TestCase):
     """End-to-end stdio verification through real mcp_proxy.py + Basic Memory."""

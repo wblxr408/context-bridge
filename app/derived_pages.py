@@ -10,7 +10,7 @@ from uuid import uuid4,uuid5,NAMESPACE_URL
 PAGE_EVIDENCE = 'complete-scoped-evidence-v1'
 
 
-def _complete_legacy_projection(memory, previous, scope):
+def _complete_legacy_projection(memory, previous, scope, *, bound_mode=False):
     """Reuse a proven full, local projection without re-running a model."""
     if ('scoped_inputs' not in previous or
             previous.get('validation',{}).get('coverage')!='exact_evidence_only'):
@@ -20,7 +20,7 @@ def _complete_legacy_projection(memory, previous, scope):
     from capture_sanitizer import sanitize_capture
     bodies={}
     with memory._catalog_read():
-        for note in memory._selected(scope,None,None,False,None):
+        for note in memory._selected(scope,None,None,False,None,bound_mode=bound_mode):
             source=note['permalink']
             if source not in citations:continue
             if source in bodies or note['meta'].get('memory_event'):return False
@@ -61,7 +61,7 @@ def rule_inputs(state,sources):
     return {"rules":bindings,"blocked":blocked}
 
 
-def scoped_inputs(memory, scope):
+def scoped_inputs(memory, scope, *, bound_mode=False):
     """Conservatively bind all eligible inputs that can affect this scope.
 
     Semantic recall can make a newly added note relevant without lexical overlap,
@@ -69,13 +69,13 @@ def scoped_inputs(memory, scope):
     Review identity is separate from the unchanged Markdown source version.
     """
     with memory._catalog_read():
-        notes = memory._selected(scope, None, None, False, None)
+        notes = memory._selected(scope, None, None, False, None, bound_mode=bound_mode)
         return sorted([[note['path'], memory.catalog.source_version(note['path']),
                         note['permalink'], note['scope'], note.get('_admission', {}).get('review_id'),
                         sorted(note.get('evidence_sources', []))] for note in notes], key=lambda row: row[0])
 
 
-def page(memory,name,query,scope,identity,*,refresh=False,generator=None,history=False,version=None):
+def page(memory,name,query,scope,identity,*,refresh=False,generator=None,history=False,version=None,bound_mode=False):
     from memory_runtime import atomic_text,markdown,parse_note
     db=memory.db
     for statement in TABLES:db.execute(statement)
@@ -97,7 +97,13 @@ def page(memory,name,query,scope,identity,*,refresh=False,generator=None,history
     if version:
         row=db.execute('SELECT payload FROM memory_page_versions WHERE name=? AND id=?',(identity,version)).fetchone()
         if row is None:raise ValueError('Unknown page version in this scope')
-        return {'name':name,'scope':scope or 'global','historical':True,'stale':True,**json.loads(row[0])}
+        loaded=json.loads(row[0])
+        if bound_mode and loaded.get('citations'):
+            from session_scope import note_in_scope
+            by_source={r['source']:r for r in memory.governance(deduplicate=False)['records']}
+            if any(c not in by_source or not note_in_scope(by_source[c].get('scope'), scope) for c in loaded['citations']):
+                raise ValueError('Historical page version cites sources outside bound scope')
+        return {'name':name,'scope':scope or 'global','historical':True,'stale':True,**loaded}
     previous=None
     if current:
         previous=json.loads(db.execute('SELECT payload FROM memory_page_versions WHERE name=? AND id=?',(identity,current['version'])).fetchone()[0])
@@ -108,13 +114,13 @@ def page(memory,name,query,scope,identity,*,refresh=False,generator=None,history
         if not sources_current:
             with db:db.execute("UPDATE memory_page_current SET invalid_reason=coalesce(invalid_reason,'source_changed') WHERE name=? AND version=?",
                                (identity,current['version']))
-    inputs = scoped_inputs(memory, scope)
+    inputs = scoped_inputs(memory, scope, bound_mode=bound_mode)
     generation=memory._generation()
     input_change = previous and (previous['scoped_inputs'] != inputs if 'scoped_inputs' in previous
                                  else previous['generation'] != generation)
     stale=not previous or not sources_current or bool(current['invalid_reason']) or bool(input_change) or previous['query']!=query
     partial_cache=bool(not stale and previous.get('evidence_policy')!=PAGE_EVIDENCE
-                       and not _complete_legacy_projection(memory, previous, scope))
+                       and not _complete_legacy_projection(memory, previous, scope, bound_mode=bound_mode))
     stale=stale or partial_cache
     stable=uuid5(NAMESPACE_URL,identity).hex
     projection=memory._managed_path('engineering/knowledge-pages',stable+'.md')
@@ -134,12 +140,12 @@ def page(memory,name,query,scope,identity,*,refresh=False,generator=None,history
         candidate={};attempt=uuid4().hex;failure=None
         try:
             source_versions=memory.source_bindings()
-            candidate=memory.reflect(query,scope,generator)
+            candidate=memory.reflect(query,scope,generator,bound_mode=bound_mode)
             if candidate.get('status')=='insufficient_evidence':raise ValueError('insufficient_evidence')
             bindings=[b for b in source_versions if b['source'] in candidate['citations']]
             if set(b['source'] for b in bindings)!=set(candidate['citations']) or not memory.validate_sources(bindings):
                 raise ValueError('source_changed_during_generation')
-            if scoped_inputs(memory, scope) != inputs:raise ValueError('source_changed_during_generation')
+            if scoped_inputs(memory, scope, bound_mode=bound_mode) != inputs:raise ValueError('source_changed_during_generation')
             authority=rule_inputs(memory.state,candidate['citations'])
             if authority["blocked"]:raise ValueError('source_changed_during_generation')
             revision=uuid4().hex
@@ -155,7 +161,7 @@ def page(memory,name,query,scope,identity,*,refresh=False,generator=None,history
                 db.execute('BEGIN IMMEDIATE')
                 now_current=db.execute('SELECT version FROM memory_page_current WHERE name=?',(identity,)).fetchone()
                 if (now_current[0] if now_current else None)!=(current['version'] if current else None):raise ValueError('page_changed_during_generation')
-                if not memory.validate_sources(bindings) or scoped_inputs(memory, scope) != inputs or rule_inputs(memory.state,candidate["citations"])!=authority:raise ValueError('source_changed_before_publish')
+                if not memory.validate_sources(bindings) or scoped_inputs(memory, scope, bound_mode=bound_mode) != inputs or rule_inputs(memory.state,candidate["citations"])!=authority:raise ValueError('source_changed_before_publish')
                 db.execute('INSERT INTO memory_page_versions VALUES(?,?,?,?)',(identity,revision,json.dumps(value,ensure_ascii=False),datetime.now(timezone.utc).isoformat()))
                 db.execute('INSERT OR REPLACE INTO memory_pages VALUES(?,?,?,?,?,?)',(identity,query,scope or 'global',generation,value['content'],json.dumps(value['citations'])))
                 db.execute('INSERT OR REPLACE INTO memory_page_current VALUES(?,?,NULL)',(identity,revision))

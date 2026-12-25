@@ -783,16 +783,16 @@ class MemoryRuntime:
 
     def recall(self, query, *, scope=None, after=None, before=None, include_history=False,
                mode='hybrid', limit=5, page=1, metadata=None, graph_hops=2,rerank_limit=20,include_revision=False,
-               allow_semantic=True,compact=True,session_scope=None,session_id=None,clock=None):
+               allow_semantic=True,compact=True,session_scope=None,session_id=None,clock=None,bound_mode=False):
         return self._verified_recall(query,scope=scope,after=after,before=before,include_history=include_history,
             mode=mode,limit=limit,page=page,metadata=metadata,graph_hops=graph_hops,rerank_limit=rerank_limit,
             include_revision=include_revision,allow_semantic=allow_semantic,compact=compact,
-            session_scope=session_scope,session_id=session_id,clock=clock)
+            session_scope=session_scope,session_id=session_id,clock=clock,bound_mode=bound_mode)
 
     def _verified_recall(self, query, *, scope=None, after=None, before=None, include_history=False,
                          mode='hybrid', limit=5, page=1, metadata=None, graph_hops=2,rerank_limit=20,
                          include_revision=False,allow_semantic=True,compact=True,prepared=None,
-                         session_scope=None,session_id=None,clock=None):
+                         session_scope=None,session_id=None,clock=None,bound_mode=False):
         if type(compact) is not bool:raise ValueError('compact must be boolean')
         if type(include_revision) is not bool:raise ValueError('include_revision must be boolean')
         if type(allow_semantic) is not bool:raise ValueError('allow_semantic must be boolean')
@@ -827,12 +827,13 @@ class MemoryRuntime:
                 )
             effective_scope = decision.effective_scope
             grant_id = decision.grant_id
+        effective_bound_mode = bool(bound_mode or bound_scope is not None)
         for _ in range(2):
             if prepared is not None:prepared.clear()
             revision,result=self._recall(query,scope=effective_scope,after=after,before=before,include_history=include_history,
                 mode=mode,limit=limit,page=page,metadata=metadata,graph_hops=graph_hops,
                 rerank_limit=rerank_limit,allow_semantic=allow_semantic,compact=compact,prepared=prepared,
-                bound_scope=bound_scope,grant_id=grant_id)
+                bound_scope=bound_scope,grant_id=grant_id,bound_mode=effective_bound_mode)
             sources={r['permalink'] for r in result['results']}
             sources.update(s for r in result['results'] for s in r['evidence_sources'])
             with self.lock:
@@ -849,13 +850,13 @@ class MemoryRuntime:
 
     def _recall(self, query, *, scope, after, before, include_history, mode, limit, page,
                 metadata, graph_hops, rerank_limit, allow_semantic, compact=True, prepared=None,
-                bound_scope=None, grant_id=None):
+                bound_scope=None, grant_id=None, bound_mode=False):
         passages={}
         select_stats={'scope_filtered':0,'lifecycle_filtered':0}
-        bound_mode = bound_scope is not None
+        effective_bound_mode = bool(bound_mode or bound_scope is not None)
         with self.lock,self._catalog_read():
             revision=self.catalog.revision()
-            notes = self._selected(scope, after, before, include_history, metadata, bound_mode=bound_mode, stats=select_stats)
+            notes = self._selected(scope, after, before, include_history, metadata, bound_mode=effective_bound_mode, stats=select_stats)
             # Deduplicate BEFORE ranking/pagination and prefer current/newest source versions.
             by_id = {}
             for note in sorted(notes, key=lambda n: (n['date'], n['path'])):
@@ -1210,8 +1211,8 @@ class MemoryRuntime:
                 self.db.execute('INSERT INTO memory_events VALUES(?,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload WHERE payload!=excluded.payload', (event,payload))
         self._events_revision=revision
 
-    def observations(self, scope=None, *, as_of=None, include_history=False):
-        bound_mode = False
+    def observations(self, scope=None, *, as_of=None, include_history=False, bound_mode=False):
+        effective_bound_mode = bool(bound_mode)
         if getattr(self, 'session_scope', None) is not None:
             from session_scope import SessionScopeGate
             gate = SessionScopeGate(self, session_scope=self.session_scope, session_id=self.session_id, clock=self.clock)
@@ -1219,8 +1220,8 @@ class MemoryRuntime:
             if not decision.allowed:
                 return []
             scope = decision.effective_scope
-            bound_mode = True
-        return self._observations(scope,as_of=as_of,include_history=include_history,bound_mode=bound_mode)
+            effective_bound_mode = True
+        return self._observations(scope,as_of=as_of,include_history=include_history,bound_mode=effective_bound_mode)
 
     def _observations(self, scope=None, *, as_of=None, include_history=False, visibility_data=None, hashes=None, bound_mode=False):
         from admission import current_content
@@ -1334,7 +1335,18 @@ class MemoryRuntime:
                 self.db.execute('DELETE FROM memory_events WHERE id=?', (event_id,))
             self._publish_observations()
 
-    def reflect(self, query, scope=None, generator=None, *, as_of=None, history=False):
+    def reflect(self, query, scope=None, generator=None, *, as_of=None, history=False, bound_mode=False):
+        effective_bound_mode = bool(bound_mode)
+        if getattr(self, 'session_scope', None) is not None:
+            from session_scope import SessionScopeGate, out_of_scope_payload
+            gate = SessionScopeGate(self, session_scope=self.session_scope, session_id=self.session_id, clock=self.clock)
+            decision = gate.evaluate_query('memory_reflect', scope)
+            if not decision.allowed:
+                return out_of_scope_payload(bound_scope=decision.bound_scope, tool_name='memory_reflect',
+                    requested_scope=str(scope) if scope is not None else None, scope_filtered=1, reason=decision.reason,
+                    extra={'status': 'out_of_scope', 'answer': '', 'citations': []})
+            scope = decision.effective_scope
+            effective_bound_mode = True
         with self.lock:
             self.db.execute('''CREATE TABLE IF NOT EXISTS memory_derivation_attempts(
                 id TEXT PRIMARY KEY,query TEXT,scope TEXT,status TEXT,candidate TEXT,report TEXT,created TEXT)''')
@@ -1345,8 +1357,8 @@ class MemoryRuntime:
                 return candidate['response']
             try:
                 from temporal_answers import answer
-                result=answer(self,query,scope,as_of,history)
-                if result is None:result=self._reflect_grounded(query,scope,capture if generator else None)
+                result=answer(self,query,scope,as_of,history,bound_mode=effective_bound_mode)
+                if result is None:result=self._reflect_grounded(query,scope,capture if generator else None,bound_mode=effective_bound_mode)
                 from derived_pages import rule_inputs
                 if not history and not as_of and rule_inputs(self.state,result.get("citations",[]))["blocked"]:
                     result={"status":"insufficient_evidence","answer":"所引规则已失效或暂时无法核对。","citations":[]}
@@ -1365,13 +1377,13 @@ class MemoryRuntime:
         return (note['permalink'],note['scope'],note['_admission']['review_id'],
                 note['content'],tuple(note['evidence_sources']))
 
-    def _reflect_grounded(self, query, scope=None, generator=None):
+    def _reflect_grounded(self, query, scope=None, generator=None, *, bound_mode=False):
         from fidelity import residue,validate
         prepared={}
-        retrieved = self._verified_recall(query,scope=scope,limit=8,compact=False,prepared=prepared)
+        retrieved = self._verified_recall(query,scope=scope,limit=8,compact=False,prepared=prepared,bound_mode=bound_mode)
         query_terms = set(tokens(query))
         def related_observations():
-            return [row for row in self.observations(scope) if row['current_evidence'] and
+            return [row for row in self.observations(scope,bound_mode=bound_mode) if row['current_evidence'] and
                     set(tokens(row['subject']+' '+row['predicate']+' '+row['current'])) & query_terms]
         observation_revision=self.catalog.revision()
         relevant=related_observations()
@@ -1388,9 +1400,9 @@ class MemoryRuntime:
             if set(b['source'] for b in bindings)!=set(citations) or not self.validate_sources(bindings):
                 raise ValueError('source_changed_during_generation')
             if generator:
-                inputs = scoped_inputs(self,scope)
+                inputs = scoped_inputs(self,scope,bound_mode=bound_mode)
             selected=[]
-            for note in self._selected(scope,None,None,False,None):
+            for note in self._selected(scope,None,None,False,None,bound_mode=bound_mode):
                 if note['permalink'] not in citations:continue
                 previous=prepared.pop(note['path'],None)
                 if previous is None:
@@ -1414,7 +1426,7 @@ class MemoryRuntime:
         if generator:
             response = generator(evidence)
             if (set(b['source'] for b in bindings)!=set(citations) or
-                    not self.validate_sources(bindings) or scoped_inputs(self,scope)!=inputs):
+                    not self.validate_sources(bindings) or scoped_inputs(self,scope,bound_mode=bound_mode)!=inputs):
                 raise ValueError('source_changed_during_generation')
             if response.get('status')=='insufficient_evidence':
                 if response.get('citations') or response.get('support'):raise ValueError('Insufficient evidence response cannot claim supported citations')
@@ -1458,16 +1470,27 @@ class MemoryRuntime:
         return json.dumps({'catalog':self._generation() if revision is None else revision,'retrieval_policy':'knowledge-lifecycle-temporal-v3',
             'embedding':getattr(self.models,'embedding_name',None),'reranker':getattr(self.models,'reranker_name',None)},ensure_ascii=False)
 
-    def page(self, name, query, scope=None, refresh=False, generator=None, *, history=False, version=None):
+    def page(self, name, query, scope=None, refresh=False, generator=None, *, history=False, version=None, bound_mode=False):
         if not isinstance(name,str) or not name.strip() or any(c in name for c in '/\\:') or name in {'.','..'}:
             raise ValueError('Knowledge page name must be a simple nonempty label')
         if not isinstance(query,str) or not query.strip() or type(history) is not bool or type(refresh) is not bool:
             raise ValueError('Invalid knowledge page request')
         if version is not None and (not isinstance(version,str) or not version or len(version)>128):raise ValueError('Invalid page version')
         if sum((refresh,history,version is not None))>1:raise ValueError('Choose refresh, history, or exact version')
+        effective_bound_mode = bool(bound_mode)
+        if getattr(self, 'session_scope', None) is not None:
+            from session_scope import SessionScopeGate, out_of_scope_payload
+            gate = SessionScopeGate(self, session_scope=self.session_scope, session_id=self.session_id, clock=self.clock)
+            decision = gate.evaluate_query('memory_knowledge_page', scope)
+            if not decision.allowed:
+                return out_of_scope_payload(bound_scope=decision.bound_scope, tool_name='memory_knowledge_page',
+                    requested_scope=str(scope) if scope is not None else None, scope_filtered=1, reason=decision.reason,
+                    extra={'name': name, 'query': query, 'status': 'out_of_scope', 'content': None, 'citations': []})
+            scope = decision.effective_scope
+            effective_bound_mode = True
         identity=json.dumps([name,scope_key(scope)],ensure_ascii=False)
         from derived_pages import page
-        with self.lock:return page(self,name,query,scope,identity,refresh=refresh,generator=generator,history=history,version=version)
+        with self.lock:return page(self,name,query,scope,identity,refresh=refresh,generator=generator,history=history,version=version,bound_mode=effective_bound_mode)
 
 
 def runtime_from_config(config, home):

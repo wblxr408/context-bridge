@@ -826,10 +826,33 @@ class NativeLifecycle:
                 if not isinstance(data, dict):
                     raise ValueError('Expected structured listing dict')
             except (ValueError, StopIteration, TypeError):
+                if listing['bound_scope'] is not None:
+                    record_scope_audit(
+                        self.memory.db,
+                        tool_name=listing['tool'],
+                        bound_scope=listing['bound_scope'],
+                        decision='denied',
+                        reason='unverified_listing_withheld',
+                        session_id=listing['gate'].session_id,
+                        requested_identifier=str(listing['target_path']),
+                        resolved_target_scope='unknown',
+                        now=utc_now(listing['gate'].clock),
+                    )
+                    message['result'] = mcp_error(
+                        out_of_scope_payload(
+                            bound_scope=listing['bound_scope'],
+                            tool_name=listing['tool'],
+                            requested_identifier=str(listing['target_path']),
+                            scope_filtered=1,
+                            reason='unverified_listing_withheld',
+                            extra={'nodes': [], 'results': [], 'total': 0, 'has_more': False},
+                        )
+                    )
+                else:
+                    message['result'] = mcp_error(
+                        {'error': 'unstructured_listing', 'message': 'Cannot enforce scope policy on unstructured listing response.'}
+                    )
                 self.listings.pop(identity, None)
-                message['result'] = mcp_error(
-                    {'error': 'unstructured_listing', 'message': 'Cannot enforce scope policy on unstructured listing response.'}
-                )
                 return message
 
             if 'nodes' in data and isinstance(data['nodes'], list):
@@ -955,6 +978,28 @@ class NativeLifecycle:
                 message['result'] = mcp_result(payload)
                 self.listings.pop(identity, None)
             else:
+                if listing['bound_scope'] is not None:
+                    record_scope_audit(
+                        self.memory.db,
+                        tool_name=listing['tool'],
+                        bound_scope=listing['bound_scope'],
+                        decision='denied',
+                        reason='unverified_listing_withheld',
+                        session_id=listing['gate'].session_id,
+                        requested_identifier=str(listing['target_path']),
+                        resolved_target_scope='unknown',
+                        now=utc_now(listing['gate'].clock),
+                    )
+                    message['result'] = mcp_error(
+                        out_of_scope_payload(
+                            bound_scope=listing['bound_scope'],
+                            tool_name=listing['tool'],
+                            requested_identifier=str(listing['target_path']),
+                            scope_filtered=1,
+                            reason='unverified_listing_withheld',
+                            extra={'nodes': [], 'results': [], 'total': 0, 'has_more': False},
+                        )
+                    )
                 self.listings.pop(identity, None)
 
         # --- bm_search ---

@@ -43,7 +43,8 @@ def dispatch(memory, name, args, generator=None, *, session_scope=None, session_
                      has_more=found['page']*args.get('page_size',10)<found['total'])
         return mcp_result(found)
     if name=='memory_recall':
-        recall_args={'compact':False,**args}
+        cleaned={k:v for k,v in args.items() if k not in {'session_scope','session_id','clock','bound_mode'}}
+        recall_args={'compact':False,**cleaned}
         if session_scope is not None:
             recall_args.update(session_scope=session_scope,session_id=session_id,clock=clock)
         found=memory.recall(**recall_args)
@@ -55,10 +56,11 @@ def dispatch(memory, name, args, generator=None, *, session_scope=None, session_
         return mcp_result(memory.governance(**args))
     if name=='memory_reflect':
         return mcp_result(memory.reflect(args['query'],args.get('scope'),generator,
+            bound_mode=session_scope is not None,
             **{key:args[key] for key in ('as_of','history') if key in args}))
     if name=='memory_knowledge_page':
         return mcp_result(memory.page(args['name'],args['query'],args.get('scope'),args.get('refresh',False),generator,
-            history=args.get('history',False),version=args.get('version')))
+            history=args.get('history',False),version=args.get('version'),bound_mode=session_scope is not None))
     return None
 
 

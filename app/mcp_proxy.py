@@ -82,6 +82,64 @@ class Adapter:
         audit['bound_scope'] = bound
         return mcp_result(audit)
 
+    def _governed_source_bindings(self, citations, gate):
+        """Filter source_bindings by bound session scope and audit explicit cross-scope lookups."""
+        from session_scope import note_in_scope
+        bound = gate.bound_scope()
+        records = self.memory.governance(deduplicate=False)['records']
+        by_source = {r['source']: r for r in records}
+        by_path = {r['path']: r for r in records}
+        if citations is None:
+            raw = self.memory.source_bindings(None)
+            allowed = []
+            for item in raw:
+                rec = by_source.get(item['source']) or by_path.get(item['path'])
+                if rec is not None and note_in_scope(rec.get('scope'), bound):
+                    allowed.append(item)
+            return allowed
+        if isinstance(citations, str):
+            requested = [citations]
+        else:
+            requested = list(citations)
+        allowed_citations = []
+        for citation in requested:
+            if not isinstance(citation, str):
+                continue
+            rec = by_source.get(citation) or self.lifecycle.resolve_identifier_record(citation, records)
+            if rec is None:
+                continue
+            dec = gate.evaluate_note('source_bindings', rec.get('scope'), identifier=citation)
+            if dec.allowed:
+                allowed_citations.append(citation)
+        if not allowed_citations:
+            return []
+        return self.memory.source_bindings(allowed_citations)
+
+    def _governed_validate_sources(self, bindings, gate):
+        """Prevent validate_sources from acting as an out-of-scope existence/version oracle."""
+        if not isinstance(bindings, list):
+            return False
+        records = self.memory.governance(deduplicate=False)['records']
+        by_source = {r['source']: r for r in records}
+        by_path = {r['path']: r for r in records}
+        for binding in bindings:
+            if not isinstance(binding, dict):
+                return False
+            path_val = binding.get('path')
+            source_val = binding.get('source')
+            if not isinstance(path_val, str) or not isinstance(source_val, str):
+                return False
+            rec = by_source.get(source_val) or by_path.get(path_val)
+            note_scope = rec.get('scope') if rec is not None else self.lifecycle._disk_note_scope(path_val)
+            dec = gate.evaluate_note(
+                'validate_sources',
+                note_scope or 'unknown',
+                identifier=source_val or path_val,
+            )
+            if not dec.allowed:
+                return False
+        return self.memory.validate_sources(bindings)
+
     def request(self,message):
         gate = self._active_gate(message)
         if message.get('method')=='initialize':
@@ -117,11 +175,19 @@ class Adapter:
                 if type(synthesize) is not bool or synthesize and name not in {'reflect','page'}:
                     raise ValueError('Synthesis is supported only for reflection and knowledge pages')
                 if synthesize:kwargs['generator']=generator_from_config(self.config,self.home,self.memory)
+                # Never trust caller-supplied internal governance kwargs over RPC.
+                for reserved in ('session_scope', 'session_id', 'clock', 'bound_mode'):
+                    kwargs.pop(reserved, None)
                 bound = gate.bound_scope()
                 if bound is not None and name == 'recall':
-                    kwargs.setdefault('session_scope', gate.raw_bound_scope)
-                    kwargs.setdefault('session_id', gate.session_id)
-                    kwargs.setdefault('clock', gate.clock)
+                    kwargs['session_scope'] = gate.raw_bound_scope
+                    kwargs['session_id'] = gate.session_id
+                    kwargs['clock'] = gate.clock
+                    value = getattr(self.memory, name)(*args, **kwargs)
+                    if isinstance(value, dict) and value.get('out_of_scope'):
+                        from native_lifecycle import mcp_error
+                        return {'jsonrpc':'2.0','id':message['id'],'result':mcp_error(value)}
+                    return {'jsonrpc':'2.0','id':message['id'],'result':mcp_result(value)}
                 elif bound is not None and name in {'observations', 'reflect', 'page'}:
                     req_scope = kwargs.get('scope')
                     if req_scope is None and name == 'observations' and args:
@@ -139,12 +205,19 @@ class Adapter:
                                 requested_scope=str(req_scope) if req_scope is not None else None,
                                 scope_filtered=1, reason=decision.reason))}
                     kwargs['scope'] = decision.effective_scope
+                    kwargs['bound_mode'] = True
                 elif bound is not None and name == 'governance':
                     return {'jsonrpc':'2.0','id':message['id'],'result':self._governed_audit(kwargs if not args else {'identifier': args[0], **kwargs}, gate)}
                 elif bound is not None and name == 'notes':
                     from session_scope import note_in_scope
                     value = [n for n in self.memory.notes() if note_in_scope(n.get('scope'), bound)]
                     return {'jsonrpc':'2.0','id':message['id'],'result':mcp_result(value)}
+                elif bound is not None and name == 'source_bindings':
+                    citations = kwargs.get('citations') if 'citations' in kwargs else (args[0] if args else None)
+                    return {'jsonrpc':'2.0','id':message['id'],'result':mcp_result(self._governed_source_bindings(citations, gate))}
+                elif bound is not None and name == 'validate_sources':
+                    bindings = kwargs.get('bindings') if 'bindings' in kwargs else (args[0] if args else None)
+                    return {'jsonrpc':'2.0','id':message['id'],'result':mcp_result(self._governed_validate_sources(bindings, gate))}
                 value=getattr(self.memory,name)(*args,**kwargs)
             return {'jsonrpc':'2.0','id':message['id'],'result':mcp_result(value)}
         if message.get('method')=='tools/list':
