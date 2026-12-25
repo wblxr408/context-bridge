@@ -5,10 +5,20 @@ const statuses = {pending:'等待执行',running:'正在研究',completed:'已�
 const names = {extract:'提取记忆',discover:'检索官方资料',mcp:'读取远程记忆',answer:'生成候选回答',review:'核对候选依据',answer_revision:'修订候选回答',review_revision:'复核修订回答',analyze:'分析调用记录'};
 let selected = null, current = null, generation = 0, timer = null, busy = false, taskFilter = 'all', savedTasks = [];
 const node = (tag, text, cls) => { const el = document.createElement(tag); if(text !== undefined) el.textContent = text; if(cls) el.className = cls; return el; };
-async function api(path, options={}) { const res = await fetch(path, {...options, headers:{'Content-Type':'application/json',...options.headers}}); const data = await res.json(); if(!res.ok) throw new Error(data.error || '请求未完成，请重试。'); return data; }
+const csrfToken = () => document.querySelector('meta[name="bridge-csrf-token"]')?.content || '';
+async function api(path, options={}) {
+  const headers = {'Content-Type':'application/json', ...options.headers};
+  const csrf = csrfToken();
+  if (csrf && !headers['X-Workbench-CSRF']) headers['X-Workbench-CSRF'] = csrf;
+  const res = await fetch(path, {credentials:'same-origin', ...options, headers});
+  const data = await res.json();
+  if(!res.ok) throw new Error(data.error || '请求未完成，请重试。');
+  return data;
+}
 function message(text) { $('message').textContent=text; $('message').hidden=!text; }
-function tab(which) { for(const name of ['sources','events']) { const on=name===which; $(name+'-tab').setAttribute('aria-selected',String(on)); $(name+'-tab').tabIndex=on?0:-1; $(name+'-panel').hidden=!on; } }
-for(const name of ['sources','events']) { $(name+'-tab').onclick=()=>tab(name); $(name+'-tab').onkeydown=e=>{if(['ArrowLeft','ArrowRight','Home','End'].includes(e.key)){e.preventDefault();const other=name==='sources'?'events':'sources';tab(other);$(other+'-tab').focus();}}; }
+const inspectorTabs = ['sources','events','receipt'];
+function tab(which) { for(const name of inspectorTabs) { const on=name===which; $(name+'-tab').setAttribute('aria-selected',String(on)); $(name+'-tab').tabIndex=on?0:-1; $(name+'-panel').hidden=!on; } }
+for(const name of inspectorTabs) { $(name+'-tab').onclick=()=>tab(name); $(name+'-tab').onkeydown=e=>{if(['ArrowLeft','ArrowRight','Home','End'].includes(e.key)){e.preventDefault();const idx=inspectorTabs.indexOf(name);const next=e.key==='Home'?inspectorTabs[0]:e.key==='End'?inspectorTabs[inspectorTabs.length-1]:inspectorTabs[(idx+(e.key==='ArrowRight'?1:-1)+inspectorTabs.length)%inspectorTabs.length];tab(next);$(next+'-tab').focus();}}; }
 function inspect(citation) { tab('sources'); const target=Array.from($('sources').children).find(el=>el.dataset.citation===citation); if(target){target.open=true;target.querySelector('summary').focus();target.scrollIntoView({block:'nearest',behavior:'auto'});} }
 function metrics(task) {
   const data = taskMetrics(task);
@@ -274,5 +284,238 @@ $('reuse-sources').onclick=()=>{if(!current||current.status!=='completed')return
 $('example').onclick=()=>{$('question').value='退款任务重试时，怎样确保只产生一次业务效果？';$('conversation').value='退款请求可能重复传输，但必须保持幂等；同一退款业务只能产生一次实际退款效果。';$('conversation').closest('details').open=true;$('web').checked=false;$('analyze').checked=false;$('question').focus();};
 $('scene-web').onclick=()=>{$('question').value='functools.lru_cache 能保证并发时底层函数只执行一次吗？请核对 Python 官方文档并说明边界。';$('conversation').value='';$('web').checked=true;$('analyze').checked=false;$('question').focus();};
 $('scene-analysis').onclick=()=>{$('question').value='结合退款重试的幂等约定回答，并分析本次模型调用记录、费用报告和未知项。';$('conversation').value='';$('web').checked=false;$('analyze').checked=true;$('question').focus();};
-async function init(){metrics(null);$('local-date').textContent=new Intl.DateTimeFormat('zh-CN',{timeZone:'Asia/Shanghai',month:'long',day:'numeric',weekday:'long'}).format(new Date())+' · 让每条记忆，都有来处。';try{const settings=await api('/api/settings');$('connection').textContent=settings.credential_ready?'Otari 凭据已配置':'待连接 Otari';$('connection').classList.toggle('ready',settings.credential_ready);$('setup-note').hidden=settings.credential_ready;$('setup-note').textContent='尚未配置 Otari 凭据，可先查看已保存的任务。配置后即可开始研究。';$('mcp').disabled=!settings.mcp_ready;$('mcp').parentElement.title=settings.mcp_ready?'使用配置的远程只读服务器':'先连接已发布的只读 MCP 服务器';$('credential-status').textContent=settings.credential_ready?'已配置':'待配置';$('credential-status').classList.toggle('ready',settings.credential_ready);const roles=Object.values(settings.models||{}).filter(v=>typeof v==='string'&&v.trim()&&!v.startsWith('SET_'));const distinct=new Set(roles).size;$('model-status').textContent=distinct>=2?`${distinct} 个调用目标已配置`:'待配置调用目标';$('model-status').classList.toggle('ready',distinct>=2);$('mcp-status').textContent=settings.mcp_ready?'已配置':'待连接';$('mcp-status').classList.toggle('ready',settings.mcp_ready);const list=$('settings-list');for(const [key,value] of Object.entries(settings.models||{})){list.append(node('dt',key),node('dd',value));}list.append(node('dt','允许的官方域名'),node('dd',settings.official_domains.join('、')||'尚未配置'));await loadPage();}catch(e){message(e.message);}}
+function formatUnknownCount(val){ return val == null ? '—' : Number(val).toLocaleString('zh-CN'); }
+function formatIsoTime(raw){
+  if(!raw) return '—';
+  const d = new Date(raw);
+  return Number.isNaN(d.getTime()) ? String(raw) : d.toLocaleString('zh-CN');
+}
+function grantFeedback(text, isError=false){
+  const el = $('grant-feedback');
+  if(!el) return;
+  el.textContent = text || '';
+  el.classList.toggle('is-error', Boolean(isError));
+  el.hidden = !text;
+}
+function renderGrantsList(grants){
+  const list = $('scope-grants-list');
+  if(!list) return;
+  list.replaceChildren();
+  const active = (grants || []).filter(g => g.active !== false);
+  if($('grants-list-count')) $('grants-list-count').textContent = String(active.length);
+  if(!active.length){
+    list.append(node('li', '当前没有有效跨作用域授权。', 'muted'));
+    return;
+  }
+  for(const g of active){
+    const li = node('li', undefined, 'gov-grant-item');
+    const top = node('div', undefined, 'gov-grant-top');
+    top.append(
+      node('span', g.target_scope, 'gov-grant-scope'),
+      node('span', g.grant_mode === 'once' ? '单次 once' : '持续 multi', 'mode-badge ' + (g.grant_mode === 'once' ? 'once' : 'multi'))
+    );
+    const usesTxt = g.grant_mode === 'once'
+      ? ('剩余 ' + (g.uses_remaining == null ? '—' : g.uses_remaining) + ' 次')
+      : ('已用 ' + (g.used_count == null ? '—' : g.used_count) + ' 次 · 时效内持续');
+    const meta = node('div', usesTxt + ' · 到期 ' + formatIsoTime(g.expires_at), 'gov-grant-meta');
+    const reason = node('div', g.reason || '—', 'gov-grant-reason');
+    const foot = node('div', undefined, 'gov-grant-foot');
+    foot.append(node('span', '签发人 ' + (g.issued_by || '—'), 'gov-grant-meta'));
+    const revokeBtn = node('button', '撤销', 'gov-revoke-btn');
+    revokeBtn.type = 'button';
+    revokeBtn.onclick = async () => {
+      revokeBtn.disabled = true;
+      grantFeedback('');
+      try{
+        await api('/api/scope-grants/' + encodeURIComponent(g.grant_id), {method:'DELETE'});
+        grantFeedback('已撤销授权：' + g.target_scope);
+        await loadGovernance();
+      }catch(err){
+        grantFeedback(err.message, true);
+        revokeBtn.disabled = false;
+      }
+    };
+    foot.append(revokeBtn);
+    li.append(top, meta, reason, foot);
+    list.append(li);
+  }
+}
+function renderScopeAudit(entries){
+  const list = $('scope-audit-list');
+  if(!list) return;
+  list.replaceChildren();
+  const items = entries || [];
+  if($('scope-audit-count')) $('scope-audit-count').textContent = String(items.length);
+  if(!items.length){
+    list.append(node('li', '暂无跨作用域审计记录。', 'muted'));
+    return;
+  }
+  for(const e of items){
+    const li = node('li', undefined, 'gov-audit-item');
+    const row = node('div', undefined, 'gov-audit-row');
+    const isExhausted = e.decision === 'denied' && e.reason === 'grant_exhausted';
+    const badgeLabel = isExhausted ? 'grant_exhausted' : (e.decision || '未知');
+    const badgeCls = e.decision === 'allowed_via_grant' ? 'allowed' : (isExhausted ? 'exhausted' : 'denied');
+    row.append(
+      node('strong', (e.tool_name || 'tool') + ' · ' + (e.requested_scope || e.requested_identifier || '—')),
+      node('span', badgeLabel, 'mode-badge ' + badgeCls)
+    );
+    const modeNote = e.grant_mode ? (' · 模式 ' + e.grant_mode) : '';
+    li.append(
+      row,
+      node('span', formatIsoTime(e.timestamp) + modeNote + (e.reason ? (' · ' + e.reason) : ''), 'gov-grant-meta')
+    );
+    list.append(li);
+  }
+}
+async function loadGovernance(){
+  if(!$('scope-governance-panel')) return;
+  try{
+    const status = await api('/api/governance-status');
+    $('gov-active-count').textContent = formatUnknownCount(status.active_grants_count);
+    $('gov-mode-split').textContent = formatUnknownCount(status.active_once_grants_count) + ' / ' + formatUnknownCount(status.active_multi_grants_count);
+    $('gov-denied-count').textContent = formatUnknownCount(status.recent_audit_denied_count);
+    $('gov-nli-cache').textContent = formatUnknownCount(status.nli_memo_cache_entries);
+    if(status.a2abreak_baseline && $('gov-baseline-tag')){
+      $('gov-baseline-tag').textContent = 'A2ABreak ' + status.a2abreak_baseline;
+    }
+  }catch(_e){
+    $('gov-active-count').textContent = '—';
+    $('gov-mode-split').textContent = '— / —';
+    $('gov-denied-count').textContent = '—';
+    $('gov-nli-cache').textContent = '—';
+  }
+  try{
+    const [grantsRes, auditRes] = await Promise.all([
+      api('/api/scope-grants?active_only=true'),
+      api('/api/scope-audit?limit=30')
+    ]);
+    renderGrantsList(grantsRes.grants);
+    renderScopeAudit(auditRes.entries);
+  }catch(err){
+    if($('scope-grants-list')){
+      $('scope-grants-list').replaceChildren(node('li', '无法读取授权列表：' + err.message, 'muted'));
+    }
+  }
+}
+if($('scope-grant-form')){
+  $('scope-grant-form').onsubmit = async event => {
+    event.preventDefault();
+    const btn = $('grant-submit');
+    btn.disabled = true;
+    grantFeedback('');
+    const minutes = Number($('grant-duration').value);
+    const payload = {
+      target_scope: $('grant-target-scope').value.trim(),
+      grant_mode: $('grant-mode').value,
+      ttl_seconds: Math.round(minutes * 60),
+      reason: $('grant-reason').value.trim()
+    };
+    try{
+      const created = await api('/api/scope-grants', {method:'POST', body:JSON.stringify(payload)});
+      $('grant-target-scope').value = '';
+      $('grant-reason').value = '';
+      $('grant-mode').value = 'once';
+      grantFeedback('已签发 ' + (created.grant_mode === 'once' ? '单次 once' : '持续 multi') + ' 授权：' + created.target_scope);
+      await loadGovernance();
+    }catch(err){
+      grantFeedback(err.message, true);
+    }finally{
+      btn.disabled = false;
+    }
+  };
+}
+if($('gov-refresh')){
+  $('gov-refresh').onclick = () => loadGovernance();
+}
+function renderReceiptResult(res){
+  const box = $('receipt-verify-result');
+  if(!box) return;
+  box.replaceChildren();
+  const status = res.status || 'unknown';
+  const cls = status === 'machine_verified' ? 'verified' : (status === 'machine_contradicted' ? 'contradicted' : 'unsupported');
+  const banner = node('div', undefined, 'receipt-banner');
+  banner.append(
+    node('span', status, 'receipt-verdict-badge ' + cls),
+    node('span', '自动激活：' + (res.auto_activate_allowed ? '允许' : '禁止') + ' · ' + (res.offline ? '离线确定性' : '本地 NLI'), 'muted')
+  );
+  box.append(banner);
+  if(res.semantic_alignment){
+    box.append(node('p', '语义对齐判定：' + res.semantic_alignment, 'muted'));
+  }
+  const reqs = res.verification?.requirements || [];
+  const ul = node('ul', undefined, 'receipt-req-list');
+  for(const r of reqs){
+    const li = node('li', undefined, 'receipt-req-item');
+    const head = node('div', undefined, 'gov-grant-top');
+    const rCls = r.verdict === 'verified' ? 'verified' : (r.verdict === 'contradicted' ? 'contradicted' : 'unsupported');
+    head.append(
+      node('strong', (r.id || 'R?') + ' · r' + (r.revision ?? '—')),
+      node('span', r.verdict || 'unknown', 'receipt-verdict-badge ' + rCls)
+    );
+    li.append(head);
+    li.append(node('span', '原因：' + (r.reason || '—') + (r.short_circuited ? '（确定性短路）' : ''), 'gov-grant-meta'));
+    const guards = r.guards || [];
+    if(guards.length){
+      const gl = node('ul', undefined, 'receipt-guard-list');
+      for(const g of guards){
+        gl.append(node('li', (g.kind || 'guard') + ': ' + (g.detail || '')));
+      }
+      li.append(gl);
+    }
+    const claims = r.forward_claims || [];
+    const scored = claims.filter(c => c.forward_nli);
+    if(scored.length){
+      const topNli = scored[0].forward_nli;
+      li.append(node('span', 'NLI (ent/con/neu): ' + Number(topNli.entailment).toFixed(2) + ' / ' + Number(topNli.contradiction).toFixed(2) + ' / ' + Number(topNli.neutral).toFixed(2), 'gov-grant-meta'));
+    } else {
+      li.append(node('span', 'NLI 分数：—（未调用 NLI）', 'gov-grant-meta'));
+    }
+    ul.append(li);
+  }
+  if(!reqs.length){
+    ul.append(node('li', '未返回逐条需求机检明细。', 'muted'));
+  }
+  box.append(ul);
+  box.hidden = false;
+}
+if($('receipt-verify-form')){
+  $('receipt-verify-form').onsubmit = async event => {
+    event.preventDefault();
+    const errEl = $('receipt-verify-error');
+    const resEl = $('receipt-verify-result');
+    const btn = $('receipt-verify-submit');
+    errEl.hidden = true;
+    errEl.textContent = '';
+    resEl.hidden = true;
+    let requirementsObj, receiptObj;
+    try{
+      requirementsObj = JSON.parse($('receipt-requirements-input').value);
+      receiptObj = JSON.parse($('receipt-payload-input').value);
+    }catch(_err){
+      errEl.textContent = '请输入合法的 requirements 与 receipt JSON 对象。';
+      errEl.hidden = false;
+      return;
+    }
+    btn.disabled = true;
+    try{
+      const data = await api('/api/verify-receipt', {
+        method:'POST',
+        body:JSON.stringify({
+          requirements: requirementsObj,
+          receipt: receiptObj,
+          offline: $('receipt-offline').checked
+        })
+      });
+      renderReceiptResult(data);
+      await loadGovernance();
+    }catch(err){
+      errEl.textContent = err.message;
+      errEl.hidden = false;
+    }finally{
+      btn.disabled = false;
+    }
+  };
+}
+async function init(){metrics(null);$('local-date').textContent=new Intl.DateTimeFormat('zh-CN',{timeZone:'Asia/Shanghai',month:'long',day:'numeric',weekday:'long'}).format(new Date())+' · 让每条记忆，都有来处。';try{const settings=await api('/api/settings');$('connection').textContent=settings.credential_ready?'Otari 凭据已配置':'待连接 Otari';$('connection').classList.toggle('ready',settings.credential_ready);$('setup-note').hidden=settings.credential_ready;$('setup-note').textContent='尚未配置 Otari 凭据，可先查看已保存的任务。配置后即可开始研究。';$('mcp').disabled=!settings.mcp_ready;$('mcp').parentElement.title=settings.mcp_ready?'使用配置的远程只读服务器':'先连接已发布的只读 MCP 服务器';$('credential-status').textContent=settings.credential_ready?'已配置':'待配置';$('credential-status').classList.toggle('ready',settings.credential_ready);const roles=Object.values(settings.models||{}).filter(v=>typeof v==='string'&&v.trim()&&!v.startsWith('SET_'));const distinct=new Set(roles).size;$('model-status').textContent=distinct>=2?`${distinct} 个调用目标已配置`:'待配置调用目标';$('model-status').classList.toggle('ready',distinct>=2);$('mcp-status').textContent=settings.mcp_ready?'已配置':'待连接';$('mcp-status').classList.toggle('ready',settings.mcp_ready);const list=$('settings-list');for(const [key,value] of Object.entries(settings.models||{})){list.append(node('dt',key),node('dd',value));}list.append(node('dt','允许的官方域名'),node('dd',settings.official_domains.join('、')||'尚未配置'));await Promise.all([loadPage(), loadGovernance()]);}catch(e){message(e.message);}}
 init();

@@ -18,9 +18,20 @@ from urllib.parse import urlsplit, parse_qs
 import org_federation
 
 from org_rules import OrgRegistry, RegistryError, ALL_ACTIONS
+from session_scope import (
+    FORBIDDEN_GRANT_ISSUERS,
+    MAX_GRANT_DURATION_MINUTES,
+    ensure_scope_schema,
+    issue_scope_grant,
+    list_scope_grants,
+    read_scope_audit,
+    revoke_scope_grant,
+)
 
 
-ACTIONS = ALL_ACTIONS
+SCOPE_ACTIONS = {"scope_grants_list", "scope_grant_issue", "scope_grant_revoke"}
+ACTIONS = ALL_ACTIONS | SCOPE_ACTIONS
+A2ABREAK_BASELINE_LABEL = "v2.0 (experimental)"
 PAGE = Path(__file__).with_name("org_ui.html")
 OPENING_PAGE = Path(__file__).with_name("org_opening.html")
 
@@ -133,7 +144,7 @@ class Workbench(BaseHTTPRequestHandler):
                 direct_cfg = {"enabled": True, "actors": actors}
         direct_json = json.dumps(direct_cfg, ensure_ascii=False).replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
         body_class = "is-direct is-authed" if direct_cfg["enabled"] else ""
-        for marker,source in (("{{UI_CSS}}","org_ui.css"),("{{KNOWLEDGE_JS}}","org_knowledge_ui.js"),("{{WORKFLOW_JS}}","org_workflow_ui.js"),("{{VAULT_JS}}","org_vault_ui.js"),("{{ENTERPRISE_JS}}","org_enterprise_ui.js")):
+        for marker,source in (("{{UI_CSS}}","org_ui.css"),("{{KNOWLEDGE_JS}}","org_knowledge_ui.js"),("{{WORKFLOW_JS}}","org_workflow_ui.js"),("{{VAULT_JS}}","org_vault_ui.js"),("{{ENTERPRISE_JS}}","org_enterprise_ui.js"),("{{SCOPE_JS}}","org_scope_ui.js")):
             page=page.replace(marker,PAGE.with_name(source).read_text(encoding="utf-8"))
         page=page.replace("{{DIRECT_CONFIG}}", direct_json).replace("{{BODY_CLASS}}", body_class)
         self.reply(200,page.replace("{{NONCE}}",nonce),True,nonce)
@@ -287,7 +298,10 @@ class Workbench(BaseHTTPRequestHandler):
                 credential = ""
             else:
                 return self.reply(401, {"error":"请登录企业账号。"})
-            result = self.server.registry.execute(credential, msg["action"], msg["data"], direct_identity=direct_identity)
+            if msg["action"] in SCOPE_ACTIONS:
+                result = self._handle_scope_action(msg["action"], msg["data"], credential, direct_identity)
+            else:
+                result = self.server.registry.execute(credential, msg["action"], msg["data"], direct_identity=direct_identity)
             if session and msg["action"] == "view":
                 result["browser_context"] = session[1]
         except RegistryError as exc:
@@ -297,6 +311,126 @@ class Workbench(BaseHTTPRequestHandler):
         except sqlite3.Error:
             return self.reply(503, {"error": "账本暂时不能访问，请稍后重试"})
         self.reply(200, result)
+
+    def _handle_scope_action(self, action, data, credential, direct_identity):
+        """Human-only cross-scope grant & audit controls (A2AB-03 / A2AB-06 / A2AB-08 / A2AB-18)."""
+        if self.headers.get("MCP-Protocol-Version") or self.headers.get("X-Agent-Id"):
+            raise RegistryError(403, "受托代理或 MCP 调用方禁止访问跨作用域授权控制。")
+        caller_role = (self.headers.get("X-Caller-Role") or "").strip()
+        if caller_role:
+            prefix = caller_role.split(":", 1)[0].strip().casefold()
+            if caller_role.casefold() in FORBIDDEN_GRANT_ISSUERS or prefix in FORBIDDEN_GRANT_ISSUERS:
+                raise RegistryError(403, "受托代理或自动化主体禁止访问跨作用域授权控制。")
+
+        if direct_identity is None:
+            if (
+                not isinstance(credential, str)
+                or not 1 <= len(credential) <= (16500 if credential.startswith("sso.") else 16384 if credential.startswith("oidc:") else 256)
+            ):
+                raise RegistryError(401, "Invalid or revoked member token")
+            if credential.startswith("lease."):
+                raise RegistryError(403, "仅人类成员可管理跨作用域授权（A2AB-08 限制）。")
+        from org_access import introspect
+        external = introspect(credential[5:]) if direct_identity is None and credential.startswith("oidc:") else None
+        with self.server.registry.transaction(write=False) as db:
+            team, member, role = self.server.registry.identity(
+                db, credential, external, direct_identity=direct_identity
+            )
+        if role == "agent":
+            raise RegistryError(403, "仅人类成员可管理跨作用域授权（A2AB-08 限制）。")
+
+        scope_db_path = getattr(self.server, "scope_db_path", None) or self.server.registry.path
+        with contextlib.closing(sqlite3.connect(scope_db_path, timeout=15)) as sdb:
+            ensure_scope_schema(sdb)
+            if action == "scope_grants_list":
+                allowed = {"active_only", "limit", "decision", "session_id"}
+                if set(data) - allowed:
+                    raise RegistryError(400, "未知筛选参数")
+                active_only = data.get("active_only", False)
+                if not isinstance(active_only, bool):
+                    raise RegistryError(400, "active_only 必须为布尔值")
+                limit = data.get("limit", 100)
+                if type(limit) is not int or not 1 <= limit <= 500:
+                    raise RegistryError(400, "limit 须为 1–500 的整数")
+                decision = data.get("decision")
+                if decision is not None and decision not in {"denied", "allowed_via_grant"}:
+                    raise RegistryError(400, "无效的审计决策筛选条件")
+                session_id = data.get("session_id")
+                if session_id is not None and (not isinstance(session_id, str) or not session_id.strip()):
+                    raise RegistryError(400, "无效的 session_id")
+
+                all_grants = list_scope_grants(sdb, active_only=False, session_id=session_id)
+                active_grants = [g for g in all_grants if g.get("active")]
+                shown_grants = active_grants if active_only else all_grants
+                audit_entries = read_scope_audit(sdb, limit=limit, decision=decision)
+                all_recent_audit = audit_entries if decision is None else read_scope_audit(sdb, limit=limit)
+                return {
+                    "grants": shown_grants,
+                    "active_count": len(active_grants),
+                    "once_count": sum(1 for g in active_grants if g.get("grant_mode") == "once"),
+                    "multi_count": sum(1 for g in active_grants if g.get("grant_mode") == "multi"),
+                    "total_count": len(all_grants),
+                    "audit": audit_entries,
+                    "audit_count": len(audit_entries),
+                    "allowed_count": sum(1 for e in all_recent_audit if e.get("decision") == "allowed_via_grant"),
+                    "denied_count": sum(1 for e in all_recent_audit if e.get("decision") == "denied"),
+                    "a2abreak_baseline": A2ABREAK_BASELINE_LABEL,
+                }
+
+            if action == "scope_grant_issue":
+                allowed = {"target_scope", "grant_mode", "duration_minutes", "ttl_seconds", "reason", "session_id", "bound_scope"}
+                if set(data) - allowed:
+                    raise RegistryError(400, "包含未允许的授权字段")
+                target_scope = data.get("target_scope")
+                reason = data.get("reason")
+                grant_mode = data.get("grant_mode", "once")
+                session_id = data.get("session_id")
+                bound_scope = data.get("bound_scope")
+                if session_id is not None:
+                    if not isinstance(session_id, str) or not session_id.strip():
+                        raise RegistryError(400, "session_id 须为非空字符串")
+                    session_id = session_id.strip()
+                if bound_scope is not None:
+                    if not isinstance(bound_scope, str) or not bound_scope.strip():
+                        raise RegistryError(400, "bound_scope 须为非空字符串")
+                    bound_scope = bound_scope.strip()
+                has_dur = "duration_minutes" in data and data["duration_minutes"] is not None
+                has_ttl = "ttl_seconds" in data and data["ttl_seconds"] is not None
+                if has_dur and has_ttl:
+                    raise RegistryError(400, "duration_minutes 与 ttl_seconds 不能同时传入")
+                if has_ttl:
+                    ttl_val = data["ttl_seconds"]
+                    if isinstance(ttl_val, bool) or not isinstance(ttl_val, (int, float)) or ttl_val <= 0 or ttl_val > MAX_GRANT_DURATION_MINUTES * 60:
+                        raise RegistryError(400, "ttl_seconds 超出有效范围")
+                    duration_minutes = float(ttl_val) / 60.0
+                else:
+                    duration_minutes = data.get("duration_minutes", 30)
+                    if isinstance(duration_minutes, bool) or not isinstance(duration_minutes, (int, float)) or duration_minutes <= 0 or duration_minutes > MAX_GRANT_DURATION_MINUTES:
+                        raise RegistryError(400, f"duration_minutes 须在 (0, {MAX_GRANT_DURATION_MINUTES}] 之间")
+                try:
+                    grant = issue_scope_grant(
+                        sdb,
+                        target_scope,
+                        duration_minutes=duration_minutes,
+                        issued_by=f"org_workbench:{team}/{member}",
+                        reason=reason or "",
+                        session_id=session_id,
+                        bound_scope=bound_scope,
+                        grant_mode=grant_mode,
+                    )
+                except ValueError as exc:
+                    raise RegistryError(400, str(exc)) from exc
+                return {**grant, "grant": grant, "a2abreak_baseline": A2ABREAK_BASELINE_LABEL}
+
+            if action == "scope_grant_revoke":
+                if set(data) != {"grant_id"} or not isinstance(data.get("grant_id"), str) or not data["grant_id"].strip():
+                    raise RegistryError(400, "需要有效的 grant_id")
+                result = revoke_scope_grant(sdb, data["grant_id"].strip())
+                if not result.get("revoked"):
+                    raise RegistryError(404, "未找到有效授权或该授权已撤销。")
+                return {**result, "a2abreak_baseline": A2ABREAK_BASELINE_LABEL}
+
+            raise RegistryError(400, "未知操作")
 
 
 class MemoryWorkbenchServer(ThreadingHTTPServer):
@@ -352,11 +486,12 @@ class MemoryWorkbenchServer(ThreadingHTTPServer):
             db.execute("DELETE FROM org_exposures WHERE expires<=unixepoch()")
 
 
-def make_server(db_path, port=8764, direct=False):
+def make_server(db_path, port=8764, direct=False, scope_db_path=None):
     registry = OrgRegistry(db_path)
     server = MemoryWorkbenchServer(("127.0.0.1", port), Workbench)
     server.registry = registry
     server.direct = bool(direct)
+    server.scope_db_path = Path(scope_db_path) if scope_db_path is not None else None
     server.oauth = BrowserOAuth(registry)
     server.next_maintenance=time.monotonic()+30
     server.stream_slots = threading.BoundedSemaphore(16)
@@ -366,10 +501,11 @@ def make_server(db_path, port=8764, direct=False):
 def main():
     parser = argparse.ArgumentParser(description="Context Bridge 团队规则工作台")
     parser.add_argument("--db", required=True)
+    parser.add_argument("--scope-db", default=None, help="可选：指向共享工程记忆服务 state.sqlite 的跨作用域授权库路径")
     parser.add_argument("--port", type=int, default=8764)
     parser.add_argument("--direct", action="store_true", help="本机免口令直连模式（仅限 127.0.0.1 本机访问）")
     args = parser.parse_args()
-    with make_server(args.db, args.port, direct=args.direct) as server:
+    with make_server(args.db, args.port, direct=args.direct, scope_db_path=args.scope_db) as server:
         mode = " [direct loopback]" if args.direct else ""
         print(f"Context Bridge{mode}: http://127.0.0.1:{server.server_port}/", flush=True)
         try:

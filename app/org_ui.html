@@ -117,6 +117,7 @@
             <button data-tab="knowledge" aria-pressed="false"><span class="nav-left"><span class="nav-num" aria-hidden="true">05</span><span>提案与依据</span></span><span class="nav-count" aria-hidden="true">RSI</span></button>
             <button data-tab="workflow" aria-pressed="false"><span class="nav-left"><span class="nav-num" aria-hidden="true">06</span><span>协作与同步</span></span><span class="nav-count" aria-hidden="true" id="cntDrafts">0</span></button>
             <button data-tab="events" aria-pressed="false"><span class="nav-left"><span class="nav-num" aria-hidden="true">07</span><span>审计记录</span></span><span class="nav-count" aria-hidden="true" id="cntEvents">0</span></button>
+            <button data-tab="scope-grants" aria-pressed="false"><span class="nav-left"><span class="nav-num" aria-hidden="true">08</span><span>作用域授权</span></span><span class="nav-count" aria-hidden="true" id="cntScopeGrants">—</span></button>
           </nav>
         </div>
 
@@ -295,9 +296,9 @@ const SVG_NS="http://www.w3.org/2000/svg";
 const statusName={proposed:"待审核",active:"已生效",superseded:"已替代",withdrawn:"已撤回",obsolete:"基础版本已变",open:"待复核",closed:"已关闭"};
 const verbs={result:"登记成果",derive:"登记派生关系",enroll:"加入成员",rotate:"轮换口令",revoke:"撤销成员",propose:"提出版本",publish:"发布版本",withdraw:"撤回版本",use:"记录使用",resolve:"关闭复核"};
 const outcomeName={confirmed:"仍成立",corrected:"已修正",independent:"已解除依赖"};
-const titles={catalog:"分层知识库",knowledge:"提案与依据",workflow:"协作与同步",results:"成果与派生",rules:"规则版本",uses:"使用记录",reviews:"复核队列",events:"审计记录"};
+const titles={catalog:"分层知识库",knowledge:"提案与依据",workflow:"协作与同步",results:"成果与派生",rules:"规则版本",uses:"使用记录",reviews:"复核队列",events:"审计记录","scope-grants":"作用域授权"};
 titles.organization="组织管理";
-const studioTabs=["knowledge","workflow","catalog","organization"];
+const studioTabs=["knowledge","workflow","catalog","organization","scope-grants"];
 const positionNames={chair:"董事长",board_director:"董事会成员",general_manager:"总经理",team_lead:"团队负责人",team_member:"团队成员"};
 let browserContext="";
 function may(scope,mode){
@@ -695,6 +696,7 @@ function render(){
     if(tab==="organization")window.mountEnterprise(child,act,v);
     else if(tab==="catalog")window.mountVaultCatalog(child,act,activeScopeFilter,directMode&&v.role==="reviewer");
     else if(tab==="knowledge")window.mountOrgKnowledge(child,act);
+    else if(tab==="scope-grants")window.mountOrgScopeGrants(child,act,v);
     else window.mountOrgWorkflow(child,act,v);
     return;
   }
@@ -1549,5 +1551,6 @@ window.addEventListener("DOMContentLoaded",async()=>{
   <script nonce="{{NONCE}}">{{VAULT_JS}}</script>
   <script nonce="{{NONCE}}">{{WORKFLOW_JS}}</script>
   <script nonce="{{NONCE}}">{{ENTERPRISE_JS}}</script>
+  <script nonce="{{NONCE}}">{{SCOPE_JS}}</script>
 </body>
 </html>
