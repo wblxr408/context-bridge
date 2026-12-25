@@ -136,6 +136,7 @@ def _scope_cli(argv):
     p_grant.add_argument('--target', required=True)
     p_grant.add_argument('--minutes', type=float, default=None)
     p_grant.add_argument('--expires-at', default=None)
+    p_grant.add_argument('--mode', '--grant-mode', dest='grant_mode', choices=['once', 'multi'], default='once')
     p_grant.add_argument('--reason', required=True)
     p_grant.add_argument('--issued-by', default=os.environ.get('USERNAME') or os.environ.get('USER') or 'user')
     p_grant.add_argument('--session-id', default=None)
@@ -175,6 +176,7 @@ def _scope_cli(argv):
                 reason=args.reason,
                 session_id=args.session_id,
                 bound_scope=args.bound_scope,
+                grant_mode=args.grant_mode,
             )
         elif args.action == 'scope-grants':
             result = {'grants': list_scope_grants(db, active_only=args.active_only, session_id=args.session_id)}
@@ -185,9 +187,51 @@ def _scope_cli(argv):
     print(json.dumps(result, ensure_ascii=False))
 
 
+def _verify_receipt_cli(argv):
+    from receipt_verifier import verify_bridge_receipt
+
+    parser = argparse.ArgumentParser(prog='memory_cli.py verify-receipt')
+    parser.add_argument('bundle', type=Path)
+    parser.add_argument('--scope', required=True)
+    parser.add_argument('--receipt', type=Path, required=True)
+    parser.add_argument('--snapshot-id', required=True)
+    parser.add_argument('--verify-mode', choices=['structural', 'machine'], default='machine')
+    parser.add_argument('--home', type=Path, default=Path.home() / '.codex/services/engineering-memory')
+    parser.add_argument('--offline', action='store_true')
+    args = parser.parse_args(argv)
+
+    memory = None
+    try:
+        if args.verify_mode == 'machine' and not args.offline:
+            cfg_path = args.home / 'config.json'
+            if cfg_path.is_file():
+                from memory_runtime import runtime_from_config
+                config = json.loads(cfg_path.read_text(encoding='utf-8'))
+                memory = runtime_from_config(config, args.home)
+        result = verify_bridge_receipt(
+            args.bundle,
+            args.scope,
+            args.receipt,
+            args.snapshot_id,
+            memory=memory,
+            verify_mode=args.verify_mode,
+        )
+        print(json.dumps(result, ensure_ascii=False))
+        if result.get('status') == 'machine_contradicted':
+            raise SystemExit(1)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        print(json.dumps({'status': 'failed', 'error': str(exc)}, ensure_ascii=False), file=sys.stderr)
+        raise SystemExit(1)
+    finally:
+        if memory is not None:
+            memory.close()
+
+
 def main():
     if len(sys.argv)>1 and sys.argv[1].startswith('scope-'):
         return _scope_cli(sys.argv[1:])
+    if sys.argv[1:2] == ['verify-receipt']:
+        return _verify_receipt_cli(sys.argv[2:])
     if sys.argv[1:2] == ['compact-vectors']:
         import sqlite3
         from contextlib import closing

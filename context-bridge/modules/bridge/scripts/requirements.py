@@ -105,7 +105,7 @@ def brief(root, scope):
             "deferred_count": sum(r["status"] == "active" for r in data["requirements"]) - len(rows)}
 
 
-def receipt(root, scope, path, expected):
+def receipt(root, scope, path, expected, *, verify_mode="structural", memory_home=None, offline=False):
     need(nonempty(expected), "Expected task/snapshot identity is required")
     data = check(root)
     need(data.get('snapshot_id') == expected, 'Ledger snapshot differs or has no explicit snapshot_id')
@@ -127,8 +127,26 @@ def receipt(root, scope, path, expected):
         need(item.get("result") == "aligned", "Unresolved requirement: " + rid)
         need(nonempty(item.get("interpretation")) and nonempty(item.get("next_action")), "Empty receiver interpretation: " + rid)
     need(seen == set(chosen), "Receipt misses requirements: " + ",".join(sorted(set(chosen) - seen)))
-    return {"status": "coverage_verified", "requirements": len(seen), "scope": scope,
-            "semantic_alignment": "receiver_attested_not_machine_proven"}
+    if verify_mode == "structural":
+        return {"status": "coverage_verified", "requirements": len(seen), "scope": scope,
+                "semantic_alignment": "receiver_attested_not_machine_proven"}
+    need(verify_mode == "machine", "Unsupported verify_mode: " + str(verify_mode))
+    app_dir = Path(__file__).resolve().parents[4] / "app"
+    if app_dir.is_dir() and str(app_dir) not in sys.path:
+        sys.path.insert(0, str(app_dir))
+    from receipt_verifier import verify_bridge_receipt
+    memory = None
+    try:
+        if not offline:
+            home = Path(memory_home) if memory_home else Path.home() / ".codex/services/engineering-memory"
+            cfg_path = home / "config.json"
+            if cfg_path.is_file():
+                from memory_runtime import runtime_from_config
+                memory = runtime_from_config(json.loads(cfg_path.read_text(encoding="utf-8")), home)
+        return verify_bridge_receipt(root, scope, proof, expected, memory=memory, verify_mode="machine")
+    finally:
+        if memory is not None:
+            memory.close()
 
 
 def main():
@@ -142,6 +160,9 @@ def main():
     p.add_argument("--receipt", type=Path)
     p.add_argument("--expected-manifest")
     p.add_argument("--snapshot-id")
+    p.add_argument("--verify-mode", choices=["structural", "machine"], default="structural")
+    p.add_argument("--memory-home", type=Path)
+    p.add_argument("--offline", action="store_true")
     a = p.parse_args()
     try:
         if a.action == "check":
@@ -152,8 +173,13 @@ def main():
         else:
             need(a.receipt is not None, "--receipt required")
             need(a.expected_manifest is None, 'Legacy checksum receipt is not the current route; use --snapshot-id')
-            result = receipt(a.bundle, a.scope, a.receipt, a.snapshot_id)
+            result = receipt(
+                a.bundle, a.scope, a.receipt, a.snapshot_id,
+                verify_mode=a.verify_mode, memory_home=a.memory_home, offline=a.offline,
+            )
         print(json.dumps(result, ensure_ascii=False))
+        if result.get("status") == "machine_contradicted":
+            return 1
     except (OSError, ValueError, KeyError, TypeError) as exc:
         print(json.dumps({"status": "failed", "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
         return 1

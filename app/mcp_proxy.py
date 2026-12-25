@@ -156,7 +156,7 @@ class Adapter:
         if message.get('method')=='engineering/runtime':
             params=message.get('params',{});name=params.get('name')
             if name not in {'recall','notes','observations','retain','reflect','page','judge','query_revision',
-                            'governance','source_bindings','validate_sources','rank_task_passages','classify_evidence','refresh_topics'}:
+                            'governance','source_bindings','validate_sources','rank_task_passages','classify_evidence','refresh_topics','verify_receipt'}:
                 raise ValueError('Unsupported shared memory operation')
             args=params.get('args',[]);supplied=params.get('kwargs',{})
             if not isinstance(args,list) or not isinstance(supplied,dict):
@@ -170,6 +170,28 @@ class Adapter:
                     return {'jsonrpc':'2.0','id':message['id'],'result':{'isError':True,
                         'content':[{'type':'text','text':str(error)}],
                         'structuredContent':{'gateway_error':error.record()}}}
+            elif name=='verify_receipt':
+                from receipt_verifier import verify_structured_receipt
+                ledger = kwargs.get('ledger')
+                req_scope = kwargs.get('scope')
+                receipt_payload = kwargs.get('receipt')
+                if not isinstance(ledger, dict) or not isinstance(req_scope, str) or not isinstance(receipt_payload, dict):
+                    raise ValueError('verify_receipt requires ledger dict, scope string, and receipt dict')
+                sources = kwargs.get('sources')
+                if sources is not None and not isinstance(sources, dict):
+                    raise ValueError('verify_receipt sources must be a dict mapping relative paths to text')
+                verify_mode = kwargs.get('verify_mode', 'machine')
+                value = verify_structured_receipt(
+                    ledger,
+                    req_scope,
+                    receipt_payload,
+                    sources=sources,
+                    expected_snapshot=kwargs.get('expected_snapshot'),
+                    memory=self.memory,
+                    verify_mode=verify_mode,
+                    tau_con=kwargs.get('tau_con'),
+                    tau_ent=kwargs.get('tau_ent'),
+                )
             else:
                 synthesize=kwargs.pop('_synthesize',False)
                 if type(synthesize) is not bool or synthesize and name not in {'reflect','page'}:
