@@ -1,7 +1,9 @@
 """Explicitly launched, loopback-only workbench; credentials stay on the server."""
+import base64
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from copy import copy
+import hashlib
 import hmac
 import json
 import os
@@ -13,9 +15,16 @@ from urllib.parse import urlsplit
 from starlette.applications import Starlette
 from starlette.background import BackgroundTask
 from starlette.middleware.base import BaseHTTPMiddleware
-from starlette.responses import FileResponse, JSONResponse
+from starlette.responses import FileResponse, HTMLResponse, JSONResponse
 from starlette.routing import Route
 
+from bundle_integrity import (
+    IntegrityError,
+    canonical as canonical_bundle_json,
+    default_key_path,
+    load_or_create_hmac_key,
+    verify_bundle,
+)
 from session_scope import (
     FORBIDDEN_GRANT_ISSUERS,
     MAX_GRANT_DURATION_MINUTES,
@@ -28,6 +37,9 @@ from session_scope import (
 
 ASSETS = Path(__file__).resolve().parent / 'workbench'
 MAX_SCOPE_GRANT_BODY_BYTES = 16384
+MAX_VERIFY_BODY_BYTES = 262144
+WORKBENCH_SESSION_COOKIE = 'cb_wb_session'
+A2ABREAK_BASELINE_LABEL = 'v2.0 (experimental)'
 
 
 def _is_loopback_host(host: str) -> bool:
@@ -35,6 +47,23 @@ def _is_loopback_host(host: str) -> bool:
         return urlsplit('http://' + host).hostname in {'127.0.0.1', 'localhost', '::1'}
     except ValueError:
         return False
+
+
+def _has_forbidden_caller_headers(request) -> str | None:
+    """Reject MCP protocol or agent/automated callers on human-only workbench boundaries."""
+    if request.headers.get('mcp-protocol-version'):
+        return 'mcp_caller_forbidden'
+    if request.headers.get('x-agent-id'):
+        return 'agent_caller_forbidden'
+    for role_header in ('x-caller-role', 'x-bridge-actor'):
+        role_val = (request.headers.get(role_header) or '').strip()
+        if role_val:
+            prefix = role_val.split(':', 1)[0].strip().casefold()
+            if role_val.casefold() in FORBIDDEN_GRANT_ISSUERS or prefix in FORBIDDEN_GRANT_ISSUERS:
+                return 'agent_caller_forbidden'
+    if (request.headers.get('sec-fetch-site') or '').strip().lower() == 'cross-site':
+        return 'cross_site_request_forbidden'
+    return None
 
 
 class LocalBoundary(BaseHTTPMiddleware):
@@ -50,7 +79,17 @@ class LocalBoundary(BaseHTTPMiddleware):
         return response
 
 
-def create_app(workflow, config_path=None, *, workbench_token=None, csrf_token=None, clock=None):
+def create_app(
+    workflow,
+    config_path=None,
+    *,
+    workbench_token=None,
+    csrf_token=None,
+    clock=None,
+    bundle_hmac_key=None,
+    bundle_hmac_key_path=None,
+    receipt_predictor=None,
+):
     # One worker avoids contention with this single-user SQLite connection.
     pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='bridge-workbench')
 
@@ -65,6 +104,13 @@ def create_app(workflow, config_path=None, *, workbench_token=None, csrf_token=N
         if isinstance(csrf_token, str) and len(csrf_token) >= 16
         else secrets.token_hex(24)
     )
+    # Derive an opaque HttpOnly browser session cookie from the auth token so the
+    # raw workbench_token is never placed in HTML, JS, or response headers.
+    browser_session_cookie = hmac.new(
+        effective_auth_token.encode('utf-8'),
+        b'bridge-workbench-browser-session-v1',
+        hashlib.sha256,
+    ).hexdigest()
 
     queued = set()
     queue_lock = RLock()
@@ -173,6 +219,24 @@ def create_app(workflow, config_path=None, *, workbench_token=None, csrf_token=N
             'official_domains': workflow.config.get('research', {}).get('official_domains', []),
             'mcp_ready': bool(workflow.config.get('research', {}).get('mcp_server_ids'))})
 
+    async def index_page(request):
+        forbidden = _has_forbidden_caller_headers(request)
+        if forbidden is not None:
+            return JSONResponse({'error': forbidden}, 403)
+        html = (ASSETS / 'index.html').read_text(encoding='utf-8')
+        csrf_meta = f'<meta name="bridge-csrf-token" content="{effective_csrf_token}">\n</head>'
+        if '</head>' in html:
+            html = html.replace('</head>', csrf_meta, 1)
+        response = HTMLResponse(html, status_code=200)
+        response.set_cookie(
+            key=WORKBENCH_SESSION_COOKIE,
+            value=browser_session_cookie,
+            path='/',
+            httponly=True,
+            samesite='strict',
+        )
+        return response
+
     async def asset(request):
         name = request.path_params.get('name', 'index.html')
         if name not in {'index.html', 'app.css', 'app.js', 'dashboard-data.js', 'BridgeDisplay.ttf',
@@ -189,29 +253,35 @@ def create_app(workflow, config_path=None, *, workbench_token=None, csrf_token=N
 
     def _authorize_human_workbench(request, *, require_csrf=False):
         """Enforce authenticated human-only local workbench boundary (A2AB-06 / A2AB-08)."""
-        # Explicitly reject MCP protocol or agent/automated callers.
-        if request.headers.get('mcp-protocol-version'):
-            return JSONResponse({'error': 'mcp_caller_forbidden'}, 403)
-        if request.headers.get('x-agent-id'):
-            return JSONResponse({'error': 'agent_caller_forbidden'}, 403)
-        for role_header in ('x-caller-role', 'x-bridge-actor'):
-            role_val = (request.headers.get(role_header) or '').strip()
-            if role_val:
-                prefix = role_val.split(':', 1)[0].strip().casefold()
-                if role_val.casefold() in FORBIDDEN_GRANT_ISSUERS or prefix in FORBIDDEN_GRANT_ISSUERS:
-                    return JSONResponse({'error': 'agent_caller_forbidden'}, 403)
+        forbidden = _has_forbidden_caller_headers(request)
+        if forbidden is not None:
+            return JSONResponse({'error': forbidden}, 403)
 
-        supplied_auth = (
+        explicit_header = (
             request.headers.get('x-workbench-auth')
-            or request.headers.get('x-bridge-workbench-token')
-            or ''
+            if 'x-workbench-auth' in request.headers
+            else (
+                request.headers.get('x-bridge-workbench-token')
+                if 'x-bridge-workbench-token' in request.headers
+                else None
+            )
         )
-        if not supplied_auth or not hmac.compare_digest(
-            supplied_auth.encode('utf-8'), effective_auth_token.encode('utf-8')
-        ):
-            return JSONResponse({'error': 'workbench_authentication_required'}, 401)
+        cookie_auth = False
+        if explicit_header is not None:
+            if not explicit_header or not hmac.compare_digest(
+                explicit_header.encode('utf-8'), effective_auth_token.encode('utf-8')
+            ):
+                return JSONResponse({'error': 'workbench_authentication_required'}, 401)
+        else:
+            supplied_cookie = request.cookies.get(WORKBENCH_SESSION_COOKIE) or ''
+            if supplied_cookie and hmac.compare_digest(
+                supplied_cookie.encode('utf-8'), browser_session_cookie.encode('utf-8')
+            ):
+                cookie_auth = True
+            else:
+                return JSONResponse({'error': 'workbench_authentication_required'}, 401)
 
-        if require_csrf:
+        if require_csrf or cookie_auth:
             supplied_csrf = (
                 request.headers.get('x-workbench-csrf')
                 or request.headers.get('x-csrf-token')
@@ -227,6 +297,274 @@ def create_app(workflow, config_path=None, *, workbench_token=None, csrf_token=N
                 if parsed_ref.hostname not in {'127.0.0.1', 'localhost', '::1'}:
                     return JSONResponse({'error': 'cross_origin_referer_forbidden'}, 403)
         return None
+
+    async def governance_status(request):
+        memory, db = _scope_db()
+        now = utc_now(clock)
+        active_grants = None
+        active_once = None
+        active_multi = None
+        total_grants = None
+        recent_allowed = None
+        recent_denied = None
+        recent_total = None
+        nli_cache_entries = None
+        nli_cache_stats = None
+
+        if db is not None:
+            with memory.lock:
+                tables = {
+                    row[0]
+                    for row in db.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table'"
+                    ).fetchall()
+                }
+                if 'scope_grants' in tables:
+                    all_grants = list_scope_grants(db, active_only=False, now=now)
+                    active_list = [g for g in all_grants if g.get('active')]
+                    total_grants = len(all_grants)
+                    active_grants = len(active_list)
+                    active_once = sum(1 for g in active_list if g.get('grant_mode') == 'once')
+                    active_multi = sum(1 for g in active_list if g.get('grant_mode') == 'multi')
+                else:
+                    total_grants = 0
+                    active_grants = 0
+                    active_once = 0
+                    active_multi = 0
+
+                if 'scope_audit_log' in tables:
+                    recent = list_scope_audit(db, limit=200)
+                    recent_total = len(recent)
+                    recent_allowed = sum(1 for e in recent if e.get('decision') == 'allowed_via_grant')
+                    recent_denied = sum(1 for e in recent if e.get('decision') == 'denied')
+                else:
+                    recent_total = 0
+                    recent_allowed = 0
+                    recent_denied = 0
+
+                if 'nli_memo_cache' in tables:
+                    row = db.execute('SELECT COUNT(*) FROM nli_memo_cache').fetchone()
+                    nli_cache_entries = int(row[0]) if row is not None else None
+                nli_cache_obj = getattr(memory, '_nli_cache', None)
+                if nli_cache_obj is not None and hasattr(nli_cache_obj, 'stats'):
+                    nli_cache_stats = nli_cache_obj.stats()
+
+        receipt_available = False
+        try:
+            import receipt_verifier as _rv_mod
+            _rv_mod._import_receipt_verify()
+            receipt_available = True
+        except Exception:
+            receipt_available = False
+
+        return JSONResponse({
+            'active_grants_count': active_grants,
+            'active_once_grants_count': active_once,
+            'active_multi_grants_count': active_multi,
+            'total_grants_count': total_grants,
+            'recent_audit_allowed_count': recent_allowed,
+            'recent_audit_denied_count': recent_denied,
+            'recent_audit_total': recent_total,
+            'nli_memo_cache_entries': nli_cache_entries,
+            'nli_memo_cache_stats': nli_cache_stats,
+            'capabilities': {
+                'receipt_verifier': receipt_available,
+                'bundle_integrity': True,
+                'scope_governance': db is not None,
+            },
+            'a2abreak_baseline': A2ABREAK_BASELINE_LABEL,
+        })
+
+    async def verify_receipt_endpoint(request):
+        auth_err = _authorize_human_workbench(request, require_csrf=True)
+        if auth_err is not None:
+            return auth_err
+        raw = bytearray()
+        async for chunk in request.stream():
+            raw.extend(chunk)
+            if len(raw) > MAX_VERIFY_BODY_BYTES:
+                return JSONResponse({'error': 'payload_too_large'}, 413)
+        try:
+            body = json.loads(raw)
+        except (ValueError, UnicodeError):
+            return JSONResponse({'error': 'invalid_json'}, 400)
+        allowed_keys = {'requirements', 'receipt', 'scope', 'sources', 'expected_snapshot', 'offline', 'verify_mode'}
+        if not isinstance(body, dict) or set(body) - allowed_keys:
+            return JSONResponse({'error': 'invalid_verify_receipt_fields'}, 400)
+
+        ledger = body.get('requirements')
+        receipt_payload = body.get('receipt')
+        if not isinstance(ledger, dict) or not isinstance(receipt_payload, dict):
+            return JSONResponse({'error': 'requirements and receipt must be JSON objects'}, 400)
+
+        scope = body.get('scope')
+        if scope is None:
+            scope = receipt_payload.get('scope')
+        if not isinstance(scope, str) or not scope.strip():
+            return JSONResponse({'error': 'scope is required (in body or receipt.scope)'}, 400)
+
+        offline = body.get('offline', True)
+        if not isinstance(offline, bool):
+            return JSONResponse({'error': 'offline must be a boolean'}, 400)
+
+        verify_mode = body.get('verify_mode', 'machine')
+        if verify_mode not in {'machine', 'structural'}:
+            return JSONResponse({'error': 'verify_mode must be machine or structural'}, 400)
+
+        sources = body.get('sources')
+        if sources is not None and not isinstance(sources, dict):
+            return JSONResponse({'error': 'sources must be a mapping of path to text'}, 400)
+
+        expected_snapshot = body.get('expected_snapshot')
+        if expected_snapshot is not None and not isinstance(expected_snapshot, str):
+            return JSONResponse({'error': 'expected_snapshot must be a string'}, 400)
+
+        try:
+            from receipt_verifier import verify_structured_receipt
+        except ImportError:
+            return JSONResponse({'error': 'receipt_verifier_unavailable'}, 503)
+
+        memory, _db = _scope_db()
+        effective_memory = None if offline else memory
+        effective_predictor = None if offline else receipt_predictor
+
+        try:
+            result = verify_structured_receipt(
+                ledger,
+                scope.strip(),
+                receipt_payload,
+                sources=sources,
+                expected_snapshot=expected_snapshot,
+                memory=effective_memory,
+                predictor=effective_predictor,
+                verify_mode=verify_mode,
+            )
+        except ImportError:
+            return JSONResponse({'error': 'receipt_verifier_unavailable'}, 503)
+        except ValueError as exc:
+            return JSONResponse({'error': str(exc)}, 400)
+
+        return JSONResponse({
+            **result,
+            'offline': offline,
+            'a2abreak_baseline': A2ABREAK_BASELINE_LABEL,
+        })
+
+    def _resolve_hmac_key_bytes() -> bytes | None:
+        if bundle_hmac_key is not None:
+            return bytes(bundle_hmac_key)
+        if bundle_hmac_key_path is not None:
+            candidate = Path(bundle_hmac_key_path)
+            return load_or_create_hmac_key(candidate) if candidate.is_file() else None
+        cfg_key_path = (workflow.config or {}).get('bundle_hmac_key_path') if hasattr(workflow, 'config') else None
+        if isinstance(cfg_key_path, str) and cfg_key_path.strip():
+            candidate = Path(cfg_key_path.strip())
+            return load_or_create_hmac_key(candidate) if candidate.is_file() else None
+        memory = getattr(workflow, 'memory', None)
+        state_path = getattr(memory, 'state', None)
+        if state_path is not None:
+            candidate = Path(state_path).parent / 'bundle-hmac.key.json'
+            return load_or_create_hmac_key(candidate) if candidate.is_file() else None
+        fallback = default_key_path()
+        return load_or_create_hmac_key(fallback) if fallback.is_file() else None
+
+    async def verify_bundle_hmac_endpoint(request):
+        auth_err = _authorize_human_workbench(request, require_csrf=True)
+        if auth_err is not None:
+            return auth_err
+        raw = bytearray()
+        async for chunk in request.stream():
+            raw.extend(chunk)
+            if len(raw) > MAX_VERIFY_BODY_BYTES:
+                return JSONResponse({'error': 'payload_too_large'}, 413)
+        try:
+            body = json.loads(raw)
+        except (ValueError, UnicodeError):
+            return JSONResponse({'error': 'invalid_json'}, 400)
+        allowed_keys = {
+            'manifest',
+            'manifest_b64',
+            'signature',
+            'receipt',
+            'receipt_b64',
+            'expected_epoch',
+            'expected_task_id',
+            'expected_snapshot_id',
+        }
+        if not isinstance(body, dict) or set(body) - allowed_keys:
+            return JSONResponse({'error': 'invalid_verify_bundle_fields'}, 400)
+
+        signature = body.get('signature')
+        if not isinstance(signature, dict):
+            return JSONResponse({'error': 'signature must be a JSON object'}, 400)
+
+        if 'manifest_b64' in body and body['manifest_b64'] is not None:
+            if not isinstance(body['manifest_b64'], str):
+                return JSONResponse({'error': 'manifest_b64 must be a base64 string'}, 400)
+            try:
+                manifest_bytes = base64.b64decode(body['manifest_b64'], validate=True)
+            except ValueError:
+                return JSONResponse({'error': 'invalid manifest_b64'}, 400)
+        elif 'manifest' in body and body['manifest'] is not None:
+            manifest_val = body['manifest']
+            if isinstance(manifest_val, str):
+                manifest_bytes = manifest_val.encode('utf-8')
+            elif isinstance(manifest_val, dict):
+                manifest_bytes = canonical_bundle_json(manifest_val).encode('utf-8')
+            else:
+                return JSONResponse({'error': 'manifest must be a string or JSON object'}, 400)
+        else:
+            return JSONResponse({'error': 'manifest or manifest_b64 is required'}, 400)
+
+        receipt_bytes = None
+        if 'receipt_b64' in body and body['receipt_b64'] is not None:
+            if not isinstance(body['receipt_b64'], str):
+                return JSONResponse({'error': 'receipt_b64 must be a base64 string'}, 400)
+            try:
+                receipt_bytes = base64.b64decode(body['receipt_b64'], validate=True)
+            except ValueError:
+                return JSONResponse({'error': 'invalid receipt_b64'}, 400)
+        elif 'receipt' in body and body['receipt'] is not None:
+            receipt_val = body['receipt']
+            if isinstance(receipt_val, str):
+                receipt_bytes = receipt_val.encode('utf-8')
+            elif isinstance(receipt_val, dict):
+                receipt_bytes = canonical_bundle_json(receipt_val).encode('utf-8')
+            else:
+                return JSONResponse({'error': 'receipt must be a string or JSON object'}, 400)
+
+        expected_epoch = body.get('expected_epoch')
+        if expected_epoch is not None and (type(expected_epoch) is not int or expected_epoch < 0):
+            return JSONResponse({'error': 'expected_epoch must be a non-negative integer'}, 400)
+        expected_task_id = body.get('expected_task_id')
+        if expected_task_id is not None and not isinstance(expected_task_id, str):
+            return JSONResponse({'error': 'expected_task_id must be a string'}, 400)
+        expected_snapshot_id = body.get('expected_snapshot_id')
+        if expected_snapshot_id is not None and not isinstance(expected_snapshot_id, str):
+            return JSONResponse({'error': 'expected_snapshot_id must be a string'}, 400)
+
+        try:
+            key = _resolve_hmac_key_bytes()
+        except (IntegrityError, ValueError, OSError) as exc:
+            return JSONResponse({'verified': False, 'error': str(exc), 'a2abreak_baseline': A2ABREAK_BASELINE_LABEL}, 200)
+        if key is None:
+            return JSONResponse({
+                'verified': False,
+                'error': 'hmac_key_not_configured',
+                'a2abreak_baseline': A2ABREAK_BASELINE_LABEL,
+            }, 200)
+
+        result = verify_bundle(
+            manifest_bytes,
+            signature,
+            receipt_bytes,
+            key=key,
+            expected_epoch=expected_epoch,
+            expected_task_id=expected_task_id,
+            expected_snapshot_id=expected_snapshot_id,
+            raise_on_error=False,
+        )
+        return JSONResponse({**result, 'a2abreak_baseline': A2ABREAK_BASELINE_LABEL})
 
     async def scope_grants(request):
         auth_err = _authorize_human_workbench(request, require_csrf=(request.method == 'POST'))
@@ -335,8 +673,12 @@ def create_app(workflow, config_path=None, *, workbench_token=None, csrf_token=N
             entries = list_scope_audit(db, limit=limit, decision=decision, bound_scope=bound_scope)
         return JSONResponse({'entries': entries, 'count': len(entries)})
 
-    app = Starlette(routes=[Route('/', asset), Route('/assets/{name}', asset),
-        Route('/api/settings', settings), Route('/api/tasks', tasks, methods=['GET', 'POST']),
+    app = Starlette(routes=[Route('/', index_page), Route('/assets/{name}', asset),
+        Route('/api/settings', settings),
+        Route('/api/governance-status', governance_status, methods=['GET']),
+        Route('/api/verify-receipt', verify_receipt_endpoint, methods=['POST']),
+        Route('/api/verify-bundle-hmac', verify_bundle_hmac_endpoint, methods=['POST']),
+        Route('/api/tasks', tasks, methods=['GET', 'POST']),
         Route('/api/tasks/{task_id}', read_task), Route('/api/tasks/{task_id}/progress', progress),
         Route('/api/tasks/{task_id}/rebind', resume, methods=['POST']),
         Route('/api/tasks/{task_id}/resume', resume, methods=['POST']),

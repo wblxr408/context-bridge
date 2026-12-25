@@ -12,3 +12,55 @@
 @media(prefers-reduced-motion:reduce){*,*:before,*:after{scroll-behavior:auto!important;transition:none!important}}
 
 #source-policy{width:100%;font:inherit;color:var(--ink);background:var(--paper);border:1px solid var(--line);border-radius:10px;padding:9px 12px;margin:6px 0 12px;outline-offset:4px}#source-policy:focus-visible{outline:2px solid #91601f}#reuse-sources{font:inherit;border:1px solid var(--line);border-radius:12px;padding:8px 14px;background:var(--paper);color:var(--ink);box-shadow:var(--small-shadow);margin:0 0 12px}#accounting-snapshot{border-left:3px solid var(--blue);padding-left:12px;font-size:12px}
+.tabs button{flex:1;width:auto}
+.governance-panel{padding:24px;min-width:0}
+.governance-panel h2{font-size:15px}
+.governance-panel .section-heading{margin-bottom:14px}
+.gov-pills{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:16px}
+.gov-pill{box-shadow:var(--inset);border-radius:12px;padding:10px 11px;min-width:0;display:flex;flex-direction:column;gap:2px}
+.gov-pill-label{font-size:10px;color:var(--muted)}
+.gov-pill strong{font:600 14px/1.5 var(--mono);color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.gov-form{display:flex;flex-direction:column;gap:8px;margin-bottom:16px}
+.gov-form label,.receipt-form label{font-size:11px;color:var(--muted);display:block;margin-top:4px}
+.gov-form input,.gov-form select{width:100%;border:0;border-radius:10px;padding:8px 11px;background:var(--paper);box-shadow:var(--inset);font:12px/1.5 Poppins,'Microsoft YaHei',sans-serif;color:var(--ink)}
+.gov-form select:focus-visible,.gov-form input:focus-visible{outline:2px solid #91601f;outline-offset:2px}
+.gov-row{display:grid;grid-template-columns:1.35fr .75fr;gap:8px}
+.gov-actions{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:6px}
+.gov-feedback{margin:4px 0 0;font-size:11px;color:#4e713e;overflow-wrap:anywhere}
+.gov-feedback.is-error{color:#8a502e}
+.gov-subhead{display:flex;align-items:center;justify-content:space-between;margin:10px 0 8px}
+.gov-subhead h3{font-size:12px;font-weight:600;margin:0}
+.gov-grants-list,.gov-audit-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:10px}
+.gov-grant-item{border-radius:13px;box-shadow:var(--small-shadow);padding:11px 12px;font-size:11px;display:flex;flex-direction:column;gap:6px}
+.gov-grant-top{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.gov-grant-scope{font:600 11px/1.5 var(--mono);overflow-wrap:anywhere}
+.gov-grant-meta{font:10px/1.6 var(--mono);color:var(--muted);overflow-wrap:anywhere}
+.gov-grant-reason{font-size:11px;color:var(--ink);overflow-wrap:anywhere}
+.gov-grant-foot{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.mode-badge{display:inline-flex;align-items:center;padding:2px 8px;border-radius:8px;font:600 10px/1.5 var(--mono);box-shadow:var(--inset)}
+.mode-badge.once{color:#94601d}
+.mode-badge.multi{color:#456582}
+.mode-badge.allowed{color:#4e713e}
+.mode-badge.denied{color:#8a502e}
+.mode-badge.exhausted{color:#94601d}
+.gov-revoke-btn{border:0;border-radius:9px;padding:5px 10px;font-size:10px;font-weight:600;background:var(--paper);color:#8a502e;box-shadow:var(--small-shadow)}
+.gov-revoke-btn:hover{box-shadow:var(--inset)}
+.gov-audit{margin-top:14px;padding-top:12px;border-top:1px solid var(--line);font-size:11px}
+.gov-audit summary{cursor:pointer;display:flex;align-items:center;justify-content:space-between;font-weight:600;color:var(--ink)}
+.gov-audit-list{margin-top:10px;max-height:240px;overflow:auto}
+.gov-audit-item{border-bottom:1px solid var(--line);padding:8px 0;font-size:10px;display:flex;flex-direction:column;gap:3px;overflow-wrap:anywhere}
+.gov-audit-item:last-child{border-bottom:0}
+.gov-audit-row{display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap}
+.receipt-form{display:flex;flex-direction:column;gap:8px;margin-top:12px}
+.receipt-form textarea{min-height:84px;font:11px/1.6 var(--mono);padding:10px 12px}
+.receipt-check{display:flex!important;align-items:center;gap:8px;font-size:11px!important;color:var(--ink)!important;cursor:pointer}
+.receipt-check input{width:auto;margin:0}
+.receipt-result{margin-top:14px;display:flex;flex-direction:column;gap:10px}
+.receipt-banner{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:10px 12px;border-radius:12px;box-shadow:var(--inset);font-size:11px}
+.receipt-verdict-badge{font:600 11px/1.4 var(--mono);padding:3px 9px;border-radius:8px;box-shadow:var(--small-shadow)}
+.receipt-verdict-badge.verified{color:#4e713e}
+.receipt-verdict-badge.unsupported{color:#94601d}
+.receipt-verdict-badge.contradicted{color:#8a502e}
+.receipt-req-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:8px}
+.receipt-req-item{border-radius:12px;box-shadow:var(--small-shadow);padding:10px 11px;font-size:11px;display:flex;flex-direction:column;gap:5px;overflow-wrap:anywhere}
+.receipt-guard-list{margin:0;padding-left:16px;font:10px/1.6 var(--mono);color:#8a502e}

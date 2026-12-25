@@ -84,11 +84,62 @@
     <ul class="connection-list"><li><span>Otari 凭据</span><strong id="credential-status">读取中</strong></li><li><span>模型分工</span><strong id="model-status">读取中</strong></li><li><span>远程 MCP</span><strong id="mcp-status">读取中</strong></li></ul>
     <details class="settings"><summary>查看连接配置</summary><dl id="settings-list"></dl></details>
   </section>
+  <section id="scope-governance-panel" class="governance-panel soft-panel" aria-labelledby="governance-title">
+    <div class="section-heading"><h2 id="governance-title">跨作用域授权与审计</h2><span id="gov-baseline-tag">A2ABreak v2.0</span></div>
+    <div class="gov-pills" aria-label="治理状态摘要">
+      <div class="gov-pill"><span class="gov-pill-label">有效授权</span><strong id="gov-active-count">—</strong></div>
+      <div class="gov-pill"><span class="gov-pill-label">单次 / 持续</span><strong id="gov-mode-split">— / —</strong></div>
+      <div class="gov-pill"><span class="gov-pill-label">审计拒绝</span><strong id="gov-denied-count">—</strong></div>
+      <div class="gov-pill"><span class="gov-pill-label">NLI 缓存</span><strong id="gov-nli-cache">—</strong></div>
+    </div>
+    <form id="scope-grant-form" class="gov-form">
+      <label for="grant-target-scope">目标作用域 (target_scope)</label>
+      <input id="grant-target-scope" name="target_scope" required maxlength="500" placeholder="例如：d:/other-repo">
+      <div class="gov-row">
+        <div>
+          <label for="grant-mode">授权模式</label>
+          <select id="grant-mode" name="grant_mode">
+            <option value="once" selected>单次越界 (once · 推荐默认)</option>
+            <option value="multi">持续越界 (multi)</option>
+          </select>
+        </div>
+        <div>
+          <label for="grant-duration">有效期 (分钟)</label>
+          <input id="grant-duration" name="duration_minutes" type="number" min="1" max="1440" value="30" required>
+        </div>
+      </div>
+      <label for="grant-reason">授权原因</label>
+      <input id="grant-reason" name="reason" required maxlength="500" placeholder="说明本次越界核对的具体原因">
+      <div class="gov-actions">
+        <button id="grant-submit" type="submit" class="primary compact">签发授权</button>
+        <button id="gov-refresh" type="button" class="text-button">刷新状态</button>
+      </div>
+      <p id="grant-feedback" class="gov-feedback" role="status" hidden></p>
+    </form>
+    <div class="gov-subhead"><h3>有效授权列表</h3><span id="grants-list-count" class="muted">0</span></div>
+    <ul id="scope-grants-list" class="gov-grants-list"><li class="muted">正在读取授权状态…</li></ul>
+    <details id="scope-audit-details" class="gov-audit">
+      <summary>跨作用域审计记录 <span id="scope-audit-count" class="muted">0</span></summary>
+      <ul id="scope-audit-list" class="gov-audit-list"><li class="muted">暂无审计记录。</li></ul>
+    </details>
+  </section>
   <section class="inspector soft-panel" aria-labelledby="inspector-title">
     <div class="section-heading"><h2 id="inspector-title">证据与过程</h2><span id="evidence-count">0</span></div>
-    <div class="tabs" role="tablist" aria-label="证据查看方式"><button id="sources-tab" role="tab" aria-selected="true" aria-controls="sources-panel">原始来源</button><button id="events-tab" role="tab" aria-selected="false" aria-controls="events-panel" tabindex="-1">执行过程</button></div>
+    <div class="tabs" role="tablist" aria-label="证据查看方式"><button id="sources-tab" role="tab" aria-selected="true" aria-controls="sources-panel">原始来源</button><button id="events-tab" role="tab" aria-selected="false" aria-controls="events-panel" tabindex="-1">执行过程</button><button id="receipt-tab" role="tab" aria-selected="false" aria-controls="receipt-panel" tabindex="-1">回执机检 (E1)</button></div>
     <div id="sources-panel" role="tabpanel" aria-labelledby="sources-tab"><div id="sources-empty" class="inspector-empty"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h6a3 3 0 0 1 3 3v14a4 4 0 0 0-4-3H4zM20 4h-4a3 3 0 0 0-3 3v14a4 4 0 0 1 4-3h3z"/></svg><p>先有证据，再有结论。</p><span>运行研究后，在这里查看记忆原文、网页快照和引用片段。</span></div><div id="sources"></div></div>
     <div id="events-panel" role="tabpanel" aria-labelledby="events-tab" hidden><ol id="timeline" class="timeline"></ol></div>
+    <div id="receipt-panel" role="tabpanel" aria-labelledby="receipt-tab" hidden>
+      <form id="receipt-verify-form" class="receipt-form">
+        <label for="receipt-requirements-input">需求账本 JSON (requirements)</label>
+        <textarea id="receipt-requirements-input" rows="4" required placeholder='{"schema":1,"task_id":"t1","snapshot_id":"t1/r1","requirements":[...]}'></textarea>
+        <label for="receipt-payload-input">交接回执 JSON (receipt)</label>
+        <textarea id="receipt-payload-input" rows="4" required placeholder='{"task_id":"t1","snapshot_id":"t1/r1","scope":"global","checks":[...]}'></textarea>
+        <label class="receipt-check"><input id="receipt-offline" type="checkbox" checked><span>离线确定性机检（默认，不下载模型）</span></label>
+        <button id="receipt-verify-submit" type="submit" class="primary compact">执行 E1 机检</button>
+      </form>
+      <div id="receipt-verify-error" class="notice" role="alert" hidden></div>
+      <div id="receipt-verify-result" class="receipt-result" hidden></div>
+    </div>
   </section>
 </aside>
 </div>
