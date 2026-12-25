@@ -480,7 +480,165 @@ class Service:
         self.catalog=None;self.catalog_gap=False
         self.catalog_notification_limit=max(1,min(4096,int(config.get('catalog_notification_limit',4096))))
         self._pending_streams=OrderedDict()
+        self._last_idle_precompute=0.0
         self.store.stream_progress=self._stream_progress
+
+    def _foreground_busy(self, broker=None):
+        if broker is not None and (getattr(broker, 'active_method', None) or getattr(broker, 'foreground_waiters', 0)):
+            return True
+        idle_check = getattr(self.store, 'context_idle', None)
+        if callable(idle_check):
+            try:
+                if not idle_check():
+                    return True
+            except Exception:
+                return True
+        return False
+
+    def _queue_is_idle(self):
+        with self.lock:
+            if self.events or self.moves or self.catalog_gap:
+                return False
+        if self._pending_streams:
+            return False
+        now = time.time()
+        ready_job = self.store.db.execute(
+            """SELECT 1 FROM jobs
+               WHERE state IN ('queued','retry','ready_to_save','awaiting_index','processing')
+                 AND (available IS NULL OR available <= ?)
+               LIMIT 1""",
+            (now,),
+        ).fetchone()
+        if ready_job is not None:
+            return False
+        has_deliveries = self.store.db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ingest_deliveries'"
+        ).fetchone()
+        if has_deliveries is not None:
+            pending_delivery = self.store.db.execute(
+                "SELECT 1 FROM ingest_deliveries WHERE state IN ('pending','claimed') LIMIT 1"
+            ).fetchone()
+            if pending_delivery is not None:
+                return False
+        return True
+
+    def run_idle_precompute(self, *, broker=None, max_seconds=1.5, min_interval_seconds=0.0, force=False):
+        """P7-Bridge: Bounded idle maintenance (FTS5 optimize + checkpoint summary/index warm-up).
+
+        Runs strictly when the listener queue is idle and no foreground Hook or
+        broker request is active. Uses non-blocking lock acquisition so it can
+        never contend with or block active Hook deadlines.
+        """
+        started = time.monotonic()
+        budget = max(0.05, min(float(max_seconds), 10.0))
+        deadline = started + budget
+
+        def _skip(reason):
+            return {
+                'ran': False,
+                'skipped_reason': reason,
+                'fts_optimized': False,
+                'warmed_pending_index': 0,
+                'warmed_checkpoints': 0,
+                'elapsed_ms': round((time.monotonic() - started) * 1000.0, 3),
+            }
+
+        if self._stop_requested():
+            return _skip('stop_requested')
+        if self._foreground_busy(broker):
+            return _skip('busy_foreground')
+        if not force and min_interval_seconds > 0 and self._last_idle_precompute and (started - self._last_idle_precompute) < min_interval_seconds:
+            return _skip('interval_not_elapsed')
+        if not force and not self._queue_is_idle():
+            return _skip('queue_not_idle')
+
+        catalog_owner = self.catalog if self.catalog is not None else (self.memory if isinstance(self.memory, MemoryRuntime) else None)
+        if catalog_owner is None or getattr(catalog_owner, 'catalog', None) is None:
+            return _skip('catalog_unavailable')
+
+        acquired = catalog_owner.lock.acquire(blocking=False)
+        if not acquired:
+            return _skip('catalog_busy')
+
+        fts_optimized = False
+        warmed_pending = 0
+        warmed_checkpoints = 0
+        catalog_rev = None
+        note_count = 0
+        try:
+            if self._stop_requested() or self._foreground_busy(broker):
+                return _skip('busy_foreground')
+
+            db = catalog_owner.db
+            # Step 1: Flush any pending FTS5 / link indexing entries before optimize.
+            pending_row = db.execute('SELECT count(*) FROM memory_catalog_index_pending').fetchone()
+            warmed_pending = int(pending_row[0]) if pending_row else 0
+            if warmed_pending and time.monotonic() < deadline:
+                catalog_owner.catalog._index_pending()
+
+            # Step 2: Run FTS5 optimize if budget and foreground idle hold.
+            if time.monotonic() < deadline and not self._stop_requested() and not self._foreground_busy(broker):
+                fts_exists = db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_catalog_fts'"
+                ).fetchone()
+                if fts_exists is not None:
+                    with catalog_owner.catalog.transaction():
+                        db.execute("INSERT INTO memory_catalog_fts(memory_catalog_fts) VALUES('optimize')")
+                    fts_optimized = True
+
+            # Step 3: Warm catalog revision & checkpoint/note summary index without mutating originals.
+            if time.monotonic() < deadline and not self._stop_requested() and not self._foreground_busy(broker):
+                catalog_rev = catalog_owner.catalog.revision()
+                rows = db.execute('SELECT path, note FROM memory_catalog_notes').fetchall()
+                note_count = len(rows)
+                for row in rows:
+                    if time.monotonic() >= deadline:
+                        break
+                    try:
+                        parsed = json.loads(row[1])
+                        meta = parsed.get('meta') or {}
+                        kind = str(meta.get('type') or '').lower()
+                        title = str(parsed.get('title') or '')
+                        if kind in {'checkpoint', 'session_checkpoint', 'handoff', 'codex_session'} or title.startswith('Codex checkpoint - '):
+                            warmed_checkpoints += 1
+                    except (ValueError, TypeError):
+                        continue
+        except sqlite3.OperationalError as exc:
+            if (getattr(exc, 'sqlite_errorcode', 0) & 255) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                return _skip('sqlite_busy')
+            raise
+        finally:
+            catalog_owner.lock.release()
+
+        elapsed_ms = round((time.monotonic() - started) * 1000.0, 3)
+        self._last_idle_precompute = time.monotonic()
+        summary = {
+            'updated_at': time.time(),
+            'catalog_revision': catalog_rev,
+            'notes': note_count,
+            'checkpoints': warmed_checkpoints,
+            'warmed_pending_index': warmed_pending,
+            'fts_optimized': fts_optimized,
+            'elapsed_ms': elapsed_ms,
+        }
+        try:
+            with self.store.db:
+                self.store.db.execute(
+                    "INSERT OR REPLACE INTO meta(key,value) VALUES('idle_precompute_summary',?)",
+                    (json.dumps(summary, ensure_ascii=False),),
+                )
+        except sqlite3.OperationalError:
+            pass
+        return {
+            'ran': True,
+            'skipped_reason': None,
+            'fts_optimized': fts_optimized,
+            'warmed_pending_index': warmed_pending,
+            'warmed_checkpoints': warmed_checkpoints,
+            'catalog_revision': catalog_rev,
+            'notes': note_count,
+            'elapsed_ms': elapsed_ms,
+        }
 
     def _stream_progress(self,path,kind,rotated,more):
         if more:self._pending_streams[path]=(kind,rotated)
@@ -864,6 +1022,15 @@ class Service:
                 before=self.store.db.total_changes
                 processed=self.process_one()
                 if processed or self.store.db.total_changes!=before:did_work=True
+                if not did_work and not self._stop_requested():
+                    try:
+                        self.run_idle_precompute(
+                            broker=broker,
+                            max_seconds=self.config.get('idle_precompute_max_seconds', 1.5),
+                            min_interval_seconds=self.config.get('idle_precompute_interval_seconds', 300.0),
+                        )
+                    except Exception:
+                        logging.exception('Idle precompute deferred; original sources retained')
         finally:
             if observer_started:self.observer.stop(); self.observer.join(timeout=5)
             if broker:broker.close()
