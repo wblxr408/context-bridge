@@ -74,7 +74,7 @@ def document_evidence(notes, terms, instant, historical, explicit_time):
     return result
 
 
-def answer(memory,query,scope,as_of,history):
+def answer(memory,query,scope,as_of,history,*,bound_mode=False):
     if type(history) is not bool:
         raise ValueError('history must be boolean')
     instant=cutoff(as_of)
@@ -83,8 +83,8 @@ def answer(memory,query,scope,as_of,history):
     scope=memory.resolve_scope(scope)
     with memory._catalog_read():
         revision=memory.catalog.revision()
-        groups=memory.observations(scope,as_of=instant,include_history=history)
-        notes=[n for n in memory.notes() if scope_matches(n['scope'],scope)]
+        groups=memory.observations(scope,as_of=instant,include_history=history,bound_mode=bound_mode)
+        notes=[n for n in memory.notes() if scope_matches(n['scope'],scope,bound=bound_mode)]
         records=document_evidence(notes,terms,instant,history,explicit)
         for group in groups:
             evidence=group['history'] if history else group.get('conflicting_evidence',group['current_evidence'])

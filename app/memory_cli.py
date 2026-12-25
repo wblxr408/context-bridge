@@ -116,7 +116,78 @@ def _project_cli(argv):
     finally:memory.close()
 
 
+def _scope_cli(argv):
+    import sqlite3
+    from contextlib import closing
+    from session_scope import (
+        ensure_scope_schema,
+        issue_scope_grant,
+        list_scope_grants,
+        read_scope_audit,
+        revoke_scope_grant,
+    )
+
+    parser = argparse.ArgumentParser(prog='memory_cli.py')
+    parser.add_argument('--home', default=str(Path.home()/'.codex/services/engineering-memory'))
+    commands = parser.add_subparsers(dest='action', required=True)
+
+    p_grant = commands.add_parser('scope-grant')
+    p_grant.add_argument('--home', default=argparse.SUPPRESS)
+    p_grant.add_argument('--target', required=True)
+    p_grant.add_argument('--minutes', type=float, default=None)
+    p_grant.add_argument('--expires-at', default=None)
+    p_grant.add_argument('--reason', required=True)
+    p_grant.add_argument('--issued-by', default=os.environ.get('USERNAME') or os.environ.get('USER') or 'user')
+    p_grant.add_argument('--session-id', default=None)
+    p_grant.add_argument('--bound-scope', default=None)
+
+    p_list = commands.add_parser('scope-grants')
+    p_list.add_argument('--home', default=argparse.SUPPRESS)
+    p_list.add_argument('--active-only', action='store_true')
+    p_list.add_argument('--session-id', default=None)
+
+    p_revoke = commands.add_parser('scope-revoke')
+    p_revoke.add_argument('--home', default=argparse.SUPPRESS)
+    p_revoke.add_argument('grant_id')
+
+    p_audit = commands.add_parser('scope-audit')
+    p_audit.add_argument('--home', default=argparse.SUPPRESS)
+    p_audit.add_argument('--limit', type=int, default=100)
+    p_audit.add_argument('--decision', choices=['denied', 'allowed_via_grant'], default=None)
+    p_audit.add_argument('--bound-scope', default=None)
+
+    args = parser.parse_args(argv)
+    home = Path(args.home)
+    state_db = home / 'state.sqlite'
+    state_db.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(state_db, timeout=30)) as db:
+        ensure_scope_schema(db)
+        if args.action == 'scope-grant':
+            duration = args.minutes if args.expires_at is None else None
+            if duration is None and args.expires_at is None:
+                duration = 30.0
+            result = issue_scope_grant(
+                db,
+                args.target,
+                expires_at=args.expires_at,
+                duration_minutes=duration,
+                issued_by=args.issued_by,
+                reason=args.reason,
+                session_id=args.session_id,
+                bound_scope=args.bound_scope,
+            )
+        elif args.action == 'scope-grants':
+            result = {'grants': list_scope_grants(db, active_only=args.active_only, session_id=args.session_id)}
+        elif args.action == 'scope-revoke':
+            result = revoke_scope_grant(db, args.grant_id)
+        else:
+            result = {'entries': read_scope_audit(db, limit=args.limit, decision=args.decision, bound_scope=args.bound_scope)}
+    print(json.dumps(result, ensure_ascii=False))
+
+
 def main():
+    if len(sys.argv)>1 and sys.argv[1].startswith('scope-'):
+        return _scope_cli(sys.argv[1:])
     if sys.argv[1:2] == ['compact-vectors']:
         import sqlite3
         from contextlib import closing

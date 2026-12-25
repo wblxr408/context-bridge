@@ -41,21 +41,28 @@ def governed(name,*,compatible=True,service_home=None):
                 def enqueue():return WriteQueue(home,existing=True).enqueue(message)
                 receipt=await asyncio.to_thread(enqueue)
                 return receipt if arguments.get('output_format')=='json' else json.dumps(receipt,ensure_ascii=False)
-            if history and not (scope and name in {'bm_search','bm_context'}):return await function(**arguments)
             from memory_runtime import MemoryRuntime
             from native_lifecycle import NativeLifecycle
             from memory_integration import mcp_result
+            from session_scope import resolve_startup_session_scope
             home=Path(os.environ.get('ENGINEERING_MEMORY_HOME') or service_home or Path.home()/'.codex/services/engineering-memory')
             config=json.loads((home/'config.json').read_text(encoding='utf-8'))
+            session_scope=resolve_startup_session_scope(config=config)
+            if session_scope is None and history and not (scope and name in {'bm_search','bm_context','recent_activity'}):
+                return await function(**arguments)
             memory=MemoryRuntime(config['vault'],home/'state.sqlite',use_models=False)
             try:
-                adapter=NativeLifecycle(memory)
+                adapter=NativeLifecycle(memory,session_scope=session_scope)
                 context=arguments.pop('context',None)
                 native={'jsonrpc':'2.0','id':1,'method':'tools/call','params':{'name':name,'arguments':dict(arguments)}}
-                if scope and name in {'bm_search','bm_context'}:native['params']['arguments']['scope']=scope
+                if scope and name in {'bm_search','bm_context','recent_activity','bm_list','bm_find'}:
+                    native['params']['arguments']['scope']=scope
                 if history:native['params']['arguments']['include_history']=True
                 original_format=arguments.get('output_format','json')
-                adapter.request(native)
+                early=adapter.request(native)
+                if early is not None:
+                    data=early['result']['structuredContent']['result']
+                    return data if original_format=='json' else json.dumps(data,ensure_ascii=False)
                 pending=[native]
                 while pending:
                     current=pending.pop(0)
@@ -70,7 +77,7 @@ def governed(name,*,compatible=True,service_home=None):
         additions=[]
         if name in {'bm_write','bm_edit'} and 'operation_id' not in signature.parameters:
             additions.append(inspect.Parameter('operation_id',inspect.Parameter.KEYWORD_ONLY,default=None,annotation=str|None))
-        if name in {'bm_read','bm_search','bm_context'}:
+        if name in {'bm_read','bm_search','bm_context','recent_activity','bm_list','bm_find'}:
             for key,default,annotation in [('include_history',False,bool),('scope',None,str|None)]:
                 if key not in signature.parameters:additions.append(inspect.Parameter(key,inspect.Parameter.KEYWORD_ONLY,default=default,annotation=annotation))
         params=list(signature.parameters.values())

@@ -138,8 +138,10 @@ class RemoteRuntime:
         if self._db:self._db.close();self._db=None
 
 def main():
+    from session_scope import extract_mcp_roots, resolve_startup_session_scope, scope_within
     home=Path(os.environ.get('ENGINEERING_MEMORY_HOME') or Path.home()/'.codex/services/engineering-memory')
     client_id=uuid.uuid4().hex
+    session_scope=resolve_startup_session_scope(env=os.environ)
     while True:
         line=sys.stdin.buffer.readline(MAX_REQUEST+1)
         if not line:break
@@ -150,8 +152,17 @@ def main():
                 raise ValueError('MCP input exceeds 1 MiB request budget')
             message=json.loads(line)
             if not isinstance(message,dict):raise ValueError('MCP request must be an object')
+            # Never trust caller-supplied internal transport session metadata.
+            message.pop('_engineering_session', None)
+            if message.get('method')=='initialize':
+                roots=extract_mcp_roots(message.get('params'))
+                if roots:
+                    if session_scope is None or scope_within(roots[0], session_scope):
+                        session_scope=roots[0]
             if 'id' not in message:continue
             message['_engineering_request_key']=client_id+':'+uuid.uuid4().hex
+            if session_scope is not None:
+                message['_engineering_session']={'session_id':client_id,'scope':session_scope}
             response=rpc(home,message)
         except Exception as exc:
             response={'jsonrpc':'2.0','id':message.get('id') if isinstance(message,dict) else None,'error':{'code':-32000,'message':str(exc)[:600]}}
