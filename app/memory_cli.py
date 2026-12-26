@@ -217,9 +217,9 @@ def _verify_receipt_cli(argv):
             verify_mode=args.verify_mode,
         )
         print(json.dumps(result, ensure_ascii=False))
-        if result.get('status') == 'machine_contradicted':
-            raise SystemExit(1)
-    except (OSError, ValueError, KeyError, TypeError) as exc:
+        if args.verify_mode == 'machine' and result.get('status') != 'machine_verified':
+            raise SystemExit({'machine_unsupported': 2, 'machine_unavailable': 3}.get(result.get('status'), 1))
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
         print(json.dumps({'status': 'failed', 'error': str(exc)}, ensure_ascii=False), file=sys.stderr)
         raise SystemExit(1)
     finally:

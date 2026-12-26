@@ -2172,11 +2172,67 @@ h2[tabindex="-1"]:focus {
    ========================================================================== */
 .scope-studio {
   padding: 14px 16px;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.scope-context {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 20px;
+  padding: 8px 11px;
+  border-left: 3px solid var(--ink);
+  background: var(--stone-bar);
+}
+
+.scope-context > div {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+  font-size: 11px;
+  color: var(--ink-muted);
+}
+
+.scope-context > div:nth-child(2) {
+  flex: 1 1 240px;
+}
+
+.scope-context strong,
+.scope-context code {
+  font: 12px var(--mono);
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+.scope-binding-hint {
+  margin: 0 0 6px;
+  font-size: 12px;
+  color: var(--ink-soft);
+}
+
+.scope-studio form label {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.scope-studio form select {
+  width: 100%;
+  min-width: 0;
+}
+
+.scope-studio .wf-split > div,
+.scope-studio .wf-box {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.scope-studio .scope-filter-row select {
+  width: auto;
+  max-width: 100%;
 }
 
 .scope-kpis {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(104px, 1fr));
   gap: 8px;
 }
 

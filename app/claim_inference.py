@@ -7,6 +7,7 @@ persisted in the cache table.
 """
 
 from collections import OrderedDict
+from contextlib import contextmanager
 from functools import lru_cache
 from hashlib import sha256
 import json
@@ -65,23 +66,50 @@ class NliMemoCache:
             raise ValueError("Pass either db or db_path, not both")
         self._lock = threading.RLock()
         self._lru: OrderedDict[tuple[str, str, str, str], dict[str, float]] = OrderedDict()
+        self._touches = OrderedDict()
         self.max_entries = max(1, int(max_entries))
         self.max_sqlite_entries = max(1, int(max_sqlite_entries))
-        self._owns_db = False
+        # MemoryRuntime owns the caller connection and may close it without
+        # closing the cache. Keep only its filename. Anonymous databases have
+        # no independent persistence, so they use the memory tier alone.
         self._db: sqlite3.Connection | None = None
+        self._path = None
         if db is not None:
-            self._db = db
+            self._path = next((r[2] for r in db.execute("PRAGMA database_list")
+                               if r[1] == "main" and r[2]), None)
         elif db_path is not None:
             path = Path(db_path)
             path.parent.mkdir(parents=True, exist_ok=True)
-            self._db = sqlite3.connect(path, timeout=15, check_same_thread=False)
-            self._owns_db = True
-        if self._db is not None:
-            with self._lock:
-                self._db.executescript(_CACHE_SCHEMA)
+            self._db = sqlite3.connect(path, timeout=0.05, check_same_thread=False)
+        self._ready = False
+        with self._persistence():
+            pass
         self._hits = 0
         self._misses = 0
         self._sqlite_hits = 0
+
+    @contextmanager
+    def _persistence(self):
+        """Only cold operations use SQLite. Never borrow a caller transaction."""
+        conn = self._db
+        try:
+            try:
+                if self._path:
+                    conn = sqlite3.connect(self._path, timeout=0.05)
+                if conn is not None and not self._ready:
+                    conn.executescript(_CACHE_SCHEMA)
+                    self._ready = True
+            except sqlite3.OperationalError:
+                yield None
+                return
+            try:
+                yield conn
+            except sqlite3.OperationalError:
+                # Retry after contention or concurrent schema maintenance.
+                self._ready = False
+        finally:
+            if conn is not None and self._path:
+                conn.close()
 
     def _put_lru_locked(self, key: tuple[str, str, str, str], scores: dict[str, float]) -> None:
         self._lru[key] = dict(scores)
@@ -103,43 +131,36 @@ class NliMemoCache:
             if cached is not None:
                 self._lru.move_to_end(key)
                 self._hits += 1
-                if self._db is not None:
-                    now = time.time()
-                    try:
-                        with self._db:
-                            self._db.execute(
-                                """UPDATE nli_memo_cache SET last_accessed=?
-                                   WHERE claim_sha256=? AND evidence_sha256=?
-                                     AND model_id=? AND template_version=?""",
-                                (now, *key),
-                            )
-                    except sqlite3.Error:
-                        pass
+                if self._db is not None or self._path:
+                    self._touches[key] = time.time()
+                    self._touches.move_to_end(key)
+                    if len(self._touches) > 64:
+                        self._touches.popitem(last=False)
                 return dict(cached)
-            if self._db is not None:
-                row = self._db.execute(
-                    """SELECT scores_json FROM nli_memo_cache
-                       WHERE claim_sha256=? AND evidence_sha256=?
-                         AND model_id=? AND template_version=?""",
-                    key,
-                ).fetchone()
-                if row is not None:
-                    scores = {str(k): float(v) for k, v in json.loads(row[0]).items()}
-                    now = time.time()
-                    try:
-                        with self._db:
-                            self._db.execute(
-                                """UPDATE nli_memo_cache SET last_accessed=?
-                                   WHERE claim_sha256=? AND evidence_sha256=?
-                                     AND model_id=? AND template_version=?""",
-                                (now, *key),
-                            )
-                    except sqlite3.Error:
-                        pass
-                    self._put_lru_locked(key, scores)
-                    self._hits += 1
-                    self._sqlite_hits += 1
-                    return dict(scores)
+            with self._persistence() as conn:
+                if conn is not None:
+                    row = conn.execute(
+                        """SELECT scores_json FROM nli_memo_cache
+                           WHERE claim_sha256=? AND evidence_sha256=?
+                             AND model_id=? AND template_version=?""",
+                        key,
+                    ).fetchone()
+                    if row is not None:
+                        scores = {str(k): float(v) for k, v in json.loads(row[0]).items()}
+                        self._put_lru_locked(key, scores)
+                        self._hits += 1
+                        self._sqlite_hits += 1
+                        try:
+                            with conn:
+                                conn.execute(
+                                    """UPDATE nli_memo_cache SET last_accessed=?
+                                       WHERE claim_sha256=? AND evidence_sha256=?
+                                         AND model_id=? AND template_version=?""",
+                                    (time.time(), *key),
+                                )
+                        except sqlite3.OperationalError:
+                            pass  # Disk recency is best effort.
+                        return dict(scores)
             self._misses += 1
             return None
 
@@ -156,11 +177,20 @@ class NliMemoCache:
         clean = {str(k): float(v) for k, v in scores.items()}
         with self._lock:
             self._put_lru_locked(key, clean)
-            if self._db is not None:
+            with self._persistence() as conn:
+                if conn is None:
+                    return
                 now = time.time()
                 payload = json.dumps(clean, sort_keys=True)
-                with self._db:
-                    self._db.execute(
+                with conn:
+                    if self._touches:
+                        conn.executemany(
+                            """UPDATE nli_memo_cache SET last_accessed=max(last_accessed, ?)
+                               WHERE claim_sha256=? AND evidence_sha256=?
+                                 AND model_id=? AND template_version=?""",
+                            ((stamp, *touched) for touched, stamp in self._touches.items()),
+                        )
+                    conn.execute(
                         """INSERT INTO nli_memo_cache(
                                claim_sha256, evidence_sha256, model_id, template_version,
                                scores_json, created_at, last_accessed
@@ -169,16 +199,15 @@ class NliMemoCache:
                            DO UPDATE SET scores_json=excluded.scores_json, last_accessed=excluded.last_accessed""",
                         (*key, payload, now, now),
                     )
-                    count = self._db.execute("SELECT COUNT(*) FROM nli_memo_cache").fetchone()[0]
-                    if count > self.max_sqlite_entries:
-                        excess = count - self.max_sqlite_entries
-                        self._db.execute(
-                            """DELETE FROM nli_memo_cache WHERE rowid IN (
-                                   SELECT rowid FROM nli_memo_cache
-                                   ORDER BY last_accessed ASC, rowid ASC LIMIT ?
-                               )""",
-                            (excess,),
-                        )
+                    # Limit eviction work even on a previously larger DB.
+                    conn.execute(
+                        """DELETE FROM nli_memo_cache WHERE rowid IN (
+                               SELECT rowid FROM nli_memo_cache
+                               ORDER BY last_accessed DESC, rowid DESC LIMIT 64 OFFSET ?
+                           )""",
+                        (self.max_sqlite_entries,),
+                    )
+                self._touches.clear()
 
     def stats(self) -> dict[str, int]:
         with self._lock:
@@ -192,20 +221,24 @@ class NliMemoCache:
     def clear(self, *, clear_sqlite: bool = False) -> None:
         with self._lock:
             self._lru.clear()
+            self._touches.clear()
             self._hits = 0
             self._misses = 0
             self._sqlite_hits = 0
-            if clear_sqlite and self._db is not None:
-                with self._db:
-                    self._db.execute("DELETE FROM nli_memo_cache")
+            if clear_sqlite:
+                with self._persistence() as conn:
+                    if conn is not None:
+                        with conn:
+                            conn.execute("DELETE FROM nli_memo_cache")
 
     def close(self) -> None:
         with self._lock:
             self._lru.clear()
-            if self._owns_db and self._db is not None:
+            self._touches.clear()
+            self._path = None
+            if self._db is not None:
                 self._db.close()
                 self._db = None
-                self._owns_db = False
 
 
 _DEFAULT_CACHE = NliMemoCache(max_entries=4096)
@@ -305,7 +338,7 @@ def predict(
             if isinstance(cache_db, sqlite3.Connection)
             else NliMemoCache(db_path=cache_db)
         )
-        owns_cache = not isinstance(cache_db, sqlite3.Connection)
+        owns_cache = True
     else:
         memo = _DEFAULT_CACHE
 

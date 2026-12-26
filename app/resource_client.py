@@ -11,6 +11,48 @@ import uuid
 MAX_REQUEST=1024*1024
 MAX_RESPONSE=8*1024*1024
 
+
+class WorkspaceBinding:
+    """One stdio connection. Only an outstanding server request can supply a roots reply."""
+
+    def __init__(self, scope=None):
+        self.scope = scope
+        self.request_roots = False
+        self.pending = None
+
+    def _bind(self, params):
+        from session_scope import extract_mcp_roots, scope_within
+        if not isinstance(params, dict):
+            return
+        # Client descriptors and arbitrary tool metadata are not workspace roots.
+        roots = extract_mcp_roots({k: params.get(k) for k in ("roots", "rootUri", "rootPath", "workspaceFolders")})
+        for root in roots:
+            if not (root.startswith("/") or root[1:3] == ":/"):
+                continue
+            if self.scope is None or scope_within(root, self.scope):
+                self.scope = root
+                break
+
+    def observe(self, message, emit):
+        method = message.get("method")
+        if method == "initialize":
+            params = message.get("params") or {}
+            self._bind(params)
+            capabilities = params.get("capabilities") if isinstance(params, dict) else None
+            self.request_roots = (self.scope is None and isinstance(capabilities, dict)
+                                  and isinstance(capabilities.get("roots"), dict))
+        elif method == "notifications/initialized" and self.request_roots and emit:
+            self.request_roots = False
+            self.pending = "bridge-roots-" + uuid.uuid4().hex
+            emit({"jsonrpc": "2.0", "id": self.pending, "method": "roots/list", "params": {}})
+        elif method is None and self.pending is not None and message.get("id") == self.pending:
+            self.pending = None
+            result = message.get("result")
+            if "error" not in message and isinstance(result, dict):
+                self._bind({"roots": result.get("roots")})
+            return True
+        return False
+
 def receive(sock,limit,deadline=None):
     def exact(n):
         data=bytearray()
@@ -32,7 +74,7 @@ def send(sock,value,limit):
     if len(data)>limit:raise ValueError('Memory message exceeds configured size budget')
     sock.sendall(struct.pack('!I',len(data))+data)
 
-def rpc(home,message,timeout=145):
+def rpc(home,message,timeout=145,*,session=None):
     deadline=time.monotonic()+timeout
     connect_deadline=min(deadline,time.monotonic()+25)
     while True:
@@ -52,7 +94,10 @@ def rpc(home,message,timeout=145):
     # Connection retries end before send. A disconnect after this point is never replayed.
     with sock:
         sock.settimeout(max(.01,deadline-time.monotonic()))
-        send(sock,{'token':endpoint['token'],'message':message},MAX_REQUEST)
+        envelope = {'token':endpoint['token'],'message':message}
+        if session is not None:
+            envelope['session'] = session
+        send(sock,envelope,MAX_REQUEST)
         result=receive(sock,MAX_RESPONSE,deadline)
     if 'broker_error' in result:raise RuntimeError(result['broker_error'])
     return result
@@ -68,6 +113,16 @@ class RemoteRuntime:
             self._db=sqlite3.connect(self.home/'state.sqlite',timeout=30)
         return self._db
     def invoke(self,name,*args,**kwargs):
+        if name == 'verify_receipt':
+            fields = ('ledger', 'scope', 'receipt')
+            if len(args) > len(fields) or any(key in kwargs for key in fields[:len(args)]):
+                raise TypeError('Expected ledger, scope and receipt once each')
+            kwargs.update(zip(fields, args))
+            if 'receipt_payload' in kwargs:
+                if 'receipt' in kwargs:
+                    raise TypeError('Duplicate receipt')
+                kwargs['receipt'] = kwargs.pop('receipt_payload')
+            args = ()
         response=rpc(self.home,{'jsonrpc':'2.0','id':1,'method':'engineering/runtime',
                               'params':{'name':name,'args':args,'kwargs':kwargs}})
         if 'error' in response:raise RuntimeError(response['error']['message'])
@@ -79,6 +134,9 @@ class RemoteRuntime:
                 raise GatewayError.from_record(details)
             raise RuntimeError(result['content'][0]['text'])
         return result['structuredContent']['result']
+
+    def verify_receipt(self, ledger, scope, receipt, **options):
+        return self.invoke('verify_receipt', ledger, scope, receipt, **options)
     def prepare_optional_hook(self,payload,max_chars,*,deadline,mode=None):
         remaining=deadline-time.monotonic()
         if remaining>0:
@@ -138,10 +196,17 @@ class RemoteRuntime:
         if self._db:self._db.close();self._db=None
 
 def main():
-    from session_scope import extract_mcp_roots, resolve_startup_session_scope, scope_within
+    import argparse
+    from session_scope import resolve_startup_session_scope
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument('--session-scope')
+    parsed, _ = parser.parse_known_args(sys.argv[1:])
     home=Path(os.environ.get('ENGINEERING_MEMORY_HOME') or Path.home()/'.codex/services/engineering-memory')
     client_id=uuid.uuid4().hex
-    session_scope=resolve_startup_session_scope(env=os.environ)
+    workspace = WorkspaceBinding(resolve_startup_session_scope(explicit_scope=parsed.session_scope))
+    def emit(response):
+        sys.stdout.buffer.write((json.dumps(response,ensure_ascii=False)+'\n').encode('utf-8'))
+        sys.stdout.buffer.flush()
     while True:
         line=sys.stdin.buffer.readline(MAX_REQUEST+1)
         if not line:break
@@ -154,18 +219,12 @@ def main():
             if not isinstance(message,dict):raise ValueError('MCP request must be an object')
             # Never trust caller-supplied internal transport session metadata.
             message.pop('_engineering_session', None)
-            if message.get('method')=='initialize':
-                roots=extract_mcp_roots(message.get('params'))
-                if roots:
-                    if session_scope is None or scope_within(roots[0], session_scope):
-                        session_scope=roots[0]
-            if 'id' not in message:continue
+            if workspace.observe(message, emit) or 'id' not in message or 'method' not in message:
+                continue
             message['_engineering_request_key']=client_id+':'+uuid.uuid4().hex
-            if session_scope is not None:
-                message['_engineering_session']={'session_id':client_id,'scope':session_scope}
-            response=rpc(home,message)
+            response=rpc(home,message,session={'session_id':client_id,'scope':workspace.scope})
         except Exception as exc:
             response={'jsonrpc':'2.0','id':message.get('id') if isinstance(message,dict) else None,'error':{'code':-32000,'message':str(exc)[:600]}}
-        sys.stdout.buffer.write((json.dumps(response,ensure_ascii=False)+'\n').encode('utf-8'));sys.stdout.buffer.flush()
+        emit(response)
 
 if __name__=='__main__':main()

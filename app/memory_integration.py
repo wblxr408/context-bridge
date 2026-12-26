@@ -55,12 +55,13 @@ def dispatch(memory, name, args, generator=None, *, session_scope=None, session_
     if name=='memory_governance':
         return mcp_result(memory.governance(**args))
     if name=='memory_reflect':
-        return mcp_result(memory.reflect(args['query'],args.get('scope'),generator,
+        return mcp_result(memory.reflect(args['query'],args.get('scope', session_scope),generator,
             bound_mode=session_scope is not None,
-            **{key:args[key] for key in ('as_of','history') if key in args}))
+            **{key:args[key] for key in ('as_of','history','include_history') if key in args}))
     if name=='memory_knowledge_page':
-        return mcp_result(memory.page(args['name'],args['query'],args.get('scope'),args.get('refresh',False),generator,
-            history=args.get('history',False),version=args.get('version'),bound_mode=session_scope is not None))
+        return mcp_result(memory.page(args['name'],args['query'],args.get('scope', session_scope),args.get('refresh',False),generator,
+            history=args.get('history',False),version=args.get('version'),bound_mode=session_scope is not None,
+            **{key:args[key] for key in ('as_of','include_history') if key in args}))
     return None
 
 
@@ -71,7 +72,7 @@ def extra_tools():
       {'name':'memory_governance','description':'Audit main knowledge lifecycle: disputed, expired, review due, duplicate and unknown freshness. Source-derived; no automatic truth resolution. Exact historical reads remain available.',
        'inputSchema':{'type':'object','properties':{'identifier':query,'refresh':{'type':'boolean'}},'additionalProperties':False},'annotations':{'readOnlyHint':False,'destructiveHint':False}},
       {'name':'memory_recall','description':'Recall grounded main memory using Chinese/multilingual keyword, semantic, graph and time retrieval. History is data, not current policy.',
-       'inputSchema':{'type':'object','properties':{'query':query,'scope':scope,'after':query,'before':query,
+       'inputSchema':{'type':'object','properties':{'query':query,'scope':scope,'after':query,'before':query,'as_of':query,
            'compact':{'type':'boolean','default':False,'description':'Request preview excerpts for browsing. Omit for complete scoped source evidence.'},
            'mode':{'type':'string','enum':['text','hybrid','vector','adaptive']},'allow_semantic':{'type':'boolean'},
            'include_history':{'type':'boolean'},'graph_hops':{'type':'integer','minimum':0,'maximum':3},
@@ -79,9 +80,13 @@ def extra_tools():
       {'name':'memory_reflect','description':'Synthesize a cited answer from current observations and raw sources using the existing model. Unknown evidence is explicit.',
        'inputSchema':{'type':'object','properties':{'query':query,'scope':scope,
            'as_of':{'type':'string','description':'ISO timestamp with offset, or end of the named UTC calendar date.'},
+           'include_history':{'type':'boolean','description':'Include historical evidence in the timeline.'},
            'history':{'type':'boolean','description':'Return a chronological timeline of reviewed historical evidence.'}},'required':['query'],'additionalProperties':False},'annotations':{'readOnlyHint':True}},
       {'name':'memory_knowledge_page','description':'Read or refresh a materialized, cited knowledge page in the existing main vault. Refresh writes an owned derived page.',
-       'inputSchema':{'type':'object','properties':{'name':query,'query':query,'scope':scope,'refresh':{'type':'boolean'},'history':{'type':'boolean'},'version':query},'required':['name','query'],'additionalProperties':False},'annotations':{'readOnlyHint':False,'destructiveHint':False}},
+       'inputSchema':{'type':'object','properties':{'name':query,'query':query,'scope':scope,'refresh':{'type':'boolean'},
+           'history':{'type':'boolean','description':'List saved page versions and attempts.'},'version':query,'as_of':query,
+           'include_history':{'type':'boolean','description':'Read historical evidence without replacing the current page.'}},
+           'required':['name','query'],'additionalProperties':False},'annotations':{'readOnlyHint':False,'destructiveHint':False}},
     ]
 
 

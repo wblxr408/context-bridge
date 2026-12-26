@@ -3,7 +3,7 @@ import base64
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from copy import copy
-import hashlib
+from html import escape
 import hmac
 import json
 import os
@@ -20,7 +20,6 @@ from starlette.routing import Route
 
 from bundle_integrity import (
     IntegrityError,
-    canonical as canonical_bundle_json,
     default_key_path,
     load_or_create_hmac_key,
     verify_bundle,
@@ -42,11 +41,27 @@ WORKBENCH_SESSION_COOKIE = 'cb_wb_session'
 A2ABREAK_BASELINE_LABEL = 'v2.0 (experimental)'
 
 
-def _is_loopback_host(host: str) -> bool:
-    try:
-        return urlsplit('http://' + host).hostname in {'127.0.0.1', 'localhost', '::1'}
-    except ValueError:
-        return False
+def _authority(origin):
+    parsed = urlsplit(origin)
+    host = parsed.hostname
+    if parsed.scheme != 'http' or host not in {'127.0.0.1', 'localhost', '::1'}:
+        raise ValueError('Expected an HTTP loopback origin')
+    authority = '[::1]' if host == '::1' else host
+    if parsed.port not in (None, 80):
+        authority += f':{parsed.port}'
+    if parsed.port == 0 or origin != 'http://' + authority:
+        raise ValueError('Expected a canonical loopback origin')
+    return authority
+
+
+def _signed_bytes(body, name, *, required=False):
+    keys = [key for key in (name, name + '_b64', name + '_bytes_b64') if key in body]
+    if not keys and not required:
+        return None
+    if len(keys) != 1 or not isinstance(body[keys[0]], str):
+        raise ValueError(f'Provide exactly one raw {name} string or {name}_bytes_b64')
+    value = body[keys[0]]
+    return value.encode('utf-8') if keys[0] == name else base64.b64decode(value, validate=True)
 
 
 def _has_forbidden_caller_headers(request) -> str | None:
@@ -68,11 +83,20 @@ def _has_forbidden_caller_headers(request) -> str | None:
 
 class LocalBoundary(BaseHTTPMiddleware):
     async def dispatch(self, request, call_next):
-        host = request.headers.get('host', '')
-        origin = request.headers.get('origin')
-        local = _is_loopback_host(host)
-        if not local or (origin and origin != str(request.base_url).rstrip('/')):
+        origin = request.app.state.workbench_origin
+        origins = request.headers.getlist('origin')
+        if (request.headers.getlist('host') != [request.app.state.workbench_host]
+                or request.scope['scheme'] != 'http' or (origins and origins != [origin])):
             return JSONResponse({'error': '仅允许本机同源访问。'}, 403)
+        path = request.scope['path']
+        if path != '/' and not path.startswith('/assets/'):
+            mutation = request.method not in ('GET', 'HEAD')
+            login = path == '/api/session' and request.method == 'POST'
+            error = request.app.state.authorize(request, require_csrf=mutation and not login, login=login)
+            if error is not None:
+                return error
+            if mutation and origins != [origin]:
+                return JSONResponse({'error': 'origin_required'}, 403)
         response = await call_next(request)
         response.headers.update({'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'no-store',
             'Content-Security-Policy': "default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:; font-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'"})
@@ -83,6 +107,7 @@ def create_app(
     workflow,
     config_path=None,
     *,
+    workbench_origin='http://localhost',
     workbench_token=None,
     csrf_token=None,
     clock=None,
@@ -90,6 +115,10 @@ def create_app(
     bundle_hmac_key_path=None,
     receipt_predictor=None,
 ):
+    workbench_host = _authority(workbench_origin)
+    # A2AB-06 and A2AB-08. This single-operator service owns the grant
+    # partition. Neither the issuer nor the owner comes from a request.
+    principal = 'workbench:user'
     # One worker avoids contention with this single-user SQLite connection.
     pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='bridge-workbench')
 
@@ -104,13 +133,8 @@ def create_app(
         if isinstance(csrf_token, str) and len(csrf_token) >= 16
         else secrets.token_hex(24)
     )
-    # Derive an opaque HttpOnly browser session cookie from the auth token so the
-    # raw workbench_token is never placed in HTML, JS, or response headers.
-    browser_session_cookie = hmac.new(
-        effective_auth_token.encode('utf-8'),
-        b'bridge-workbench-browser-session-v1',
-        hashlib.sha256,
-    ).hexdigest()
+    # Rotate at process startup, including when a configured operator token is reused.
+    browser_session_cookie = secrets.token_hex(32)
 
     queued = set()
     queue_lock = RLock()
@@ -224,17 +248,16 @@ def create_app(
         if forbidden is not None:
             return JSONResponse({'error': forbidden}, 403)
         html = (ASSETS / 'index.html').read_text(encoding='utf-8')
-        csrf_meta = f'<meta name="bridge-csrf-token" content="{effective_csrf_token}">\n</head>'
-        if '</head>' in html:
-            html = html.replace('</head>', csrf_meta, 1)
-        response = HTMLResponse(html, status_code=200)
-        response.set_cookie(
-            key=WORKBENCH_SESSION_COOKIE,
-            value=browser_session_cookie,
-            path='/',
-            httponly=True,
-            samesite='strict',
-        )
+        if _valid_session(request):
+            csrf_meta = f'<meta name="bridge-csrf-token" content="{escape(effective_csrf_token, quote=True)}">'
+            html = html.replace('</head>', csrf_meta + '\n</head>', 1)
+        return HTMLResponse(html)
+
+    async def session(request):
+        # LocalBoundary requires an explicit operator credential and exact Origin.
+        response = JSONResponse({'authenticated': True, 'csrf_token': effective_csrf_token})
+        response.set_cookie(WORKBENCH_SESSION_COOKIE, browser_session_cookie, path='/',
+                            httponly=True, samesite='strict')
         return response
 
     async def asset(request):
@@ -251,51 +274,28 @@ def create_app(
             return None, None
         return memory, db
 
-    def _authorize_human_workbench(request, *, require_csrf=False):
-        """Enforce authenticated human-only local workbench boundary (A2AB-06 / A2AB-08)."""
+    def _valid_session(request):
+        cookie = request.cookies.get(WORKBENCH_SESSION_COOKIE, '')
+        return hmac.compare_digest(cookie.encode(), browser_session_cookie.encode())
+
+    def _authorize_human_workbench(request, *, require_csrf, login):
         forbidden = _has_forbidden_caller_headers(request)
-        if forbidden is not None:
+        if forbidden:
             return JSONResponse({'error': forbidden}, 403)
-
-        explicit_header = (
-            request.headers.get('x-workbench-auth')
-            if 'x-workbench-auth' in request.headers
-            else (
-                request.headers.get('x-bridge-workbench-token')
-                if 'x-bridge-workbench-token' in request.headers
-                else None
-            )
-        )
-        cookie_auth = False
-        if explicit_header is not None:
-            if not explicit_header or not hmac.compare_digest(
-                explicit_header.encode('utf-8'), effective_auth_token.encode('utf-8')
-            ):
-                return JSONResponse({'error': 'workbench_authentication_required'}, 401)
+        tokens = request.headers.getlist('x-workbench-auth') + request.headers.getlist('x-bridge-workbench-token')
+        if tokens:
+            authenticated = len(tokens) == 1 and hmac.compare_digest(tokens[0].encode(), effective_auth_token.encode())
         else:
-            supplied_cookie = request.cookies.get(WORKBENCH_SESSION_COOKIE) or ''
-            if supplied_cookie and hmac.compare_digest(
-                supplied_cookie.encode('utf-8'), browser_session_cookie.encode('utf-8')
-            ):
-                cookie_auth = True
-            else:
-                return JSONResponse({'error': 'workbench_authentication_required'}, 401)
-
-        if require_csrf or cookie_auth:
-            supplied_csrf = (
-                request.headers.get('x-workbench-csrf')
-                or request.headers.get('x-csrf-token')
-                or ''
-            )
-            if not supplied_csrf or not hmac.compare_digest(
-                supplied_csrf.encode('utf-8'), effective_csrf_token.encode('utf-8')
-            ):
+            authenticated = not login and _valid_session(request)
+        if not authenticated:
+            return JSONResponse({'error': 'workbench_authentication_required'}, 401)
+        if require_csrf or not tokens:
+            supplied = request.headers.getlist('x-workbench-csrf') + request.headers.getlist('x-csrf-token')
+            if len(supplied) != 1 or not hmac.compare_digest(supplied[0].encode(), effective_csrf_token.encode()):
                 return JSONResponse({'error': 'csrf_token_invalid'}, 403)
-            referer = request.headers.get('referer')
-            if referer:
-                parsed_ref = urlsplit(referer)
-                if parsed_ref.hostname not in {'127.0.0.1', 'localhost', '::1'}:
-                    return JSONResponse({'error': 'cross_origin_referer_forbidden'}, 403)
+        referer = request.headers.get('referer')
+        if referer and not referer.startswith(workbench_origin + '/'):
+            return JSONResponse({'error': 'cross_origin_referer_forbidden'}, 403)
         return None
 
     async def governance_status(request):
@@ -310,9 +310,12 @@ def create_app(
         recent_total = None
         nli_cache_entries = None
         nli_cache_stats = None
+        scope_db_path = None
 
         if db is not None:
             with memory.lock:
+                scope_db_path = next((r[2] or ':memory:' for r in db.execute('PRAGMA database_list')
+                                      if r[1] == 'main'), None)
                 tables = {
                     row[0]
                     for row in db.execute(
@@ -320,7 +323,7 @@ def create_app(
                     ).fetchall()
                 }
                 if 'scope_grants' in tables:
-                    all_grants = list_scope_grants(db, active_only=False, now=now)
+                    all_grants = list_scope_grants(db, principal_id=principal, active_only=False, now=now)
                     active_list = [g for g in all_grants if g.get('active')]
                     total_grants = len(all_grants)
                     active_grants = len(active_list)
@@ -333,7 +336,7 @@ def create_app(
                     active_multi = 0
 
                 if 'scope_audit_log' in tables:
-                    recent = list_scope_audit(db, limit=200)
+                    recent = list_scope_audit(db, principal_id=principal, limit=200)
                     recent_total = len(recent)
                     recent_allowed = sum(1 for e in recent if e.get('decision') == 'allowed_via_grant')
                     recent_denied = sum(1 for e in recent if e.get('decision') == 'denied')
@@ -350,14 +353,19 @@ def create_app(
                     nli_cache_stats = nli_cache_obj.stats()
 
         receipt_available = False
+        nli_available = False
         try:
             import receipt_verifier as _rv_mod
             _rv_mod._import_receipt_verify()
             receipt_available = True
-        except Exception:
+            nli_available = receipt_predictor is not None or _rv_mod.make_nli_predictor(memory) is not None
+        except ImportError:
             receipt_available = False
 
         return JSONResponse({
+            'scope_db_path': scope_db_path,
+            'nli_available': nli_available,
+            'verify_mode': 'machine' if nli_available else 'offline',
             'active_grants_count': active_grants,
             'active_once_grants_count': active_once,
             'active_multi_grants_count': active_multi,
@@ -376,9 +384,6 @@ def create_app(
         })
 
     async def verify_receipt_endpoint(request):
-        auth_err = _authorize_human_workbench(request, require_csrf=True)
-        if auth_err is not None:
-            return auth_err
         raw = bytearray()
         async for chunk in request.stream():
             raw.extend(chunk)
@@ -386,7 +391,7 @@ def create_app(
                 return JSONResponse({'error': 'payload_too_large'}, 413)
         try:
             body = json.loads(raw)
-        except (ValueError, UnicodeError):
+        except (ValueError, RecursionError):
             return JSONResponse({'error': 'invalid_json'}, 400)
         allowed_keys = {'requirements', 'receipt', 'scope', 'sources', 'expected_snapshot', 'offline', 'verify_mode'}
         if not isinstance(body, dict) or set(body) - allowed_keys:
@@ -408,7 +413,7 @@ def create_app(
             return JSONResponse({'error': 'offline must be a boolean'}, 400)
 
         verify_mode = body.get('verify_mode', 'machine')
-        if verify_mode not in {'machine', 'structural'}:
+        if verify_mode not in ('machine', 'structural'):
             return JSONResponse({'error': 'verify_mode must be machine or structural'}, 400)
 
         sources = body.get('sources')
@@ -420,12 +425,11 @@ def create_app(
             return JSONResponse({'error': 'expected_snapshot must be a string'}, 400)
 
         try:
-            from receipt_verifier import verify_structured_receipt
+            from receipt_verifier import ReceiptValidationError, verify_structured_receipt
         except ImportError:
             return JSONResponse({'error': 'receipt_verifier_unavailable'}, 503)
 
-        memory, _db = _scope_db()
-        effective_memory = None if offline else memory
+        effective_memory = None if offline else getattr(workflow, 'memory', None)
         effective_predictor = None if offline else receipt_predictor
 
         try:
@@ -441,9 +445,14 @@ def create_app(
             )
         except ImportError:
             return JSONResponse({'error': 'receipt_verifier_unavailable'}, 503)
-        except ValueError as exc:
+        except ReceiptValidationError as exc:
             return JSONResponse({'error': str(exc)}, 400)
 
+        if (not offline and verify_mode == 'machine' and not result.get('nli_available')
+                and result['status'] == 'machine_unsupported'):
+            result.update(status='machine_unavailable', semantic_alignment='machine_unavailable')
+            if 'verification' in result:
+                result['verification'].update(status='machine_unavailable', semantic_alignment='machine_unavailable')
         return JSONResponse({
             **result,
             'offline': offline,
@@ -469,9 +478,6 @@ def create_app(
         return load_or_create_hmac_key(fallback) if fallback.is_file() else None
 
     async def verify_bundle_hmac_endpoint(request):
-        auth_err = _authorize_human_workbench(request, require_csrf=True)
-        if auth_err is not None:
-            return auth_err
         raw = bytearray()
         async for chunk in request.stream():
             raw.extend(chunk)
@@ -479,14 +485,16 @@ def create_app(
                 return JSONResponse({'error': 'payload_too_large'}, 413)
         try:
             body = json.loads(raw)
-        except (ValueError, UnicodeError):
+        except (ValueError, RecursionError):
             return JSONResponse({'error': 'invalid_json'}, 400)
         allowed_keys = {
             'manifest',
             'manifest_b64',
+            'manifest_bytes_b64',
             'signature',
             'receipt',
             'receipt_b64',
+            'receipt_bytes_b64',
             'expected_epoch',
             'expected_task_id',
             'expected_snapshot_id',
@@ -498,40 +506,15 @@ def create_app(
         if not isinstance(signature, dict):
             return JSONResponse({'error': 'signature must be a JSON object'}, 400)
 
-        if 'manifest_b64' in body and body['manifest_b64'] is not None:
-            if not isinstance(body['manifest_b64'], str):
-                return JSONResponse({'error': 'manifest_b64 must be a base64 string'}, 400)
-            try:
-                manifest_bytes = base64.b64decode(body['manifest_b64'], validate=True)
-            except ValueError:
-                return JSONResponse({'error': 'invalid manifest_b64'}, 400)
-        elif 'manifest' in body and body['manifest'] is not None:
-            manifest_val = body['manifest']
-            if isinstance(manifest_val, str):
-                manifest_bytes = manifest_val.encode('utf-8')
-            elif isinstance(manifest_val, dict):
-                manifest_bytes = canonical_bundle_json(manifest_val).encode('utf-8')
-            else:
-                return JSONResponse({'error': 'manifest must be a string or JSON object'}, 400)
-        else:
-            return JSONResponse({'error': 'manifest or manifest_b64 is required'}, 400)
-
-        receipt_bytes = None
-        if 'receipt_b64' in body and body['receipt_b64'] is not None:
-            if not isinstance(body['receipt_b64'], str):
-                return JSONResponse({'error': 'receipt_b64 must be a base64 string'}, 400)
-            try:
-                receipt_bytes = base64.b64decode(body['receipt_b64'], validate=True)
-            except ValueError:
-                return JSONResponse({'error': 'invalid receipt_b64'}, 400)
-        elif 'receipt' in body and body['receipt'] is not None:
-            receipt_val = body['receipt']
-            if isinstance(receipt_val, str):
-                receipt_bytes = receipt_val.encode('utf-8')
-            elif isinstance(receipt_val, dict):
-                receipt_bytes = canonical_bundle_json(receipt_val).encode('utf-8')
-            else:
-                return JSONResponse({'error': 'receipt must be a string or JSON object'}, 400)
+        try:
+            manifest_bytes = _signed_bytes(body, 'manifest', required=True)
+            receipt_bytes = _signed_bytes(body, 'receipt')
+        except ValueError:
+            return JSONResponse({'error': 'Provide unambiguous raw UTF-8 strings or Base64 bytes.'}, 400)
+        for field in ('hmac_sha256', 'bundle_manifest_sha256', 'receipt_sha256'):
+            value = signature.get(field)
+            if value is not None and (not isinstance(value, str) or not value.isascii()):
+                return JSONResponse({'error': 'invalid_signature_field'}, 400)
 
         expected_epoch = body.get('expected_epoch')
         if expected_epoch is not None and (type(expected_epoch) is not int or expected_epoch < 0):
@@ -567,9 +550,6 @@ def create_app(
         return JSONResponse({**result, 'a2abreak_baseline': A2ABREAK_BASELINE_LABEL})
 
     async def scope_grants(request):
-        auth_err = _authorize_human_workbench(request, require_csrf=(request.method == 'POST'))
-        if auth_err is not None:
-            return auth_err
         memory, db = _scope_db()
         if db is None:
             return JSONResponse({'error': 'scope_storage_unavailable'}, 503)
@@ -581,7 +561,7 @@ def create_app(
             active_only = active_raw in {'1', 'true', 'yes'}
             session_id = params.get('session_id') or None
             with memory.lock:
-                grants = list_scope_grants(db, active_only=active_only, session_id=session_id, now=now)
+                grants = list_scope_grants(db, principal_id=principal, active_only=active_only, session_id=session_id, now=now)
             return JSONResponse({'grants': grants, 'count': len(grants)})
 
         raw = bytearray()
@@ -591,24 +571,18 @@ def create_app(
                 return JSONResponse({'error': 'payload_too_large'}, 413)
         try:
             body = json.loads(raw)
-        except (ValueError, UnicodeError):
+        except (ValueError, RecursionError):
             return JSONResponse({'error': 'invalid_json'}, 400)
-        allowed_keys = {'target_scope', 'grant_mode', 'ttl_seconds', 'session_id', 'bound_scope', 'reason', 'issued_by'}
+        allowed_keys = {'target_scope', 'grant_mode', 'ttl_seconds', 'session_id', 'bound_scope', 'reason'}
+        if isinstance(body, dict) and ('issued_by' in body or 'principal_id' in body):
+            return JSONResponse({'error': 'server_owned_identity'}, 403)
         if not isinstance(body, dict) or set(body) - allowed_keys:
             return JSONResponse({'error': 'invalid_scope_grant_fields'}, 400)
-
-        issued_by = body.get('issued_by', 'workbench:user')
-        if not isinstance(issued_by, str) or not issued_by.strip():
-            return JSONResponse({'error': 'invalid_issuer'}, 400)
-        issuer_clean = issued_by.strip()
-        issuer_prefix = issuer_clean.split(':', 1)[0].strip().casefold()
-        if issuer_clean.casefold() in FORBIDDEN_GRANT_ISSUERS or issuer_prefix in FORBIDDEN_GRANT_ISSUERS:
-            return JSONResponse({'error': 'agent_self_issue_forbidden'}, 403)
 
         ttl_seconds = body.get('ttl_seconds')
         if isinstance(ttl_seconds, bool) or not isinstance(ttl_seconds, (int, float)):
             return JSONResponse({'error': 'invalid_ttl_seconds'}, 400)
-        if ttl_seconds <= 0 or ttl_seconds > MAX_GRANT_DURATION_MINUTES * 60:
+        if not 0 < ttl_seconds <= MAX_GRANT_DURATION_MINUTES * 60:
             return JSONResponse({'error': 'ttl_seconds_out_of_range'}, 400)
 
         grant_mode = body.get('grant_mode', 'once')
@@ -616,6 +590,8 @@ def create_app(
         reason = body.get('reason')
         session_id = body.get('session_id')
         bound_scope = body.get('bound_scope')
+        if not isinstance(grant_mode, str) or (bound_scope is not None and not isinstance(bound_scope, str)):
+            return JSONResponse({'error': 'invalid_grant_binding'}, 400)
         if session_id is not None and (not isinstance(session_id, str) or not session_id.strip()):
             return JSONResponse({'error': 'invalid_session_id'}, 400)
 
@@ -625,7 +601,9 @@ def create_app(
                     db,
                     target_scope,
                     duration_minutes=float(ttl_seconds) / 60.0,
-                    issued_by=issuer_clean,
+                    issued_by=principal,
+                    principal_id=principal,
+                    require_bound_context=True,
                     reason=reason or '',
                     session_id=session_id,
                     bound_scope=bound_scope,
@@ -637,24 +615,18 @@ def create_app(
         return JSONResponse({**grant, 'ttl_seconds': ttl_seconds}, 201)
 
     async def delete_scope_grant(request):
-        auth_err = _authorize_human_workbench(request, require_csrf=True)
-        if auth_err is not None:
-            return auth_err
         memory, db = _scope_db()
         if db is None:
             return JSONResponse({'error': 'scope_storage_unavailable'}, 503)
         grant_id = request.path_params['grant_id']
         now = utc_now(clock)
         with memory.lock:
-            result = revoke_scope_grant(db, grant_id, now=now)
+            result = revoke_scope_grant(db, grant_id, principal_id=principal, now=now)
         if not result.get('revoked'):
             return JSONResponse({'error': 'grant_not_found', 'grant_id': grant_id}, 404)
         return JSONResponse(result, 200)
 
     async def scope_audit(request):
-        auth_err = _authorize_human_workbench(request, require_csrf=False)
-        if auth_err is not None:
-            return auth_err
         memory, db = _scope_db()
         if db is None:
             return JSONResponse({'error': 'scope_storage_unavailable'}, 503)
@@ -670,10 +642,11 @@ def create_app(
             return JSONResponse({'error': 'invalid_decision_filter'}, 400)
         bound_scope = params.get('bound_scope') or None
         with memory.lock:
-            entries = list_scope_audit(db, limit=limit, decision=decision, bound_scope=bound_scope)
+            entries = list_scope_audit(db, principal_id=principal, limit=limit, decision=decision, bound_scope=bound_scope)
         return JSONResponse({'entries': entries, 'count': len(entries)})
 
     app = Starlette(routes=[Route('/', index_page), Route('/assets/{name}', asset),
+        Route('/api/session', session, methods=['POST']),
         Route('/api/settings', settings),
         Route('/api/governance-status', governance_status, methods=['GET']),
         Route('/api/verify-receipt', verify_receipt_endpoint, methods=['POST']),
@@ -685,6 +658,9 @@ def create_app(
         Route('/api/scope-grants', scope_grants, methods=['GET', 'POST']),
         Route('/api/scope-grants/{grant_id}', delete_scope_grant, methods=['DELETE']),
         Route('/api/scope-audit', scope_audit, methods=['GET'])], lifespan=lifespan)
+    app.state.workbench_host = workbench_host
+    app.state.workbench_origin = workbench_origin
+    app.state.authorize = _authorize_human_workbench
     app.state.workbench_token = effective_auth_token
     app.state.csrf_token = effective_csrf_token
     app.add_middleware(LocalBoundary)

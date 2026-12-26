@@ -9,6 +9,12 @@ from concurrent.futures import ThreadPoolExecutor
 from memory_integration import dispatch,extra_tools,mcp_result
 from memory_runtime import runtime_from_config
 from model_synthesis import generator_from_config
+from native_lifecycle import NativeLifecycle, deliver, mcp_error, unbound_error, workspace_read
+from resource_client import WorkspaceBinding
+from session_scope import out_of_scope_payload
+from uuid import uuid4
+
+_ROOTS_REPLY = object()
 
 class Adapter:
     def __init__(self,memory,config,home,*,session_scope=None,session_id=None,clock=None):
@@ -17,11 +23,13 @@ class Adapter:
         self.context_ids={}
         from session_scope import resolve_startup_session_scope
         resolved_scope=resolve_startup_session_scope(explicit_scope=session_scope,config=config)
-        self.session_id=session_id
+        self.session_id=session_id or uuid4().hex
         self.clock=clock
-        from native_lifecycle import NativeLifecycle
-        self.lifecycle=NativeLifecycle(memory,session_scope=resolved_scope,session_id=session_id,clock=clock)
+        self.workspace = WorkspaceBinding(resolved_scope)
+        self.lifecycle=NativeLifecycle(memory,session_scope=resolved_scope,session_id=self.session_id,clock=clock,
+                                       allow_unscoped_admin=config.get('allow_unscoped_admin') is True)
         self.send_native=None
+        self.send_client=None
 
     @property
     def session_scope(self):
@@ -29,27 +37,26 @@ class Adapter:
 
     def _active_gate(self, message):
         """Derive trusted server-side scope gate; strip spoofed headers on direct stdio."""
-        from session_scope import SessionScopeGate, scope_within
+        from session_scope import scope_within
         transport_session = message.pop('_engineering_session', None)
         base_gate = self.lifecycle.scope_gate
         if os.environ.get('ENGINEERING_MEMORY_WORKER') == '1' and isinstance(transport_session, dict):
             req_scope = transport_session.get('scope')
             req_session_id = transport_session.get('session_id') or base_gate.session_id
-            if req_scope:
-                base_bound = base_gate.bound_scope()
-                if base_bound is None or scope_within(self.memory.resolve_scope(req_scope), base_bound):
-                    return SessionScopeGate(self.memory, session_scope=req_scope, session_id=req_session_id, clock=self.clock)
-                return SessionScopeGate(self.memory, session_scope=base_gate.raw_bound_scope, session_id=req_session_id, clock=self.clock)
+            base_bound = base_gate.bound_scope()
+            if not req_scope or (base_bound and not scope_within(self.memory.resolve_scope(req_scope), base_bound)):
+                req_scope = base_gate.raw_bound_scope
+            return self.lifecycle.gate(req_scope, req_session_id, self.clock)
         return base_gate
 
     def _governed_audit(self, args, gate):
-        from native_lifecycle import mcp_error
-        from session_scope import note_in_scope, out_of_scope_payload
+        from session_scope import note_in_scope
         bound = gate.bound_scope()
         if bound is None:
             return mcp_result(self.memory.governance(**args))
         identifier = args.get('identifier')
         if identifier is not None:
+            decision = None
             rec = self.lifecycle.resolve_identifier_record(identifier)
             if rec is not None:
                 decision = gate.evaluate_note('memory_governance', rec.get('scope'), identifier=str(identifier))
@@ -63,7 +70,7 @@ class Adapter:
                 if not decision.allowed:
                     return mcp_error(out_of_scope_payload(bound_scope=decision.bound_scope, tool_name='memory_governance',
                         requested_identifier=str(identifier), scope_filtered=1, reason=decision.reason))
-            return mcp_result(gov)
+            return deliver(mcp_result(gov), gate, 'memory_governance', decision)
         audit = self.memory.governance(**args)
         all_records = audit.get('records', [])
         visible = [r for r in all_records if note_in_scope(r.get('scope'), bound)]
@@ -102,6 +109,7 @@ class Adapter:
         else:
             requested = list(citations)
         allowed_citations = []
+        decisions = []
         for citation in requested:
             if not isinstance(citation, str):
                 continue
@@ -111,9 +119,14 @@ class Adapter:
             dec = gate.evaluate_note('source_bindings', rec.get('scope'), identifier=citation)
             if dec.allowed:
                 allowed_citations.append(citation)
+                decisions.append(dec)
         if not allowed_citations:
             return []
-        return self.memory.source_bindings(allowed_citations)
+        value = self.memory.source_bindings(allowed_citations)
+        for dec in decisions:
+            if deliver(None, gate, 'source_bindings', dec) is not None:
+                return []
+        return value
 
     def _governed_validate_sources(self, bindings, gate):
         """Prevent validate_sources from acting as an out-of-scope existence/version oracle."""
@@ -122,6 +135,7 @@ class Adapter:
         records = self.memory.governance(deduplicate=False)['records']
         by_source = {r['source']: r for r in records}
         by_path = {r['path']: r for r in records}
+        decisions = []
         for binding in bindings:
             if not isinstance(binding, dict):
                 return False
@@ -138,16 +152,54 @@ class Adapter:
             )
             if not dec.allowed:
                 return False
-        return self.memory.validate_sources(bindings)
+            decisions.append(dec)
+        return self.memory.validate_sources(bindings) and all(
+            deliver(None, gate, 'validate_sources', dec) is None for dec in decisions
+        )
+
+    def _governed_recall(self, args, supplied, gate):
+        from session_scope import note_in_scope
+        options = dict(supplied)
+        for reserved in ('session_scope', 'session_id', 'clock', 'bound_mode', 'allow_unscoped_admin',
+                         'strict_binding', 'allow_global_grants'):
+            options.pop(reserved, None)
+        decision = gate.evaluate_query('memory_recall', options.get('scope'))
+        if not decision.allowed:
+            return mcp_error(out_of_scope_payload(
+                bound_scope=decision.bound_scope, tool_name='memory_recall', reason=decision.reason,
+                extra={'results': [], 'total': 0, 'page': options.get('page', 1), 'lifecycle_filtered': 0},
+            ))
+        # The runtime also has a scope gate. Pin it to the authorized target so
+        # retrieval cannot choose a different grant or consume this one twice.
+        options.update(scope=decision.effective_scope, session_scope=decision.effective_scope,
+                       session_id=gate.session_id, clock=gate.clock, bound_mode=True)
+        found = self.memory.recall(*args, **options)
+        if found.get('out_of_scope'):
+            return mcp_error(found)
+        found['bound_scope'] = decision.bound_scope
+        for row in found['results']:
+            row['in_session_scope'] = note_in_scope(row.get('scope'), decision.bound_scope)
+            if decision.grant_id and not row['in_session_scope']:
+                row['grant_id'] = decision.grant_id
+        return deliver(mcp_result(found), gate, 'memory_recall', decision)
 
     def request(self,message):
+        worker = os.environ.get('ENGINEERING_MEMORY_WORKER') == '1'
+        internal_runtime = worker and '_engineering_session' not in message
+        write_probe = message.pop('_engineering_write_probe', False) is True and worker
         gate = self._active_gate(message)
+        if self.workspace.observe(message, self.send_client):
+            if self.workspace.scope:
+                self.lifecycle.scope_gate.bind_from_roots([self.workspace.scope])
+            return _ROOTS_REPLY
         if message.get('method')=='initialize':
-            from session_scope import extract_mcp_roots
-            roots = extract_mcp_roots(message.get('params'))
-            if roots:
-                self.lifecycle.scope_gate.bind_from_roots(roots)
+            if self.workspace.scope:
+                self.lifecycle.scope_gate.bind_from_roots([self.workspace.scope])
             return None
+        read = workspace_read(message, internal_runtime=internal_runtime)
+        if read and not self.lifecycle.admin and gate.bound_scope() is None and not (write_probe and read == 'bm_read'):
+            denied = unbound_error(self.memory.db, read, session_id=gate.session_id, clock=gate.clock)
+            return {'jsonrpc':'2.0','id':message.get('id'),'result':denied}
         if message.get('method')=='engineering/prepare_hook':
             from hook_delivery import prepare
             params=message['params']
@@ -162,6 +214,7 @@ class Adapter:
             if not isinstance(args,list) or not isinstance(supplied,dict):
                 raise ValueError('Shared memory arguments must be an array and object')
             kwargs=dict(supplied)
+            decision = None
             if name=='judge':
                 from listener import judge
                 from otari_gateway import GatewayError
@@ -202,14 +255,7 @@ class Adapter:
                     kwargs.pop(reserved, None)
                 bound = gate.bound_scope()
                 if bound is not None and name == 'recall':
-                    kwargs['session_scope'] = gate.raw_bound_scope
-                    kwargs['session_id'] = gate.session_id
-                    kwargs['clock'] = gate.clock
-                    value = getattr(self.memory, name)(*args, **kwargs)
-                    if isinstance(value, dict) and value.get('out_of_scope'):
-                        from native_lifecycle import mcp_error
-                        return {'jsonrpc':'2.0','id':message['id'],'result':mcp_error(value)}
-                    return {'jsonrpc':'2.0','id':message['id'],'result':mcp_result(value)}
+                    return {'jsonrpc':'2.0','id':message['id'],'result':self._governed_recall(args,kwargs,gate)}
                 elif bound is not None and name in {'observations', 'reflect', 'page'}:
                     req_scope = kwargs.get('scope')
                     if req_scope is None and name == 'observations' and args:
@@ -220,8 +266,6 @@ class Adapter:
                         req_scope = args[2]; args = [args[0], args[1], *args[3:]]
                     decision = gate.evaluate_query(name, req_scope)
                     if not decision.allowed:
-                        from native_lifecycle import mcp_error
-                        from session_scope import out_of_scope_payload
                         return {'jsonrpc':'2.0','id':message['id'],'result':mcp_error(
                             out_of_scope_payload(bound_scope=decision.bound_scope, tool_name=name,
                                 requested_scope=str(req_scope) if req_scope is not None else None,
@@ -241,7 +285,7 @@ class Adapter:
                     bindings = kwargs.get('bindings') if 'bindings' in kwargs else (args[0] if args else None)
                     return {'jsonrpc':'2.0','id':message['id'],'result':mcp_result(self._governed_validate_sources(bindings, gate))}
                 value=getattr(self.memory,name)(*args,**kwargs)
-            return {'jsonrpc':'2.0','id':message['id'],'result':mcp_result(value)}
+            return {'jsonrpc':'2.0','id':message['id'],'result':deliver(mcp_result(value),gate,name,decision)}
         if message.get('method')=='tools/list':
             self.list_ids.add(message.get('id'))
             return None
@@ -267,17 +311,17 @@ class Adapter:
             from checkpoint_lifecycle import from_config
             retired=from_config(self.config,self.home).read(args.get('identifier') or args.get('path') or '')
             if retired and retired['state']!='restored':
+                pending = self.lifecycle.reads.pop(message['id'], None)
+                dec = pending[2] if pending else None
                 if gate.bound_scope() is not None:
                     retired_scope = retired.get('scope') or retired.get('cwd') or (retired.get('meta') or {}).get('cwd') or 'unknown'
-                    dec = gate.evaluate_note('bm_read', retired_scope, identifier=str(args.get('identifier') or args.get('path') or ''))
+                    dec = self.lifecycle.authorize_read(gate, dec, retired_scope, args.get('identifier') or args.get('path') or '')
                     if not dec.allowed:
-                        from native_lifecycle import mcp_error
-                        from session_scope import out_of_scope_payload
                         return {'jsonrpc':'2.0','id':message['id'],'result':mcp_error(
                             out_of_scope_payload(bound_scope=dec.bound_scope, tool_name='bm_read',
                                 requested_identifier=str(args.get('identifier') or args.get('path') or ''),
                                 scope_filtered=1, reason=dec.reason))}
-                return {'jsonrpc':'2.0','id':message['id'],'result':mcp_result(retired)}
+                return {'jsonrpc':'2.0','id':message['id'],'result':deliver(mcp_result(retired),gate,'bm_read',dec)}
         if main and name in {'recent_activity','build_context','search_notes'}:
             explicit_history=name=='search_notes' and ('checkpoint_history' in args.get('note_types',[]) or
                 (args.get('metadata_filters') or {}).get('historical') is True)
@@ -286,11 +330,13 @@ class Adapter:
         if name == 'memory_governance':
             self.context_ids.pop(message.get('id'), None)
             return {'jsonrpc':'2.0','id':message['id'],'result':self._governed_audit(args, gate)}
+        if name == 'memory_recall' and gate.bound_scope() is not None:
+            result = self._governed_recall([], {'compact': False, **args}, gate)
+            return {'jsonrpc':'2.0','id':message['id'],'result':result}
+        decision = None
         if name in {'memory_reflect', 'memory_knowledge_page'} and gate.bound_scope() is not None:
             decision = gate.evaluate_query(name, args.get('scope'))
             if not decision.allowed:
-                from native_lifecycle import mcp_error
-                from session_scope import out_of_scope_payload
                 return {'jsonrpc':'2.0','id':message['id'],'result':mcp_error(
                     out_of_scope_payload(bound_scope=decision.bound_scope, tool_name=name,
                         requested_scope=str(args.get('scope')) if args.get('scope') is not None else None,
@@ -299,7 +345,7 @@ class Adapter:
         result=dispatch(self.memory,params.get('name'),args,generator_from_config(self.config,self.home,self.memory),
                         session_scope=gate.raw_bound_scope,session_id=gate.session_id,clock=gate.clock)
         if result is not None:self.context_ids.pop(message.get('id'),None)
-        return None if result is None else {'jsonrpc':'2.0','id':message['id'],'result':result}
+        return None if result is None else {'jsonrpc':'2.0','id':message['id'],'result':deliver(result,gate,name,decision)}
 
     def response(self,message):
         message=self.lifecycle.response(message,self.send_native)
@@ -412,11 +458,13 @@ def main():
                 threading.Thread(target=stderr,daemon=True).start()
             process.stdin.write((json.dumps(message,ensure_ascii=False)+'\n').encode('utf-8'));process.stdin.flush()
     adapter.send_native=native
+    adapter.send_client=emit
     def handle(message):
         try:
             if env.get('MEMORY_PROXY_TRACE')=='true':
                 print('MCP request started: '+str(message.get('id'))+' '+str(message.get('params',{}).get('name') or message.get('method')),file=sys.stderr,flush=True)
             response=adapter.request(message)
+            if response is _ROOTS_REPLY:return
             if response is None: native(message)
             else: emit(response)
             if env.get('MEMORY_PROXY_TRACE')=='true':

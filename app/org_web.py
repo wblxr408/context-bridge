@@ -21,11 +21,13 @@ from org_rules import OrgRegistry, RegistryError, ALL_ACTIONS
 from session_scope import (
     FORBIDDEN_GRANT_ISSUERS,
     MAX_GRANT_DURATION_MINUTES,
+    canonicalize_scope,
     ensure_scope_schema,
     issue_scope_grant,
     list_scope_grants,
     read_scope_audit,
     revoke_scope_grant,
+    scope_within,
 )
 
 
@@ -34,6 +36,29 @@ ACTIONS = ALL_ACTIONS | SCOPE_ACTIONS
 A2ABREAK_BASELINE_LABEL = "v2.0 (experimental)"
 PAGE = Path(__file__).with_name("org_ui.html")
 OPENING_PAGE = Path(__file__).with_name("org_opening.html")
+
+
+def require_grant_target(db, team, member, target):
+    """Apply project ACLs to the whole subtree covered by a canonical grant."""
+    from org_access import require_scope
+
+    # Registry names are case-sensitive. A grant also covers descendants, so
+    # check both registered ancestors and any protected subprojects it includes.
+    projects = db.execute(
+        """SELECT scope FROM org_projects WHERE team=?
+           UNION SELECT scope FROM enterprise_scopes WHERE team=?""",
+        (team, team),
+    )
+    exact = False
+    for (name,) in projects:
+        scope = canonicalize_scope(name)
+        if scope == target:
+            exact = True
+        elif "global" in (scope, target) or not (scope_within(scope, target) or scope_within(target, scope)):
+            continue
+        require_scope(db, team, member, name, "review")
+    if not exact:
+        require_scope(db, team, member, target, "review")
 
 
 def local_actor(handler):
@@ -214,11 +239,9 @@ class Workbench(BaseHTTPRequestHandler):
                 if role=="agent" and page["events"]:
                     page=reg.execute(token, "events-page", {"scope":scope,"after":after})
         except RegistryError as exc:
-            if not started: self.reply(exc.status,{"error":str(exc)})
-            else:
-                with contextlib.suppress(OSError):
-                    self.wfile.write(f'event: closed\ndata: {json.dumps({"status":exc.status})}\n\n'.encode())
-                    self.wfile.flush()
+            # After headers, revocation is EOF. No terminal event may reach subscribers.
+            if not started:
+                self.reply(exc.status, {"error": str(exc)})
         except OSError:
             pass
         finally:
@@ -332,15 +355,27 @@ class Workbench(BaseHTTPRequestHandler):
                 raise RegistryError(403, "仅人类成员可管理跨作用域授权（A2AB-08 限制）。")
         from org_access import introspect
         external = introspect(credential[5:]) if direct_identity is None and credential.startswith("oidc:") else None
-        with self.server.registry.transaction(write=False) as db:
-            team, member, role = self.server.registry.identity(
+        registry = self.server.registry
+        scope_db_path = (self.server.scope_db_path or registry.path).resolve()
+        shared = scope_db_path != registry.path.resolve()
+        writing = action != "scope_grants_list"
+        # Serialize permission changes with mutations, including when grants live
+        # in a separate database. Reuse the registry connection in workbench mode.
+        with registry.transaction(write=writing) as db, contextlib.ExitStack() as stack:
+            tenant_id, principal_id, role = registry.identity(
                 db, credential, external, direct_identity=direct_identity
             )
-        if role == "agent":
-            raise RegistryError(403, "仅人类成员可管理跨作用域授权（A2AB-08 限制）。")
+            if role not in ("member", "reviewer") or not tenant_id or not principal_id:
+                raise RegistryError(403, "仅人类成员可访问跨作用域授权（A2AB-08 限制）。")
+            can_manage = role == "reviewer"
+            if writing and not can_manage:
+                raise RegistryError(403, "仅审核人可签发或撤销跨作用域授权。")
+            admin = can_manage and (tenant_id, principal_id) in self.server.scope_admins
+            actor = f"org_workbench:{tenant_id}/{principal_id}"
 
-        scope_db_path = getattr(self.server, "scope_db_path", None) or self.server.registry.path
-        with contextlib.closing(sqlite3.connect(scope_db_path, timeout=15)) as sdb:
+            sdb = db
+            if shared:
+                sdb = stack.enter_context(contextlib.closing(sqlite3.connect(scope_db_path, timeout=15)))
             ensure_scope_schema(sdb)
             if action == "scope_grants_list":
                 allowed = {"active_only", "limit", "decision", "session_id"}
@@ -353,18 +388,34 @@ class Workbench(BaseHTTPRequestHandler):
                 if type(limit) is not int or not 1 <= limit <= 500:
                     raise RegistryError(400, "limit 须为 1–500 的整数")
                 decision = data.get("decision")
-                if decision is not None and decision not in {"denied", "allowed_via_grant"}:
+                if decision is not None and decision not in ("denied", "allowed_via_grant", "grant_issued", "grant_revoked"):
                     raise RegistryError(400, "无效的审计决策筛选条件")
                 session_id = data.get("session_id")
                 if session_id is not None and (not isinstance(session_id, str) or not session_id.strip()):
                     raise RegistryError(400, "无效的 session_id")
 
-                all_grants = list_scope_grants(sdb, active_only=False, session_id=session_id)
+                all_grants = list_scope_grants(
+                    sdb, active_only=False, session_id=session_id,
+                    tenant_id=tenant_id, principal_id=principal_id, allow_unowned_admin=False,
+                )
                 active_grants = [g for g in all_grants if g.get("active")]
                 shown_grants = active_grants if active_only else all_grants
-                audit_entries = read_scope_audit(sdb, limit=limit, decision=decision)
-                all_recent_audit = audit_entries if decision is None else read_scope_audit(sdb, limit=limit)
+
+                def audit_page(filter_decision):
+                    return read_scope_audit(
+                        sdb, limit=limit, decision=filter_decision, session_id=session_id,
+                        tenant_id=tenant_id, principal_id=principal_id, allow_unowned_admin=False,
+                    )
+
+                audit_entries = audit_page(decision)
+                all_recent_audit = audit_entries if decision is None else audit_page(None)
                 return {
+                    "tenant_id": tenant_id,
+                    "principal_id": principal_id,
+                    "can_manage": can_manage,
+                    "require_bound_context": not admin,
+                    "scope_db_path": str(scope_db_path),
+                    "scope_db_mode": "shared" if shared else "workbench",
                     "grants": shown_grants,
                     "active_count": len(active_grants),
                     "once_count": sum(1 for g in active_grants if g.get("grant_mode") == "once"),
@@ -381,9 +432,14 @@ class Workbench(BaseHTTPRequestHandler):
                 allowed = {"target_scope", "grant_mode", "duration_minutes", "ttl_seconds", "reason", "session_id", "bound_scope"}
                 if set(data) - allowed:
                     raise RegistryError(400, "包含未允许的授权字段")
-                target_scope = data.get("target_scope")
+                target_scope = canonicalize_scope(data.get("target_scope"))
+                if not target_scope or target_scope == "unknown":
+                    raise RegistryError(400, "需要有效的目标作用域。")
+                require_grant_target(db, tenant_id, principal_id, target_scope)
                 reason = data.get("reason")
                 grant_mode = data.get("grant_mode", "once")
+                if not isinstance(grant_mode, str):
+                    raise RegistryError(400, "无效的授权模式。")
                 session_id = data.get("session_id")
                 bound_scope = data.get("bound_scope")
                 if session_id is not None:
@@ -412,7 +468,11 @@ class Workbench(BaseHTTPRequestHandler):
                         sdb,
                         target_scope,
                         duration_minutes=duration_minutes,
-                        issued_by=f"org_workbench:{team}/{member}",
+                        issued_by=actor,
+                        tenant_id=tenant_id,
+                        principal_id=principal_id,
+                        require_bound_context=True,
+                        admin_override=admin,
                         reason=reason or "",
                         session_id=session_id,
                         bound_scope=bound_scope,
@@ -425,7 +485,10 @@ class Workbench(BaseHTTPRequestHandler):
             if action == "scope_grant_revoke":
                 if set(data) != {"grant_id"} or not isinstance(data.get("grant_id"), str) or not data["grant_id"].strip():
                     raise RegistryError(400, "需要有效的 grant_id")
-                result = revoke_scope_grant(sdb, data["grant_id"].strip())
+                result = revoke_scope_grant(
+                    sdb, data["grant_id"].strip(), revoked_by=actor,
+                    tenant_id=tenant_id, principal_id=principal_id, allow_unowned_admin=False,
+                )
                 if not result.get("revoked"):
                     raise RegistryError(404, "未找到有效授权或该授权已撤销。")
                 return {**result, "a2abreak_baseline": A2ABREAK_BASELINE_LABEL}
@@ -486,12 +549,14 @@ class MemoryWorkbenchServer(ThreadingHTTPServer):
             db.execute("DELETE FROM org_exposures WHERE expires<=unixepoch()")
 
 
-def make_server(db_path, port=8764, direct=False, scope_db_path=None):
+def make_server(db_path, port=8764, direct=False, scope_db_path=None, *, scope_admins=()):
     registry = OrgRegistry(db_path)
     server = MemoryWorkbenchServer(("127.0.0.1", port), Workbench)
     server.registry = registry
     server.direct = bool(direct)
     server.scope_db_path = Path(scope_db_path) if scope_db_path is not None else None
+    # Only explicitly designated (team, reviewer) pairs may omit both bindings.
+    server.scope_admins = frozenset(scope_admins)
     server.oauth = BrowserOAuth(registry)
     server.next_maintenance=time.monotonic()+30
     server.stream_slots = threading.BoundedSemaphore(16)

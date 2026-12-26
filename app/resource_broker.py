@@ -45,6 +45,8 @@ class ResourceBroker:
         self.requests=None;self.writer=None
         self.last_used=time.monotonic();self.serial=0;self.starts=0;self.peak=0
         self.worker_env=worker_env or {};self.worker_command=worker_command
+        from session_scope import resolve_startup_session_scope
+        self.session_scope = resolve_startup_session_scope(config=config, env={**os.environ, **self.worker_env})
         self.server=None;self.token=secrets.token_urlsafe(32);self.endpoint=self.home/'resource-endpoint.json'
         self.writes=WriteQueue(self.home,recover=True)
     def attach_context(self,owner):
@@ -154,7 +156,7 @@ class ResourceBroker:
                 finally:stderr_done.set()
             threading.Thread(target=output,daemon=True).start();threading.Thread(target=stderr,daemon=True).start()
             self.requests.put_nowait(b'GO\n');self.starts+=1
-            if native or self.discovery is None:
+            if native:
                 self._initialize_native(deadline)
             else:
                 self.worker_phase='ready';self.last_used=time.monotonic()
@@ -215,15 +217,22 @@ class ResourceBroker:
             if self.discovery is None:
                 deadline=time.monotonic()+self.request_seconds
                 acquired=self.execution.acquire(blocking=False)
+                if not acquired:
+                    if not self.discovery_ready.wait(max(0,deadline-time.monotonic())):
+                        raise RuntimeError('Memory discovery deadline exceeded while loading real descriptors')
+                    if self.discovery is None and not self.discovery_error:
+                        # A cold inference request finished without starting the
+                        # native child. One waiting discoverer must initialize it.
+                        acquired=self.execution.acquire(timeout=max(0,deadline-time.monotonic()))
+                        if not acquired:
+                            raise RuntimeError('Memory discovery deadline exceeded while waiting for the worker')
                 if acquired:
                     try:
                         if self.stopping.is_set():raise RuntimeError('Memory listener is stopping')
                         self.active_method='discovery';self.active_started=time.monotonic()
-                        self._start_worker(deadline)
+                        if self.discovery is None:self._start_worker(deadline)
                     finally:
                         self.active_method=None;self.execution.release()
-                elif not self.discovery_ready.wait(max(0,deadline-time.monotonic())):
-                    raise RuntimeError('Memory discovery deadline exceeded while loading real descriptors')
                 if self.stopping.is_set():raise RuntimeError('Memory listener is stopping')
                 if self.discovery is None:
                     raise RuntimeError(self.discovery_error or 'Memory discovery failed before descriptors were ready')
@@ -254,11 +263,34 @@ class ResourceBroker:
             except queue.Empty:raise TimeoutError('Memory request deadline exceeded; writes are not automatically retried')
             if isinstance(response,BaseException):raise response
             if response.get('id')==identity:return response
-    def execute(self,message):
+    def execute(self,message,*,session=None):
         if not isinstance(message,dict) or not isinstance(message.get('method'),str):
             raise ValueError('Expected a JSON-RPC request object')
+        # Session authority travels in the authenticated client envelope, never
+        # in the forwarded JSON-RPC object or in shared discovery state.
+        message = dict(message)
+        message.pop('_engineering_session', None)
+        message.pop('_engineering_write_probe', None)
+        if session is not None:
+            from session_scope import canonicalize_scope
+            if not isinstance(session, dict) or not isinstance(session.get('session_id'), str) or not session['session_id']:
+                raise ValueError('Invalid MCP connection')
+            message['_engineering_session'] = {
+                'session_id': session['session_id'],
+                'scope': canonicalize_scope(session.get('scope'), strict=True),
+            }
         if self.stopping.is_set():raise RuntimeError('Memory listener is stopping')
         if message['method'] in {'initialize','tools/list','ping'}:return self._discover(message)
+        if (self.session_scope is None and not (session or {}).get('scope')
+                and self.config.get('allow_unscoped_admin') is not True):
+            from native_lifecycle import unbound_error, workspace_read
+            read = workspace_read(message, internal_runtime=session is None)
+            if read:
+                # Deny before queue admission, native discovery or the hook fast path.
+                from contextlib import closing
+                with closing(sqlite3.connect(self.home / 'state.sqlite', timeout=5)) as db:
+                    denied = unbound_error(db, read, session_id=(session or {}).get('session_id'))
+                return {'jsonrpc': '2.0', 'id': message.get('id'), 'result': denied}
         if message['method']=='tools/call':
             params=message.get('params',{});name=params.get('name')
             if name in WRITE_NAMES:return self._write_response(message,self.writes.enqueue(message))
@@ -326,7 +358,7 @@ class ResourceBroker:
             if time.monotonic()>=deadline:raise TimeoutError('Memory request expired before dispatch')
             dispatched=True
             numeric = (message['method']=='engineering/runtime' and isinstance(message.get('params'),dict)
-                       and message['params'].get('name') in ('classify_evidence','rank_task_passages','refresh_topics'))
+                       and message['params'].get('name') in ('classify_evidence','rank_task_passages','refresh_topics','verify_receipt'))
             self._start_worker(deadline,native=not numeric)
             response=self._exchange(message,deadline)
             response['id']=message.get('id')
@@ -337,7 +369,10 @@ class ResourceBroker:
             if dispatched:self._stop_worker()
             raise RuntimeError(str(exc)) from exc
         finally:
-            if acquired:self.active_method=None;self.execution.release()
+            if acquired:
+                self.active_method=None
+                if self.discovery is None:self.discovery_ready.set()
+                self.execution.release()
             self.slots.release()
     @staticmethod
     def _write_response(message,value):
@@ -346,7 +381,7 @@ class ResourceBroker:
     def _read_write_target(self,payload,deadline):
         args=payload['arguments'];identifier=args.get('identifier') or args.get('title')
         if not identifier:raise ValueError('Write needs identifier or title')
-        response=self._exchange({'method':'tools/call','params':{'name':'bm_read','arguments':{
+        response=self._exchange({'method':'tools/call','_engineering_write_probe':True,'params':{'name':'bm_read','arguments':{
             'project':args.get('project') or 'main','identifier':identifier,'output_format':'json'}}},deadline)
         try:
             note=result_value(response)
@@ -452,7 +487,7 @@ class ResourceBroker:
                     request=receive(self.request,MAX_REQUEST)
                     if not isinstance(request,dict) or not hmac.compare_digest(str(request.get('token','')),owner.token):
                         raise PermissionError('Unauthorized local memory connection')
-                    result=owner.execute(request.get('message'))
+                    result=owner.execute(request.get('message'),session=request.get('session'))
                 except Exception as exc:result={'broker_error':str(exc)[:600]}
                 try:
                     self.request.settimeout(5);send(self.request,result,MAX_RESPONSE)

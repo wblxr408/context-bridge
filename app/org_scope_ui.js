@@ -28,11 +28,20 @@ window.mountOrgScopeGrants = function (root, act, v) {
   const head = add(panel, "div", undefined, "studio-head");
   const headText = add(head, "div");
   add(headText, "h2", "08 作用域授权 · 跨作用域读取控制");
-  add(headText, "p", "仅限本机人类成员签发与撤销。默认单次越界 (once)，每次跨作用域调用均写入只追加审计日志。");
+  add(headText, "p", "仅显示当前租户下本人的授权与审计。审核人可签发和撤销自己的授权，默认仅允许读取一次。");
   const headRight = add(head, "div", undefined, "domain-strip");
   const baselinePill = add(headRight, "span", "A2ABreak v2.0 (experimental)", "scope-tag");
   const refreshBtn = add(headRight, "button", "刷新授权与审计");
   refreshBtn.type = "button";
+
+  panel.append(document.getElementById("orgScopeContext").content.cloneNode(true));
+  const owner = panel.querySelector("#orgScopeOwner");
+  const dbMode = panel.querySelector("#orgScopeDbMode");
+  const dbPath = panel.querySelector("#orgScopeDbPath");
+  const access = panel.querySelector("#orgScopeAccess");
+  let canManage = false;
+  let requireBinding = true;
+  let revision = 0;
 
   const kpis = add(panel, "div", undefined, "scope-kpis");
   function makeKpi(label, extraCls) {
@@ -52,6 +61,7 @@ window.mountOrgScopeGrants = function (root, act, v) {
 
   // Issue Grant Form
   const issueBox = add(leftCol, "section", undefined, "wf-box");
+  issueBox.hidden = true;
   add(issueBox, "h3", "签发跨作用域授权");
   const form = add(issueBox, "form");
   form.id = "orgScopeGrantForm";
@@ -67,7 +77,7 @@ window.mountOrgScopeGrants = function (root, act, v) {
   const lblMode = add(grid, "label", "授权模式 (grant_mode)");
   const selMode = add(lblMode, "select");
   selMode.name = "grant_mode";
-  selMode.add(new Option("单次越界 (once · 推荐默认)", "once"));
+  selMode.add(new Option("单次越界 (once)", "once"));
   selMode.add(new Option("持续越界 (multi)", "multi"));
 
   const lblDur = add(grid, "label", "有效期 (分钟，1–1440)");
@@ -79,11 +89,12 @@ window.mountOrgScopeGrants = function (root, act, v) {
   inDur.value = "30";
   inDur.required = true;
 
-  const lblSess = add(grid, "label", "绑定会话 ID（可选）");
-  const inSess = add(lblSess, "input");
-  inSess.name = "session_id";
-  inSess.maxLength = 240;
-  inSess.placeholder = "留空则按作用域与时效匹配";
+  form.append(document.getElementById("orgScopeBindings").content.cloneNode(true));
+  const inSess = form.elements.namedItem("session_id");
+  const inBound = form.elements.namedItem("bound_scope");
+  const bindingHint = form.querySelector("#orgScopeBindingHint");
+  const clearBindingError = () => inSess.setCustomValidity("");
+  inSess.oninput = inBound.oninput = clearBindingError;
 
   const lblReason = add(form, "label", "授权原因（必填，写入只追加审计）");
   const inReason = add(lblReason, "textarea");
@@ -118,6 +129,8 @@ window.mountOrgScopeGrants = function (root, act, v) {
   auditFilter.add(new Option("全部决策", ""));
   auditFilter.add(new Option("已放行 (allowed_via_grant)", "allowed_via_grant"));
   auditFilter.add(new Option("已拒绝 (denied)", "denied"));
+  auditFilter.add(new Option("已签发 (grant_issued)", "grant_issued"));
+  auditFilter.add(new Option("已撤销 (grant_revoked)", "grant_revoked"));
   const auditContainer = add(auditBox, "div", undefined, "scope-table-wrap");
   auditContainer.id = "orgScopeAuditList";
 
@@ -148,9 +161,13 @@ window.mountOrgScopeGrants = function (root, act, v) {
         : ("已用 " + fmtCount(g.used_count) + " 次 · 时效内持续");
       add(card, "p", remTxt + " ｜ 到期 " + fmtTime(g.expires_at), "scope-grant-meta");
       add(card, "p", g.reason || "—", "pre");
-      add(card, "p", "ID " + g.grant_id + " ｜ 签发人 " + (g.issued_by || "—") + (g.session_id ? " ｜ 会话 " + g.session_id : ""), "scope-grant-meta");
+      add(card, "p", "ID " + g.grant_id + " ｜ 签发人 " + (g.issued_by || "—"), "scope-grant-meta");
+      const bindings = [];
+      if (g.session_id) bindings.push("会话 " + g.session_id);
+      if (g.bound_scope) bindings.push("绑定作用域 " + g.bound_scope);
+      add(card, "p", bindings.join(" ｜ ") || "未绑定会话或作用域", "scope-grant-meta");
 
-      if (g.active) {
+      if (canManage && g.active) {
         const acts = add(card, "div", undefined, "actions");
         const revBtn = add(acts, "button", "撤销授权");
         revBtn.type = "button";
@@ -185,12 +202,17 @@ window.mountOrgScopeGrants = function (root, act, v) {
     for (const e of entries) {
       const row = tbody.insertRow();
       row.insertCell().textContent = fmtTime(e.timestamp);
-      row.insertCell().textContent = e.tool_name || "—";
-      row.insertCell().textContent = (e.requested_scope || e.requested_identifier || "—") + (e.bound_scope ? " (bound: " + e.bound_scope + ")" : "");
+      row.insertCell().textContent = e.decision === "grant_issued" ? "签发"
+        : e.decision === "grant_revoked" ? "撤销" : e.tool_name || "—";
+      const target = row.insertCell();
+      target.textContent = e.requested_scope || e.requested_identifier || e.resolved_target_scope || "—";
+      if (e.bound_scope) add(target, "div", "绑定 " + e.bound_scope, "scope-grant-meta");
+      if (e.session_id) add(target, "div", "会话 " + e.session_id, "scope-grant-meta");
       const decCell = row.insertCell();
       const isExhausted = e.decision === "denied" && e.reason === "grant_exhausted";
       const badgeText = isExhausted ? "grant_exhausted" : (e.decision || "未知");
-      const badgeCls = e.decision === "allowed_via_grant" ? "scope-tag-allowed" : (isExhausted ? "scope-tag-exhausted" : "scope-tag-denied");
+      const badgeCls = e.decision === "allowed_via_grant" ? "scope-tag-allowed"
+        : isExhausted ? "scope-tag-exhausted" : e.decision === "denied" ? "scope-tag-denied" : "";
       add(decCell, "span", badgeText, "scope-tag " + badgeCls);
       if (e.reason && !isExhausted) {
         add(decCell, "div", e.reason, "scope-grant-meta");
@@ -200,34 +222,60 @@ window.mountOrgScopeGrants = function (root, act, v) {
   }
 
   async function reload() {
+    const request = ++revision;
     refreshBtn.disabled = true;
+    const navCnt = document.getElementById("cntScopeGrants");
     try {
       const params = { active_only: activeOnlyChk.checked, limit: 100 };
       if (auditFilter.value) params.decision = auditFilter.value;
       const res = await act("scope_grants_list", params);
-      if (!live()) return;
+      if (!live() || request !== revision) return;
+      canManage = res.can_manage === true;
+      requireBinding = res.require_bound_context !== false;
+      issueBox.hidden = !canManage;
+      owner.textContent = res.tenant_id + " / " + res.principal_id;
+      dbMode.textContent = res.scope_db_mode === "shared" ? "共享授权库" : "工作台授权库";
+      dbPath.textContent = res.scope_db_path;
+      access.textContent = !canManage ? "只读" : requireBinding ? "审核人" : "授权管理员";
+      bindingHint.textContent = requireBinding
+        ? "会话 ID 和绑定作用域至少填写一项。两项都填写时，读取请求须同时匹配。"
+        : "管理员可留空两项。未绑定时，本人所有会话均可在有效期内使用此授权。";
+      if (!requireBinding) clearBindingError();
       kActive.textContent = fmtCount(res.active_count);
       kOnce.textContent = fmtCount(res.once_count);
       kMulti.textContent = fmtCount(res.multi_count);
       kAllowed.textContent = fmtCount(res.allowed_count);
       kDenied.textContent = fmtCount(res.denied_count);
       if (res.a2abreak_baseline) baselinePill.textContent = "A2ABreak " + res.a2abreak_baseline;
-      const navCnt = document.getElementById("cntScopeGrants");
       if (navCnt) navCnt.textContent = fmtCount(res.active_count);
       renderGrants(res.grants);
       renderAudit(res.audit);
     } catch (err) {
-      if (live()) {
+      if (live() && request === revision) {
+        canManage = false;
+        issueBox.hidden = true;
+        access.textContent = "读取失败";
+        owner.textContent = dbPath.textContent = "—";
+        for (const counter of [kActive, kOnce, kMulti, kAllowed, kDenied, navCnt]) {
+          if (counter) counter.textContent = "—";
+        }
+        auditContainer.replaceChildren();
         notice(err.message, true);
         grantsContainer.replaceChildren(newEl("p", "加载失败：" + err.message, "empty"));
       }
     } finally {
-      if (live()) refreshBtn.disabled = false;
+      if (live() && request === revision) refreshBtn.disabled = false;
     }
   }
 
   form.onsubmit = async event => {
     event.preventDefault();
+    if (!canManage || submitBtn.disabled) return;
+    if (requireBinding && !inSess.value.trim() && !inBound.value.trim()) {
+      inSess.setCustomValidity("请填写会话 ID 或绑定作用域。");
+      inSess.reportValidity();
+      return;
+    }
     submitBtn.disabled = true;
     const payload = {
       target_scope: inTarget.value.trim(),
@@ -236,12 +284,14 @@ window.mountOrgScopeGrants = function (root, act, v) {
       reason: inReason.value.trim()
     };
     if (inSess.value.trim()) payload.session_id = inSess.value.trim();
+    if (inBound.value.trim()) payload.bound_scope = inBound.value.trim();
     try {
       const created = await act("scope_grant_issue", payload);
       if (!live()) return;
       inTarget.value = "";
       inReason.value = "";
       inSess.value = "";
+      inBound.value = "";
       selMode.value = "once";
       notice("已签发 " + (created.grant_mode === "once" ? "单次 once" : "持续 multi") + " 授权：" + created.target_scope);
       await reload();

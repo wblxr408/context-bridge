@@ -13,6 +13,15 @@
   <div class="brand-copy"><h1>Bridge <span>记忆研究台</span></h1><p id="local-date">让每条记忆，都有来处。</p></div>
   <span id="connection" class="connection">读取连接状态…</span>
 </header>
+<section id="operator-panel" class="soft-panel governance-panel" aria-labelledby="operator-title">
+  <div class="section-heading"><h2 id="operator-title">操作员登录</h2></div>
+  <form id="operator-login" class="gov-form" method="post">
+    <label for="operator-token">输入启动时设置的工作台令牌，解锁本机任务和授权管理。</label>
+    <input type="password" id="operator-token" required minlength="16" autocomplete="current-password">
+    <button type="submit" class="primary compact">登录工作台</button>
+    <p id="operator-error" role="alert" class="gov-feedback" hidden></p>
+  </form>
+</section>
 <div class="toolbar">
   <div class="segmented" role="group" aria-label="筛选研究任务">
     <button data-filter="all" aria-pressed="true"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h6a3 3 0 0 1 3 3v14a4 4 0 0 0-4-3H4zM20 4h-4a3 3 0 0 0-3 3v14a4 4 0 0 1 4-3h3z"/></svg>全部任务</button>
@@ -92,6 +101,10 @@
       <div class="gov-pill"><span class="gov-pill-label">审计拒绝</span><strong id="gov-denied-count">—</strong></div>
       <div class="gov-pill"><span class="gov-pill-label">NLI 缓存</span><strong id="gov-nli-cache">—</strong></div>
     </div>
+    <details class="gov-audit">
+      <summary>当前作用域数据库</summary>
+      <p id="scope-db-path" class="gov-grant-scope">读取中</p>
+    </details>
     <form id="scope-grant-form" class="gov-form">
       <label for="grant-target-scope">目标作用域 (target_scope)</label>
       <input id="grant-target-scope" name="target_scope" required maxlength="500" placeholder="例如：d:/other-repo">
@@ -108,6 +121,10 @@
           <input id="grant-duration" name="duration_minutes" type="number" min="1" max="1440" value="30" required>
         </div>
       </div>
+      <label for="grant-session-id">会话 ID（会话和绑定作用域至少填一项）</label>
+      <input id="grant-session-id" name="session_id" maxlength="256" placeholder="当前会话标识">
+      <label for="grant-bound-scope">绑定作用域</label>
+      <input id="grant-bound-scope" name="bound_scope" maxlength="500" placeholder="例如 d:/main-repo">
       <label for="grant-reason">授权原因</label>
       <input id="grant-reason" name="reason" required maxlength="500" placeholder="说明本次越界核对的具体原因">
       <div class="gov-actions">
@@ -129,16 +146,46 @@
     <div id="sources-panel" role="tabpanel" aria-labelledby="sources-tab"><div id="sources-empty" class="inspector-empty"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h6a3 3 0 0 1 3 3v14a4 4 0 0 0-4-3H4zM20 4h-4a3 3 0 0 0-3 3v14a4 4 0 0 1 4-3h3z"/></svg><p>先有证据，再有结论。</p><span>运行研究后，在这里查看记忆原文、网页快照和引用片段。</span></div><div id="sources"></div></div>
     <div id="events-panel" role="tabpanel" aria-labelledby="events-tab" hidden><ol id="timeline" class="timeline"></ol></div>
     <div id="receipt-panel" role="tabpanel" aria-labelledby="receipt-tab" hidden>
-      <form id="receipt-verify-form" class="receipt-form">
+      <form id="receipt-verify-form" class="receipt-form gov-form">
         <label for="receipt-requirements-input">需求账本 JSON (requirements)</label>
         <textarea id="receipt-requirements-input" rows="4" required placeholder='{"schema":1,"task_id":"t1","snapshot_id":"t1/r1","requirements":[...]}'></textarea>
         <label for="receipt-payload-input">交接回执 JSON (receipt)</label>
         <textarea id="receipt-payload-input" rows="4" required placeholder='{"task_id":"t1","snapshot_id":"t1/r1","scope":"global","checks":[...]}'></textarea>
-        <label class="receipt-check"><input id="receipt-offline" type="checkbox" checked><span>离线确定性机检（默认，不下载模型）</span></label>
+        <label for="receipt-mode">E1 验证模式</label>
+        <select id="receipt-mode" name="verify_mode">
+          <option value="offline">离线规则检查（默认）</option>
+          <option value="machine">本地模型双向验证</option>
+          <option value="structural">仅检查结构与覆盖</option>
+        </select>
+        <p class="muted" id="receipt-availability" role="status">正在检查本地 NLI 模型…</p>
         <button id="receipt-verify-submit" type="submit" class="primary compact">执行 E1 机检</button>
       </form>
       <div id="receipt-verify-error" class="notice" role="alert" hidden></div>
       <div id="receipt-verify-result" class="receipt-result" hidden></div>
+      <details class="gov-audit">
+        <summary>签名验证（S7 · HMAC）</summary>
+        <form id="bundle-verify-form" class="receipt-form gov-form">
+          <p class="muted">选择签名时的原文件可保留换行、空格及 BOM。也可粘贴 UTF-8 原文，文本框会将换行转为 LF。每项只选一种输入方式。</p>
+          <label for="manifest-file">清单文件</label>
+          <input id="manifest-file" type="file">
+          <label for="manifest-raw">或粘贴清单原文</label>
+          <textarea id="manifest-raw" rows="3" spellcheck="false"></textarea>
+          <label for="signed-receipt-file">签名绑定的回执文件（可选）</label>
+          <input id="signed-receipt-file" type="file">
+          <label for="signed-receipt-raw">或粘贴回执原文</label>
+          <textarea id="signed-receipt-raw" rows="2" spellcheck="false"></textarea>
+          <label for="bundle-signature">签名 JSON</label>
+          <textarea id="bundle-signature" rows="3" required spellcheck="false"></textarea>
+          <label for="bundle-task">预期任务 ID（可选）</label>
+          <input id="bundle-task">
+          <label for="bundle-snapshot">预期快照 ID（可选）</label>
+          <input id="bundle-snapshot">
+          <label for="bundle-epoch">预期签名版本 epoch（可选）</label>
+          <input id="bundle-epoch" type="number" min="0" step="1">
+          <button id="bundle-submit" type="submit" class="primary compact">验证 S7 签名</button>
+          <p id="bundle-result" class="gov-feedback" role="status" hidden></p>
+        </form>
+      </details>
     </div>
   </section>
 </aside>

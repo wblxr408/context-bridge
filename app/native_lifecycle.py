@@ -11,7 +11,7 @@ from session_scope import (
     note_in_scope,
     out_of_scope_payload,
     record_scope_audit,
-    scope_within,
+    revalidate_authorization,
     utc_now,
 )
 
@@ -31,6 +31,66 @@ def mcp_error(payload):
     }
 
 
+READ_TOOLS = frozenset({
+    'bm_read', 'bm_search', 'bm_list', 'bm_find', 'bm_context', 'list_directory', 'recent_activity',
+    'read_note', 'read_content', 'search_notes', 'build_context',
+    'memory_governance', 'memory_reflect', 'memory_recall', 'memory_knowledge_page',
+})
+RUNTIME_READS = frozenset({
+    'recall', 'notes', 'observations', 'reflect', 'page', 'governance', 'source_bindings', 'validate_sources',
+})
+
+
+def workspace_read(message, *, internal_runtime=False):
+    method = message.get('method')
+    params = message.get('params')
+    name = params.get('name') if isinstance(params, dict) else None
+    if method == 'tools/call' and name in READ_TOOLS:
+        return name
+    if not internal_runtime:
+        if method == 'engineering/runtime' and name in RUNTIME_READS:
+            return name
+        if method == 'engineering/prepare_hook':
+            return 'prepare_hook'
+    return None
+
+
+def unbound_error(db, tool, *, session_id=None, clock=None):
+    record_scope_audit(
+        db, tool_name=tool, session_id=session_id, bound_scope=None,
+        decision="denied", reason="workspace_binding_required", now=utc_now(clock),
+    )
+    return mcp_error({
+        "error": "scope_unbound", "error_code": "scope_unbound", "reason": "workspace_binding_required",
+        "message": "A workspace binding is required. Configure a session scope or provide local MCP roots.",
+        "tool": tool, "total": 0, "results": [], "nodes": [], "rows": [], "has_more": False,
+    })
+
+
+def deliver(result, gate, tool, decision):
+    """Check the committed use after projection and serialization, never consume it again."""
+    if decision is None or not decision.grant_id:
+        return result
+    receipt = decision.receipt
+    if revalidate_authorization(
+        gate.memory.db, receipt, session_id=gate.session_id, bound_scope=gate.bound_scope(),
+        tenant_id=gate.tenant_id, principal_id=gate.principal_id, target_scope=decision.effective_scope,
+        now=utc_now(gate.clock) if gate.clock else None,
+    ):
+        return result
+    reason = "authorization_revoked_or_expired"
+    record_scope_audit(
+        gate.memory.db, tool_name=tool, session_id=gate.session_id, bound_scope=decision.bound_scope,
+        decision="denied", reason=reason, grant_id=decision.grant_id,
+        tenant_id=gate.tenant_id, principal_id=gate.principal_id,
+        resolved_target_scope=decision.effective_scope, operation_id=receipt.operation_id if receipt else None,
+        now=utc_now(gate.clock),
+    )
+    return mcp_error(out_of_scope_payload(
+        bound_scope=decision.bound_scope, tool_name=tool, reason=reason, extra={"results": [], "total": 0},
+    ))
+
+
 def value(result):
     data=result.get('structuredContent')
     if data is None:
@@ -47,17 +107,22 @@ def _normalize_rel_path(raw):
 
 
 class NativeLifecycle:
-    def __init__(self, memory, *, session_scope=None, session_id=None, clock=None):
+    def __init__(self, memory, *, session_scope=None, session_id=None, clock=None, allow_unscoped_admin=False):
         self.memory = memory
         self.searches = {}
         self.reads = {}
         self.contexts = {}
         self.listings = {}
-        self.scope_gate = SessionScopeGate(
-            memory, session_scope=session_scope, session_id=session_id, clock=clock
-        )
+        self.admin = allow_unscoped_admin is True
+        self.scope_gate = self.gate(session_scope, session_id, clock)
         from project_identity import main_aliases
         self.main_banks = main_aliases(self.memory.vault)
+
+    def gate(self, scope, session_id, clock):
+        return SessionScopeGate(
+            self.memory, session_scope=scope, session_id=session_id, clock=clock,
+            strict_binding=not self.admin, allow_global_grants=self.admin,
+        )
 
     def records(self, scope=None, *, history=False, bound_mode=False):
         records = self.memory.governance(deduplicate=False)['records']
@@ -397,6 +462,88 @@ class NativeLifecycle:
 
         return walk(nodes)
 
+    def _project(self, payload, records, decision, *, history, tool):
+        """Check every embedded identity, including edges under an already verified note."""
+        scope = decision.bound_scope if tool == 'bm_read' and not decision.grant_id else decision.effective_scope
+        if scope is None:
+            return mcp_result(payload)
+        index = {}
+        for rec in records:
+            for key in (rec['path'], rec['path'].removesuffix('.md'), rec['source'], rec['title']):
+                key = _normalize_rel_path(key).casefold()
+                if key in index and index[key] is not rec:
+                    index[key] = None  # Ambiguous references confer no authority.
+                else:
+                    index[key] = rec
+
+        references = {'related', 'related_results', 'related_notes', 'backlinks', 'observations',
+                      'citations', 'citation', 'links', 'relations', 'evidence_sources', 'sources',
+                      'neighbors', 'references', 'edges'}
+        locators = {'permalink', 'file_path', 'path', 'source', 'target', 'entity', 'identifier',
+                    'uri', 'source_path', 'target_path', 'source_permalink', 'target_permalink',
+                    'from_entity', 'to_entity'}
+        required = {'primary_result', 'entity', 'source', 'target', 'from_entity', 'to_entity', 'note', 'citation'}
+
+        def visible(key):
+            rec = index.get(_normalize_rel_path(key).casefold())
+            return rec is not None and rec['_in_scope'] and (history or rec['_was_current'])
+
+        def clean(item, reference=False):
+            if isinstance(item, list):
+                return [kept for child in item if (kept := clean(child, reference)) is not None]
+            if not isinstance(item, dict):
+                if isinstance(item, str) and (reference or item.startswith(('memory://', 'main/'))):
+                    return item if visible(item) else None
+                return item
+
+            for key in ('scope', 'project_scope', 'workspace_scope'):
+                if key in item and not note_in_scope(item[key], scope):
+                    return None
+            identities = [v for k, v in item.items() if k in locators and isinstance(v, str) and v]
+            if reference and not identities and isinstance(item.get('title'), str):
+                identities.append(item['title'])
+            if any(not visible(identity) for identity in identities):
+                return None
+            if reference and not identities and not any(isinstance(item.get(k), dict) for k in required):
+                # Opaque edge text and excerpts without a source cannot be
+                # attributed to the enclosing (possibly unrelated) note.
+                return None
+            result = {}
+            for key, child in item.items():
+                if key.startswith(('main/', 'memory://')) and not visible(key):
+                    continue
+                checked = clean(child, key in references)
+                if checked is None and child is not None:
+                    if key in required:
+                        return None
+                    continue
+                result[key] = checked
+            return result
+
+        filtered = clean(payload)
+        if filtered is None:
+            return mcp_error(out_of_scope_payload(
+                bound_scope=decision.bound_scope, tool_name=tool, reason='unverified_read_withheld',
+            ))
+        return mcp_result(filtered)
+
+    def authorize_read(self, gate, previous, note_scope, identifier):
+        """An opaque id may resolve late. A previously consumed grant cannot be exchanged."""
+        if previous is None:
+            return gate.evaluate_note('bm_read', note_scope, identifier=str(identifier))
+        target = canonicalize_scope(self.memory.resolve_scope(note_scope))
+        if target == previous.effective_scope or (not previous.grant_id and note_in_scope(target, gate.bound_scope())):
+            return previous
+        from dataclasses import replace
+        reason = 'read_target_changed'
+        record_scope_audit(
+            self.memory.db, tool_name='bm_read', bound_scope=gate.bound_scope(),
+            session_id=gate.session_id, decision='denied', reason=reason,
+            grant_id=previous.grant_id, resolved_target_scope=target,
+            operation_id=previous.receipt.operation_id if previous.receipt else None, now=utc_now(gate.clock),
+        )
+        return replace(previous, allowed=False, reason=reason)
+
     def request(self, message, *, session_gate=None):
         params = message.get('params', {})
         args = params.get('arguments', {})
@@ -454,11 +601,9 @@ class NativeLifecycle:
                                 )
                             ),
                         }
-                    self.reads[message['id']] = (identifier, gate, decision, True)
+                    self.reads[message['id']] = (identifier, gate, decision)
                     return None
-                self.reads[message['id']] = (identifier, gate, None, False)
-                return None
-            self.reads[message['id']] = (identifier, gate, None, False)
+            self.reads[message['id']] = (identifier, gate, None)
             return None
 
         # --- bm_list / list_directory / bm_find ---
@@ -533,6 +678,7 @@ class NativeLifecycle:
                 'effective_scope': decision.effective_scope,
                 'bound_scope': bound_scope,
                 'grant_id': decision.grant_id,
+                'decision': decision,
                 'gate': gate,
                 'nodes': [],
                 'rows': [],
@@ -608,6 +754,8 @@ class NativeLifecycle:
                     history,
                     args.get('compact', False),
                     decision,
+                    gate,
+                    name,
                 )
                 args['output_format'] = 'json'
             return None
@@ -666,6 +814,7 @@ class NativeLifecycle:
                         ),
                     }
                 if note_dec.grant_id:
+                    decision = note_dec
                     effective_scope = note_dec.effective_scope
                     raw_scope = note_dec.effective_scope
                     grant_id = note_dec.grant_id
@@ -680,6 +829,8 @@ class NativeLifecycle:
         single = bool(single_target)
         self.searches[message['id']] = {
             'original': original,
+            'decision': decision,
+            'gate': gate,
             'records': records,
             'rows': [],
             'scope': raw_scope,
@@ -706,10 +857,30 @@ class NativeLifecycle:
         state = self.searches.get(identity)
         listing = self.listings.get(identity)
         context = self.contexts.pop(identity, None)
+        read = self.reads.pop(identity, None)
+        if 'error' in message or (message.get('result') or {}).get('isError'):
+            if state or listing:
+                pending = state or listing
+                self.searches.pop(identity, None)
+                self.listings.pop(identity, None)
+                gate, decision, name = pending['gate'], pending['decision'], pending.get('tool', 'bm_search')
+            elif context:
+                decision, gate, name = context[-3:]
+            elif read:
+                _, gate, decision = read
+                name = 'bm_read'
+            else:
+                return message
+            if gate.bound_scope() is None:
+                return message
+            # Native errors may echo a full document in either JSON-RPC field.
+            error = mcp_error({'error_code': 'native_read_error', 'tool': name,
+                               'message': 'Native read failed. Unverified details withheld.'})
+            return {'jsonrpc': '2.0', 'id': identity, 'result': deliver(error, gate, name, decision)}
 
         # --- bm_context / build_context / recent_activity ---
         if context is not None and 'result' in message and not message['result'].get('isError'):
-            records, history, compact, decision = context
+            records, history, compact, decision, gate, name = context
             bound_scope = decision.bound_scope
             grant_id = decision.grant_id
             counters = {'scope_filtered': 0, 'lifecycle_filtered': 0}
@@ -809,7 +980,8 @@ class NativeLifecycle:
                     data['bound_scope'] = bound_scope
                 if hint is not None:
                     data['history_hint'] = hint
-                message['result'] = mcp_result(data)
+                result = self._project(data, records, decision, history=history, tool=name)
+                message['result'] = deliver(result, gate, name, decision)
             except (TypeError, ValueError, StopIteration):
                 message['result'] = {
                     'isError': True,
@@ -819,9 +991,6 @@ class NativeLifecycle:
         # --- bm_list / list_directory / bm_find ---
         if listing is not None:
             result = message.get('result', {})
-            if 'error' in message or result.get('isError'):
-                self.listings.pop(identity, None)
-                return message
             try:
                 data = value(result)
                 if not isinstance(data, dict):
@@ -905,7 +1074,8 @@ class NativeLifecycle:
                     payload['bound_scope'] = listing['bound_scope']
                 if hint is not None:
                     payload['history_hint'] = hint
-                message['result'] = mcp_result(payload)
+                result = self._project(payload, listing['records'], listing['decision'], history=True, tool=listing['tool'])
+                message['result'] = deliver(result, listing['gate'], listing['tool'], listing['decision'])
                 self.listings.pop(identity, None)
             elif 'results' in data and isinstance(data['results'], list):
                 listing['mode'] = 'results'
@@ -976,7 +1146,8 @@ class NativeLifecycle:
                     payload['bound_scope'] = listing['bound_scope']
                 if hint is not None:
                     payload['history_hint'] = hint
-                message['result'] = mcp_result(payload)
+                result = self._project(payload, listing['records'], listing['decision'], history=True, tool=listing['tool'])
+                message['result'] = deliver(result, listing['gate'], listing['tool'], listing['decision'])
                 self.listings.pop(identity, None)
             else:
                 if listing['bound_scope'] is not None:
@@ -1006,9 +1177,6 @@ class NativeLifecycle:
         # --- bm_search ---
         if state:
             result = message.get('result', {})
-            if 'error' in message or result.get('isError'):
-                self.searches.pop(identity, None)
-                return message
             try:
                 data = value(result)
             except (ValueError, StopIteration, TypeError):
@@ -1119,13 +1287,13 @@ class NativeLifecycle:
                 **({'bound_scope': state['bound_scope']} if state['bound_scope'] is not None else {}),
                 **({'history_hint': hint} if hint is not None else {}),
             }
-            message['result'] = mcp_result(payload)
+            result = self._project(payload, state['records'], state['decision'], history=state['history'], tool='bm_search')
+            message['result'] = deliver(result, state['gate'], 'bm_search', state['decision'])
             self.searches.pop(identity, None)
 
         # --- bm_read ---
-        read = self.reads.pop(identity, None)
         if read is not None and 'result' in message and not message['result'].get('isError'):
-            read_id, gate, pre_decision, pre_audited = read
+            read_id, gate, pre_decision = read
             try:
                 data = value(message['result'])
                 if isinstance(data, dict):
@@ -1139,7 +1307,7 @@ class NativeLifecycle:
                         disk_scope = self._disk_note_scope(data.get('file_path') or identifier)
                         if disk_scope:
                             note_scope = disk_scope
-                        elif isinstance(data.get('frontmatter'), dict):
+                        elif gate.bound_scope() is None and isinstance(data.get('frontmatter'), dict):
                             fm = data['frontmatter']
                             note_scope = fm.get('project_scope') or fm.get('cwd') or fm.get('repository') or fm.get('scope') or 'unknown'
                         else:
@@ -1148,47 +1316,13 @@ class NativeLifecycle:
                     bound_scope = gate.bound_scope()
                     grant_id = None
                     if bound_scope is not None:
-                        if pre_decision is not None and pre_audited:
-                            # Re-verify against resolved post-read scope without duplicating
-                            # audit logs or double-consuming a grant_mode='once' grant.
-                            resolved_post = canonicalize_scope(self.memory.resolve_scope(note_scope)) if note_scope else 'unknown'
-                            authorized_by_pre = note_in_scope(resolved_post, bound_scope) or (
-                                pre_decision.grant_id is not None
-                                and resolved_post not in (None, 'unknown')
-                                and scope_within(
-                                    resolved_post,
-                                    pre_decision.grant_target_scope or pre_decision.effective_scope,
-                                )
-                            )
-                            if not authorized_by_pre:
-                                recheck = gate.evaluate_note('bm_read', note_scope, identifier=str(identifier), audit=True)
-                                if not recheck.allowed:
-                                    message['result'] = mcp_error(
-                                        out_of_scope_payload(
-                                            bound_scope=recheck.bound_scope,
-                                            tool_name='bm_read',
-                                            requested_identifier=str(read_id),
-                                            scope_filtered=1,
-                                            reason=recheck.reason,
-                                        )
-                                    )
-                                    return message
-                                decision = recheck
-                            else:
-                                decision = pre_decision
-                        else:
-                            decision = gate.evaluate_note('bm_read', note_scope, identifier=str(identifier), audit=True)
-                            if not decision.allowed:
-                                message['result'] = mcp_error(
-                                    out_of_scope_payload(
-                                        bound_scope=decision.bound_scope,
-                                        tool_name='bm_read',
-                                        requested_identifier=str(read_id),
-                                        scope_filtered=1,
-                                        reason=decision.reason,
-                                    )
-                                )
-                                return message
+                        decision = self.authorize_read(gate, pre_decision, note_scope, identifier)
+                        if not decision.allowed:
+                            message['result'] = mcp_error(out_of_scope_payload(
+                                bound_scope=decision.bound_scope, tool_name='bm_read',
+                                requested_identifier=str(read_id), reason=decision.reason,
+                            ))
+                            return message
                         grant_id = decision.grant_id
 
                     if source.get('usable_as_current'):
@@ -1224,31 +1358,19 @@ class NativeLifecycle:
                         is_current=bool(source.get('usable_as_current')),
                         grant_id=grant_id,
                     )
-                    message['result'] = mcp_result(annotated)
-                elif gate.bound_scope() is not None and not pre_audited:
-                    bound_scope = gate.bound_scope()
-                    record_scope_audit(
-                        self.memory.db,
-                        tool_name='bm_read',
-                        bound_scope=bound_scope,
-                        decision='denied',
-                        reason='unverified_read_withheld',
-                        session_id=gate.session_id,
-                        requested_identifier=str(read_id),
-                        resolved_target_scope='unknown',
-                        now=utc_now(gate.clock),
-                    )
-                    message['result'] = mcp_error(
-                        out_of_scope_payload(
-                            bound_scope=bound_scope,
-                            tool_name='bm_read',
-                            requested_identifier=str(read_id),
-                            scope_filtered=1,
-                            reason='unverified_read_withheld',
-                        )
-                    )
+                    if bound_scope is not None:
+                        # An exact read permits the original revision. It does
+                        # not authorize neighboring documents in the same response.
+                        records = self.records(decision.effective_scope if grant_id else bound_scope,
+                                               history=True, bound_mode=True)
+                        result = self._project(annotated, records, decision, history=True, tool='bm_read')
+                        message['result'] = deliver(result, gate, 'bm_read', decision)
+                    else:
+                        message['result'] = mcp_result(annotated)
+                elif gate.bound_scope() is not None:
+                    raise ValueError('Expected a structured native read')
             except (ValueError, StopIteration, TypeError):
-                if gate.bound_scope() is not None and not pre_audited:
+                if gate.bound_scope() is not None:
                     bound_scope = gate.bound_scope()
                     record_scope_audit(
                         self.memory.db,
@@ -1261,14 +1383,10 @@ class NativeLifecycle:
                         resolved_target_scope='unknown',
                         now=utc_now(gate.clock),
                     )
-                    message['result'] = mcp_error(
-                        out_of_scope_payload(
-                            bound_scope=bound_scope,
-                            tool_name='bm_read',
-                            requested_identifier=str(read_id),
-                            scope_filtered=1,
-                            reason='unverified_read_withheld',
-                        )
-                    )
-                # Preserve native media responses only in unbound mode or pre-verified reads.
+                    result = mcp_error(out_of_scope_payload(
+                        bound_scope=bound_scope, tool_name='bm_read', requested_identifier=str(read_id),
+                        reason='unverified_read_withheld',
+                    ))
+                    message['result'] = deliver(result, gate, 'bm_read', pre_decision)
+                # Only unbound administrative reads may return unverified media.
         return message

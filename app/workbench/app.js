@@ -12,6 +12,10 @@ async function api(path, options={}) {
   if (csrf && !headers['X-Workbench-CSRF']) headers['X-Workbench-CSRF'] = csrf;
   const res = await fetch(path, {credentials:'same-origin', ...options, headers});
   const data = await res.json();
+  if(res.status === 401){
+    $('operator-panel').hidden = false;
+    $('connection').textContent = '待登录';
+  }
   if(!res.ok) throw new Error(data.error || '请求未完成，请重试。');
   return data;
 }
@@ -318,6 +322,7 @@ function renderGrantsList(grants){
       ? ('剩余 ' + (g.uses_remaining == null ? '—' : g.uses_remaining) + ' 次')
       : ('已用 ' + (g.used_count == null ? '—' : g.used_count) + ' 次 · 时效内持续');
     const meta = node('div', usesTxt + ' · 到期 ' + formatIsoTime(g.expires_at), 'gov-grant-meta');
+    meta.append(node('div', '会话 ' + (g.session_id || '—') + ' · 绑定 ' + (g.bound_scope || '—'), 'gov-grant-scope'));
     const reason = node('div', g.reason || '—', 'gov-grant-reason');
     const foot = node('div', undefined, 'gov-grant-foot');
     foot.append(node('span', '签发人 ' + (g.issued_by || '—'), 'gov-grant-meta'));
@@ -372,6 +377,12 @@ async function loadGovernance(){
   if(!$('scope-governance-panel')) return;
   try{
     const status = await api('/api/governance-status');
+    $('scope-db-path').textContent = status.scope_db_path || '未连接数据库';
+    $('receipt-availability').textContent = status.nli_available
+      ? '本地 NLI 模型可用。机检结果仅供参考。'
+      : '本地 NLI 模型不可用。离线规则检查不能证明语义一致。';
+    const mode = $('receipt-mode');
+    mode.querySelector('[value="machine"]').disabled = !status.nli_available;
     $('gov-active-count').textContent = formatUnknownCount(status.active_grants_count);
     $('gov-mode-split').textContent = formatUnknownCount(status.active_once_grants_count) + ' / ' + formatUnknownCount(status.active_multi_grants_count);
     $('gov-denied-count').textContent = formatUnknownCount(status.recent_audit_denied_count);
@@ -380,6 +391,12 @@ async function loadGovernance(){
       $('gov-baseline-tag').textContent = 'A2ABreak ' + status.a2abreak_baseline;
     }
   }catch(_e){
+    $('scope-db-path').textContent = status.scope_db_path || '未连接数据库';
+    $('receipt-availability').textContent = status.nli_available
+      ? '本地 NLI 模型可用。机检结果仅供参考。'
+      : '本地 NLI 模型不可用。离线规则检查不能证明语义一致。';
+    const mode = $('receipt-mode');
+    mode.querySelector('[value="machine"]').disabled = !status.nli_available;
     $('gov-active-count').textContent = '—';
     $('gov-mode-split').textContent = '— / —';
     $('gov-denied-count').textContent = '—';
@@ -405,7 +422,17 @@ if($('scope-grant-form')){
     btn.disabled = true;
     grantFeedback('');
     const minutes = Number($('grant-duration').value);
+    const session = $('grant-session-id').value.trim();
+    const bound = $('grant-bound-scope').value.trim();
+    if(!session && !bound){
+      grantFeedback('请填写会话 ID 或绑定作用域。', true);
+      $('grant-session-id').focus();
+      btn.disabled = false;
+      return;
+    }
     const payload = {
+      session_id: session || undefined,
+      bound_scope: bound || undefined,
       target_scope: $('grant-target-scope').value.trim(),
       grant_mode: $('grant-mode').value,
       ttl_seconds: Math.round(minutes * 60),
@@ -437,7 +464,9 @@ function renderReceiptResult(res){
   const banner = node('div', undefined, 'receipt-banner');
   banner.append(
     node('span', status, 'receipt-verdict-badge ' + cls),
-    node('span', '自动激活：' + (res.auto_activate_allowed ? '允许' : '禁止') + ' · ' + (res.offline ? '离线确定性' : '本地 NLI'), 'muted')
+    node('span', '自动激活：' + (res.auto_activate_allowed ? '允许' : '禁止') + ' · ' +
+      (res.verify_mode === 'structural' ? '仅结构检查' : res.offline ? '离线规则' :
+        res.nli_available ? '本地 NLI' : '本地 NLI 不可用'), 'muted')
   );
   box.append(banner);
   if(res.semantic_alignment){
@@ -504,7 +533,8 @@ if($('receipt-verify-form')){
         body:JSON.stringify({
           requirements: requirementsObj,
           receipt: receiptObj,
-          offline: $('receipt-offline').checked
+          verify_mode: $('receipt-mode').value === 'structural' ? 'structural' : 'machine',
+          offline: $('receipt-mode').value !== 'machine'
         })
       });
       renderReceiptResult(data);
@@ -517,5 +547,79 @@ if($('receipt-verify-form')){
     }
   };
 }
+// File.arrayBuffer preserves original UTF-8 bytes, BOM and CRLF. A textarea
+// expresses exactly its current value, including leading and trailing spaces.
+async function signedInput(id, required){
+  const file = $(id + '-file').files[0];
+  const raw = $(id + '-raw').value;
+  if(file && raw) throw new Error('文件和原文只能选择一种。');
+  if(!file && !raw){
+    if(required) throw new Error('请选择清单文件或粘贴原文。');
+    return undefined;
+  }
+  if(file && file.size > 196608) throw new Error('文件超过签名验证的请求上限。');
+  const bytes = file ? new Uint8Array(await file.arrayBuffer()) : new TextEncoder().encode(raw);
+  let binary = '';
+  for(let offset = 0; offset < bytes.length; offset += 8192){
+    binary += String.fromCharCode(...bytes.subarray(offset, offset + 8192));
+  }
+  return btoa(binary);
+}
+
+$('bundle-verify-form').onsubmit = async event => {
+  event.preventDefault();
+  const button = $('bundle-submit');
+  const result = $('bundle-result');
+  if(button.disabled) return;
+  button.disabled = true;
+  result.hidden = false;
+  result.textContent = '正在验证签名…';
+  try {
+    const epoch = $('bundle-epoch').value;
+    const body = {
+      signature: JSON.parse($('bundle-signature').value),
+      expected_task_id: $('bundle-task').value || undefined,
+      expected_snapshot_id: $('bundle-snapshot').value || undefined,
+      expected_epoch: epoch ? Number(epoch) : undefined
+    };
+    [body.manifest_bytes_b64, body.receipt_bytes_b64] = await Promise.all([
+      signedInput('manifest', true), signedInput('signed-receipt', false)
+    ]);
+    const response = await api('/api/verify-bundle-hmac', {method:'POST', body:JSON.stringify(body)});
+    result.textContent = response.verified ? '签名验证通过 · epoch ' + response.epoch
+      : '签名验证失败 · ' + response.error;
+  } catch(error){
+    result.textContent = error instanceof SyntaxError ? '请输入有效的签名 JSON。' : error.message;
+  } finally {
+    button.disabled = false;
+  }
+};
+
+$('operator-login').onsubmit = async event => {
+  event.preventDefault();
+  const field = $('operator-token');
+  const error = $('operator-error');
+  const button = event.currentTarget.querySelector('button');
+  button.disabled = true;
+  error.hidden = true;
+  try {
+    await api('/api/session', {method:'POST', headers:{'X-Workbench-Auth':field.value}});
+    location.replace('/');
+  } catch(err) {
+    error.textContent = '无法登录，请核对工作台令牌和访问地址。';
+    error.hidden = false;
+    field.focus();
+  } finally {
+    field.value = '';
+    button.disabled = false;
+  }
+};
+
 async function init(){metrics(null);$('local-date').textContent=new Intl.DateTimeFormat('zh-CN',{timeZone:'Asia/Shanghai',month:'long',day:'numeric',weekday:'long'}).format(new Date())+' · 让每条记忆，都有来处。';try{const settings=await api('/api/settings');$('connection').textContent=settings.credential_ready?'Otari 凭据已配置':'待连接 Otari';$('connection').classList.toggle('ready',settings.credential_ready);$('setup-note').hidden=settings.credential_ready;$('setup-note').textContent='尚未配置 Otari 凭据，可先查看已保存的任务。配置后即可开始研究。';$('mcp').disabled=!settings.mcp_ready;$('mcp').parentElement.title=settings.mcp_ready?'使用配置的远程只读服务器':'先连接已发布的只读 MCP 服务器';$('credential-status').textContent=settings.credential_ready?'已配置':'待配置';$('credential-status').classList.toggle('ready',settings.credential_ready);const roles=Object.values(settings.models||{}).filter(v=>typeof v==='string'&&v.trim()&&!v.startsWith('SET_'));const distinct=new Set(roles).size;$('model-status').textContent=distinct>=2?`${distinct} 个调用目标已配置`:'待配置调用目标';$('model-status').classList.toggle('ready',distinct>=2);$('mcp-status').textContent=settings.mcp_ready?'已配置':'待连接';$('mcp-status').classList.toggle('ready',settings.mcp_ready);const list=$('settings-list');for(const [key,value] of Object.entries(settings.models||{})){list.append(node('dt',key),node('dd',value));}list.append(node('dt','允许的官方域名'),node('dd',settings.official_domains.join('、')||'尚未配置'));await Promise.all([loadPage(), loadGovernance()]);}catch(e){message(e.message);}}
-init();
+if(csrfToken()){
+  $('operator-panel').hidden = true;
+  init();
+} else {
+  $('connection').textContent = '待登录';
+  $('operator-token').focus();
+}

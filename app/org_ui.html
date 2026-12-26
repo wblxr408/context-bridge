@@ -289,6 +289,25 @@
     </aside>
   </section>
 
+  <template id="orgScopeContext">
+    <div class="scope-context" aria-label="当前授权身份与存储" role="group">
+      <div><span>租户 / 成员</span><strong id="orgScopeOwner" class="mono">—</strong></div>
+      <div><span id="orgScopeDbMode">授权库</span><code id="orgScopeDbPath">—</code></div>
+      <span id="orgScopeAccess" class="scope-tag" role="status">正在读取权限…</span>
+    </div>
+  </template>
+  <template id="orgScopeBindings">
+    <p class="scope-binding-hint" id="orgScopeBindingHint"></p>
+    <div class="grid">
+      <label>绑定会话 ID
+        <input name="session_id" maxlength="240" aria-describedby="orgScopeBindingHint" placeholder="例如：session-42" autocomplete="off">
+      </label>
+      <label>绑定作用域 (bound_scope)
+        <input name="bound_scope" maxlength="500" aria-describedby="orgScopeBindingHint" placeholder="例如：d:/main-repo">
+      </label>
+    </div>
+  </template>
+
   <script nonce="{{NONCE}}">
 "use strict";
 const $=id=>document.getElementById(id);
@@ -368,6 +387,7 @@ function syncLayoutWidth(){
 
 function reset(){
   browserContext="";
+  $("cntScopeGrants").textContent="—";
   seq++;token="";view=null;working=false;activeScopeFilter="";selectedRowKey="";selectedItem=null;rsiCache=null;
   closeEditor();
   $("listing").replaceChildren();$("who").textContent="本机工作台";$("who").className="who-pill";
@@ -423,6 +443,8 @@ async function enterDirect(nextIdx,initial=null){
   const idx=Math.max(0,Math.min(DIRECT.actors.length-1,Number(nextIdx)||0));
   if(DIRECT.actors[idx]&&DIRECT.actors[idx].role!=="agent")lastHumanIdx=idx;
   directActorIdx=idx;
+  $("cntScopeGrants").textContent="—";
+  if(tab==="scope-grants")$("listing").replaceChildren();
   const id=++seq;
   working=true;
   closeEditor();

@@ -42,24 +42,26 @@ def governed(name,*,compatible=True,service_home=None):
                 receipt=await asyncio.to_thread(enqueue)
                 return receipt if arguments.get('output_format')=='json' else json.dumps(receipt,ensure_ascii=False)
             from memory_runtime import MemoryRuntime
-            from native_lifecycle import NativeLifecycle
+            from native_lifecycle import NativeLifecycle, unbound_error
             from memory_integration import mcp_result
             from session_scope import resolve_startup_session_scope
             home=Path(os.environ.get('ENGINEERING_MEMORY_HOME') or service_home or Path.home()/'.codex/services/engineering-memory')
             config=json.loads((home/'config.json').read_text(encoding='utf-8'))
             session_scope=resolve_startup_session_scope(config=config)
-            if session_scope is None and history and not (scope and name in {'bm_search','bm_context','recent_activity'}):
-                return await function(**arguments)
             memory=MemoryRuntime(config['vault'],home/'state.sqlite',use_models=False)
             try:
-                adapter=NativeLifecycle(memory,session_scope=session_scope)
+                adapter=NativeLifecycle(memory,session_scope=session_scope,
+                                        allow_unscoped_admin=config.get('allow_unscoped_admin') is True)
                 context=arguments.pop('context',None)
                 native={'jsonrpc':'2.0','id':1,'method':'tools/call','params':{'name':name,'arguments':dict(arguments)}}
                 if scope and name in {'bm_search','bm_context','recent_activity','bm_list','bm_find'}:
                     native['params']['arguments']['scope']=scope
                 if history:native['params']['arguments']['include_history']=True
                 original_format=arguments.get('output_format','json')
-                early=adapter.request(native)
+                if session_scope is None and history and not adapter.admin:
+                    early={'result':unbound_error(memory.db,name)}
+                else:
+                    early=adapter.request(native)
                 if early is not None:
                     data=early['result']['structuredContent']['result']
                     return data if original_format=='json' else json.dumps(data,ensure_ascii=False)

@@ -15,6 +15,7 @@ OPS = {
 
 def run(c, op, d):
     import org_knowledge as k
+    import org_model_budget
 
     try:
         from contextrail import coevo as alg, coevo_runtime as rt
@@ -41,10 +42,10 @@ def run(c, op, d):
     if not hasattr(rt,"inference_backend"):
         k.fail(503,"Install the ContextRail shared inference adapter before running CoEvo")
     with rt.inference_backend(model,embed):
-        return _run(c,op,d,alg,rt,k)
+        return _run(c, op, d, alg, rt, k, delegated=org_model_budget.current.get() is not None)
 
 
-def _run(c,op,d,alg,rt,k):
+def _run(c, op, d, alg, rt, k, *, delegated=False):
     history = c.all("coevo_state")
     g = history[-1]["graph"] if history else alg.empty()
     generation = len(history)
@@ -190,7 +191,8 @@ def _run(c,op,d,alg,rt,k):
         )
         alg.insert(g, step, meta, q=q, content=content, trajectory=trajectory)
         alg.link(g, step, rt.time_links(g, step, d.get("previous")), {"time"})
-        if not current.get():
+        # Repairs can dispatch extra model calls outside a delegated interaction.
+        if not delegated:
             rt.refresh(g, d.get("repairs"))
     save()
     c.put("coevo_close", event, {"input": d, "result": result})
