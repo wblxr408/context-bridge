@@ -6,10 +6,12 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 from deployment import Backup, restore
 from canonical import canonical_path
+from knowledge_signals import resolve_active_rail_provenance
 
 HANDOFF_SCRIPTS = ('requirements.py','retention.py')
 
@@ -87,10 +89,26 @@ class AdapterBackup(Backup):
         self.flush()
 
 
-def release_info(root):
+def _service_rail(home, *, validate=False):
+    try:
+        config = json.loads((Path(home) / 'config.json').read_text(encoding='utf-8-sig'))
+    except FileNotFoundError:
+        config = {}
+    rail = resolve_active_rail_provenance(config)
+    if validate and config.get('knowledge_context', {}).get('rail_release') and not rail['rail_compatibility_verified']:
+        raise UpgradeFailure('ContextRail compatibility check failed: ' + rail['rail_compatibility_error'], True)
+    return rail
+
+
+def release_info(root, home=None, *, validate=False):
+    """Use the selected service's binding even when installing from a separate source."""
+    return _source_info(root, _service_rail(home if home is not None else root, validate=validate))
+
+
+def _source_info(root, rail):
     """A Git ID identifies the base rather than any local, uncommitted changes."""
     root=Path(root)
-    info={'source':str(root),'revision':None,'dirty':None,'rail_revision':None}
+    info={'source':str(root),'revision':None,'dirty':None,'rail_declared_revision':None,**rail}
     try:
         def git(*args):
             return subprocess.run(['git','-C',str(root),*args],capture_output=True,
@@ -102,10 +120,19 @@ def release_info(root):
     except (OSError,subprocess.SubprocessError):
         pass  # An unpacked distribution need not be a Git checkout.
     try:
-        lines=(root/'requirements.txt').read_text(encoding='utf-8').splitlines()
-        info['rail_revision']=next((line.rsplit('@',1)[-1] for line in lines if line.startswith('contextrail @ git+')),None)
+        lines=(root/'requirements.txt').read_text(encoding='utf-8-sig').splitlines()
+        for line in lines:
+            name, _, url = line.partition('@')
+            if name.strip().lower() == 'contextrail' and url.strip().startswith('git+'):
+                path = urlsplit(url.split(';', 1)[0].strip()).path
+                _, separator, revision = path.rpartition('@')
+                if separator:
+                    info['rail_declared_revision'] = revision.strip() or None
+                break
     except FileNotFoundError:
         pass
+    # Existing receipt readers use this key. Historical receipts remain valid as written.
+    info['rail_revision'] = info['rail_configured_revision'] or info['rail_declared_revision']
     return info
 
 
@@ -219,13 +246,14 @@ class UpgradeFailure(RuntimeError):
 def activate(home, source, *, fallback_source=None, package=None, plugins=(), transport=None,checkpoint_roots=(),managed=False):
     home = canonical_path(home);source = canonical_path(source)
     active = owned(home / 'app', home)
+    rail = _service_rail(home, validate=True)
     identity = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ') + '-' + uuid4().hex[:8]
     backups = home / 'backups';backups.mkdir(exist_ok=True);owned(backups, home)
     folder = backups / ('runtime-' + identity);folder.mkdir()
     receipt = folder / 'receipt.json'
     record = {'kind': 'runtime-upgrade-v1', 'id': identity, 'service': str(home), 'source': str(source),
               'fallback_source': str(canonical_path(fallback_source)) if fallback_source else None,
-              'prior_pointer': pointer(home), 'state': 'preparing','release':release_info(source),
+              'prior_pointer': pointer(home), 'state': 'preparing','release':_source_info(source, rail),
               'package':str(package) if package else None,'plugins':[str(p) for p in plugins],
               'transport':str(Path(transport).absolute()) if transport else None}
     atomic_json(receipt, record)
@@ -236,7 +264,7 @@ def activate(home, source, *, fallback_source=None, package=None, plugins=(), tr
         staged = folder / 'candidate-app';copy_app(source, staged)
         if fallback_source:
             copy_app(fallback_source, folder / 'fallback-app')
-            record['fallback_release']=release_info(canonical_path(fallback_source))
+            record['fallback_release']=_source_info(canonical_path(fallback_source), rail)
             if transport:
                 record['fallback_transport']=(Path(fallback_source)/'basic-memory-mcp-bridge.py').read_text(encoding='utf-8')
             if policies:
@@ -266,7 +294,7 @@ def activate(home, source, *, fallback_source=None, package=None, plugins=(), tr
                     raise ValueError('Local handoff changed during upgrade: '+str(target))
                 backup.write(target,text)
         record['state'] = 'activated';atomic_json(receipt, record)
-        return {'state': 'activated', 'receipt': str(receipt), 'service': str(home)}
+        return {'state': 'activated', 'receipt': str(receipt), 'service': str(home), 'release': record['release']}
     except Exception as exc:
         try:rollback(home, receipt)
         except Exception as recovery:
@@ -289,6 +317,7 @@ def run(args):
     # Reject stale receipts and manual changes before stopping a healthy
     # service. Rollback repeats the ownership check under the real byte lock.
     if args.runtime_restore:rollback(home,args.runtime_restore,validate_only=True)
+    else:_service_rail(home, validate=True)  # Rechecked under the writer lock in activate().
     previous, ownership = install.quiesce(runtime_restore=args.runtime_restore);restart = False
     try:
         if args.runtime_restore:

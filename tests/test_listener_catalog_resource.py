@@ -33,6 +33,10 @@ class ListenerCatalogResource(unittest.TestCase):
             'BASIC_MEMORY_CONFIG_DIR': str(native), 'BASIC_MEMORY_HOME': str(self.vault),
             'BASIC_MEMORY_AUTO_UPDATE': 'false', 'HF_HUB_OFFLINE': '1', 'TRANSFORMERS_OFFLINE': '1'})
         environment.start();self.addCleanup(environment.stop)
+        # Basic Memory treats this inherited pytest marker as a request to
+        # disable the native file watcher, even with sync_changes enabled.
+        # Keep the worker on the temporary registry and exercise real indexing.
+        os.environ.pop('PYTEST_CURRENT_TEST', None)
         self.remote = RemoteRuntime(self.home);self.addCleanup(self.remote.close)
         self.addCleanup(self.stop)
 

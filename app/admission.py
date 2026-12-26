@@ -3,17 +3,22 @@
 Raw Markdown remains authoritative evidence. A review only authorizes the exact document
 version it inspected; no caller-supplied frontmatter can authorize itself.
 """
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from hashlib import sha256
 import json
 import re
 import sqlite3
+import threading
+from urllib.parse import unquote, urlparse
 from task_experience import exact_quote, require_outcome
 
 POLICY='knowledge-admission-v3'
-SCHEMA='''CREATE TABLE IF NOT EXISTS admission_reviews(
- id INTEGER PRIMARY KEY,path TEXT,document TEXT,decision TEXT,scope TEXT,reason TEXT,evidence TEXT,reviewed_at TEXT);
- CREATE INDEX IF NOT EXISTS admission_path ON admission_reviews(path,id);'''
+_REVIEW_TABLE = '''CREATE TABLE IF NOT EXISTS admission_reviews(
+ id INTEGER PRIMARY KEY,path TEXT,document TEXT,decision TEXT,scope TEXT,reason TEXT,evidence TEXT,reviewed_at TEXT)'''
+_REVIEW_INDEX = 'CREATE INDEX IF NOT EXISTS admission_path ON admission_reviews(path,id)'
+SCHEMA = f'{_REVIEW_TABLE};\n{_REVIEW_INDEX};'
+_REVIEW_SCHEMA_LOCK = threading.Lock()
 
 _DOCUMENT_ENCODER = json.JSONEncoder(ensure_ascii=False, sort_keys=True, default=str)
 _ONE_OFF = re.compile(r'这次|本次|仅此次|临时|暂时|演示结束|结束后.*(?:还原|恢复)|下次.*再定|this time|for this task|temporary|temporarily', re.I)
@@ -28,6 +33,16 @@ _CONDITION = re.compile(r'但|但是|仅(?:当|限|在|适用)|只有|条件是|
 def document(note):
     return _DOCUMENT_ENCODER.encode({'meta':note['meta'],'content':note['content']})
 
+
+def _ensure_review_schema(db):
+    with _REVIEW_SCHEMA_LOCK:
+        if db.execute("""SELECT 1 FROM main.sqlite_schema WHERE type='index'
+                         AND tbl_name='admission_reviews' AND name='admission_path'""").fetchone():
+            return
+        db.execute(_REVIEW_TABLE)
+        db.execute(_REVIEW_INDEX)
+
+
 def review(db,note,decision,scope,reason,evidence):
     if decision not in {'accepted','candidate','task_record','example','history','rejected','needs_review','reference'}:
         raise ValueError('Invalid admission decision')
@@ -38,12 +53,13 @@ def review(db,note,decision,scope,reason,evidence):
         if any(not isinstance(c.get('value'),str) or c['value'] not in note['content'] for c in evidence.get('claims',[])):
             raise ValueError('Reviewed claim must be an exact original span')
     if decision=='accepted' and (not scope or scope=='unknown'):raise ValueError('Accepted knowledge needs a scope')
-    db.executescript(SCHEMA)
+    _ensure_review_schema(db)
     values=(note['path'],document(note),decision,scope or 'unknown',reason,json.dumps(evidence,ensure_ascii=False,default=str))
     prior=db.execute('SELECT document,decision,scope,reason,evidence FROM admission_reviews WHERE path=? ORDER BY id DESC LIMIT 1',(note['path'],)).fetchone()
     if prior and tuple(prior)==values[1:]:return False
-    with db:db.execute('INSERT INTO admission_reviews(path,document,decision,scope,reason,evidence,reviewed_at) VALUES(?,?,?,?,?,?,?)',
-                       (*values,datetime.now(timezone.utc).isoformat()))
+    with nullcontext() if db.in_transaction else db:
+        db.execute('INSERT INTO admission_reviews(path,document,decision,scope,reason,evidence,reviewed_at) VALUES(?,?,?,?,?,?,?)',
+                   (*values,datetime.now(timezone.utc).isoformat()))
     return True
 
 def attach(db,notes):
@@ -83,13 +99,44 @@ def current_content(note):
     if not spans or any(not isinstance(s,str) or s not in note['content'] for s in spans):return ''
     return '\n\n'.join(spans)
 
+def scope_from_uri(value: str) -> str:
+    """Decode local file roots once. Never discard a remote authority as a drive prefix."""
+    if not isinstance(value, str) or any(ord(ch) < 32 for ch in value):
+        raise ValueError("Invalid workspace scope")
+    text = value.strip()
+    if not text.casefold().startswith("file:"):
+        return text
+    parsed = urlparse(text)
+    if parsed.netloc.casefold() not in ("", "localhost") or "?" in text or "#" in text:
+        raise ValueError("Expected a local file URI without query or fragment")
+    path = unquote(parsed.path, errors="strict").replace("\\", "/")
+    if not path.startswith("/") or path.startswith("//"):
+        raise ValueError("Expected an absolute local path")
+    return path[1:] if re.match(r"^/[a-zA-Z]:", path) else path
+
+
 def canonical_scope(value):
-    s=str(value or 'unknown').replace('\\','/').strip().rstrip('/').casefold()
-    if s in {'','unknown','unspecified','none'}:return 'unknown'
-    if s=='global':return s
-    # A project identity can be selected explicitly. Filesystem cwd stays an exact
-    # hierarchical workspace identity; aliases are supplied by a reviewed mapping.
-    return s
+    """Normalize workspace identities without resolving paths on the server's filesystem."""
+    try:
+        path = scope_from_uri(str(value or "")).replace("\\", "/").casefold()
+    except ValueError:
+        return "unknown"
+    if not path or path.startswith("//") or any(ord(c) < 32 or c in "*?" for c in path):
+        return "unknown"
+    drive = bool(re.match(r"^[a-z]:", path))
+    if drive and path[2:3] != "/":
+        return "unknown"
+    if not drive and not path.startswith("/"):
+        # Bare names and reviewed project identities are logical scopes, not relative paths.
+        if "/" in path.rstrip("/") and not path.startswith("project:"):
+            return "unknown"
+    parts = [part for part in path.split("/") if part and part != "."]
+    if not parts or ".." in parts or (drive and any(p.endswith((" ", ".")) for p in parts)):
+        return "unknown"
+    normalized = ("/" if path.startswith("/") else "") + "/".join(parts)
+    if drive and len(parts) == 1:
+        return normalized + "/"
+    return "unknown" if normalized in {"unknown", "unspecified", "none"} else normalized
 
 def durable_note(note,payload):
     """Conservative extractive gate. Does not pretend regex proves free-text entailment."""

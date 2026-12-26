@@ -2,6 +2,8 @@
 from __future__ import annotations
 import argparse
 from collections import OrderedDict
+from contextlib import closing
+from copy import copy
 import hashlib
 import json
 import logging
@@ -450,7 +452,7 @@ def save_notes(config, jid, payload, notes):
     return save(config,jid,payload,notes)
 
 
-def verify_files(config, files):
+def verify_files(config, files, *, deadline=None):
     from resource_client import rpc
     from deferred_writes import result_value,document
     from memory_runtime import parse_note
@@ -458,8 +460,14 @@ def verify_files(config, files):
         expected=parse_note(Path(file['path']),Path(config['vault']))
         message={'jsonrpc':'2.0','id':1,'method':'tools/call','params':{'name':'bm_read','arguments':{
             'identifier':file['permalink'],'project':'main','include_frontmatter':True,'output_format':'json'}}}
-        response=rpc(Path(config.get('service_home') or DEFAULT_HOME),message,timeout=120)
+        timeout = 120 if deadline is None else deadline - time.monotonic()
+        if timeout <= 0:
+            raise RuntimeError('NOT_FOUND: initial index visibility window expired')
+        response=rpc(Path(config.get('service_home') or DEFAULT_HOME),message,timeout=timeout)
         value=result_value(response)
+        if isinstance(value, dict) and not isinstance(value.get('content'), str) and (
+                value.get('code') == 'NOT_FOUND' or value.get('error') == 'NOT_FOUND'):
+            raise RuntimeError('NOT_FOUND: native capture is not indexed')
         if not isinstance(value,dict) or not isinstance(value.get('content'),str):raise RuntimeError('Native readback returned no source body')
         actual=document(value['content'])['body'].replace('\r\n','\n').strip()
         wanted=file.get('expected_body',expected['content']).replace('\r\n','\n').strip()
@@ -467,6 +475,10 @@ def verify_files(config, files):
         metadata=value.get('frontmatter')
         if isinstance(metadata,dict) and metadata.get('source_event')!=file.get('expected_event',expected['meta'].get('source_event')):
             raise RuntimeError('Native indexed event identity differs from the saved capture')
+
+
+class _IdleDeferred(Exception):
+    """Cooperatively cancel an idle page and roll back its transaction."""
 
 
 class Service:
@@ -481,28 +493,34 @@ class Service:
         self.catalog_notification_limit=max(1,min(4096,int(config.get('catalog_notification_limit',4096))))
         self._pending_streams=OrderedDict()
         self._last_idle_precompute=0.0
+        self._idle_failures = 0
+        self._idle_retry_at = 0.0
+        self._readback_due = None
+        self._governance_worker = None
+        self._governance_cancel = threading.Event()
+        self._governance_due = False
         self.store.stream_progress=self._stream_progress
 
     def _foreground_busy(self, broker=None):
         if broker is not None and (getattr(broker, 'active_method', None) or getattr(broker, 'foreground_waiters', 0)):
             return True
         idle_check = getattr(self.store, 'context_idle', None)
-        if callable(idle_check):
+        if idle_check is not None:
             try:
-                if not idle_check():
+                if not (idle_check() if callable(idle_check) else idle_check.is_set()):
                     return True
             except Exception:
                 return True
         return False
 
-    def _queue_is_idle(self):
+    def _queue_is_idle(self, db):
         with self.lock:
             if self.events or self.moves or self.catalog_gap:
                 return False
         if self._pending_streams:
             return False
         now = time.time()
-        ready_job = self.store.db.execute(
+        ready_job = db.execute(
             """SELECT 1 FROM jobs
                WHERE state IN ('queued','retry','ready_to_save','awaiting_index','processing')
                  AND (available IS NULL OR available <= ?)
@@ -511,133 +529,115 @@ class Service:
         ).fetchone()
         if ready_job is not None:
             return False
-        has_deliveries = self.store.db.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ingest_deliveries'"
-        ).fetchone()
-        if has_deliveries is not None:
-            pending_delivery = self.store.db.execute(
-                "SELECT 1 FROM ingest_deliveries WHERE state IN ('pending','claimed') LIMIT 1"
-            ).fetchone()
-            if pending_delivery is not None:
-                return False
-        return True
+        return db.execute(
+            "SELECT 1 FROM delivery_inbox WHERE state IN ('queued','retry') AND available<=? LIMIT 1",
+            (now,),
+        ).fetchone() is None
 
     def run_idle_precompute(self, *, broker=None, max_seconds=1.5, min_interval_seconds=0.0, force=False):
-        """P7-Bridge: Bounded idle maintenance (FTS5 optimize + checkpoint summary/index warm-up).
-
-        Runs strictly when the listener queue is idle and no foreground Hook or
-        broker request is active. Uses non-blocking lock acquisition so it can
-        never contend with or block active Hook deadlines.
-        """
+        """Warm the committed catalog without borrowing either foreground busy timeout."""
         started = time.monotonic()
-        budget = max(0.05, min(float(max_seconds), 10.0))
-        deadline = started + budget
+        deadline = started + max(0.0, min(float(max_seconds), 10.0))
 
-        def _skip(reason):
+        def skip(reason):
+            now = time.monotonic()
+            if reason in ('db_contended', 'budget_exceeded'):
+                self._idle_retry_at = now + min(300, 2 ** self._idle_failures)
+                self._idle_failures = min(9, self._idle_failures + 1)
             return {
-                'ran': False,
-                'skipped_reason': reason,
-                'fts_optimized': False,
-                'warmed_pending_index': 0,
-                'warmed_checkpoints': 0,
-                'elapsed_ms': round((time.monotonic() - started) * 1000.0, 3),
+                'ran': False, 'reason': reason, 'skipped_reason': reason,
+                'retry_after_seconds': max(0.0, self._idle_retry_at - now),
+                'fts_optimized': False, 'warmed_pending_index': 0, 'warmed_checkpoints': 0,
+                'elapsed_ms': round((now - started) * 1000.0, 3),
             }
 
-        if self._stop_requested():
-            return _skip('stop_requested')
-        if self._foreground_busy(broker):
-            return _skip('busy_foreground')
-        if not force and min_interval_seconds > 0 and self._last_idle_precompute and (started - self._last_idle_precompute) < min_interval_seconds:
-            return _skip('interval_not_elapsed')
-        if not force and not self._queue_is_idle():
-            return _skip('queue_not_idle')
+        def check():
+            if time.monotonic() >= deadline:
+                raise _IdleDeferred('budget_exceeded')
+            if self._stop_requested():
+                raise _IdleDeferred('stop_requested')
+            if self._foreground_busy(broker):
+                raise _IdleDeferred('busy_foreground')
 
-        catalog_owner = self.catalog if self.catalog is not None else (self.memory if isinstance(self.memory, MemoryRuntime) else None)
-        if catalog_owner is None or getattr(catalog_owner, 'catalog', None) is None:
-            return _skip('catalog_unavailable')
-
-        acquired = catalog_owner.lock.acquire(blocking=False)
-        if not acquired:
-            return _skip('catalog_busy')
-
-        fts_optimized = False
-        warmed_pending = 0
-        warmed_checkpoints = 0
-        catalog_rev = None
-        note_count = 0
+        if not force:
+            if started < self._idle_retry_at:
+                return skip('backoff')
+            if min_interval_seconds > 0 and self._last_idle_precompute and started - self._last_idle_precompute < min_interval_seconds:
+                return skip('interval_not_elapsed')
+        owner = self.catalog if self.catalog is not None else self.memory
+        if getattr(owner, 'catalog', None) is None:
+            return skip('catalog_unavailable')
         try:
-            if self._stop_requested() or self._foreground_busy(broker):
-                return _skip('busy_foreground')
-
-            db = catalog_owner.db
-            # Step 1: Flush any pending FTS5 / link indexing entries before optimize.
-            pending_row = db.execute('SELECT count(*) FROM memory_catalog_index_pending').fetchone()
-            warmed_pending = int(pending_row[0]) if pending_row else 0
-            if warmed_pending and time.monotonic() < deadline:
-                catalog_owner.catalog._index_pending()
-
-            # Step 2: Run FTS5 optimize if budget and foreground idle hold.
-            if time.monotonic() < deadline and not self._stop_requested() and not self._foreground_busy(broker):
-                fts_exists = db.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_catalog_fts'"
-                ).fetchone()
-                if fts_exists is not None:
-                    with catalog_owner.catalog.transaction():
+            check()
+            # On Windows each SQLite busy sleep can take a full scheduler
+            # tick. For short budgets fail immediately instead of sleeping.
+            timeout = 0.0 if deadline - time.monotonic() <= .1 else .001
+            with closing(sqlite3.connect(owner.state, timeout=timeout)) as db:
+                db.row_factory = sqlite3.Row
+                # SQLite's busy timeout covers locks, the progress callback covers
+                # long statements such as FTS optimize and large queue scans.
+                db.set_progress_handler(lambda: time.monotonic() >= deadline, 500)
+                if not force and not self._queue_is_idle(db):
+                    return skip('queue_not_idle')
+                if not owner.lock.acquire(blocking=False):
+                    return skip('catalog_busy')
+                try:
+                    check()
+                    catalog = owner.catalog.idle_view(db)
+                    pending = db.execute('SELECT count(*) FROM memory_catalog_index_pending').fetchone()[0]
+                    if pending:
+                        catalog._index_pending(check=check)
+                    check()
+                    with catalog.transaction():
                         db.execute("INSERT INTO memory_catalog_fts(memory_catalog_fts) VALUES('optimize')")
-                    fts_optimized = True
+                        check()
 
-            # Step 3: Warm catalog revision & checkpoint/note summary index without mutating originals.
-            if time.monotonic() < deadline and not self._stop_requested() and not self._foreground_busy(broker):
-                catalog_rev = catalog_owner.catalog.revision()
-                rows = db.execute('SELECT path, note FROM memory_catalog_notes').fetchall()
-                note_count = len(rows)
-                for row in rows:
-                    if time.monotonic() >= deadline:
-                        break
-                    try:
-                        parsed = json.loads(row[1])
-                        meta = parsed.get('meta') or {}
-                        kind = str(meta.get('type') or '').lower()
-                        title = str(parsed.get('title') or '')
-                        if kind in {'checkpoint', 'session_checkpoint', 'handoff', 'codex_session'} or title.startswith('Codex checkpoint - '):
-                            warmed_checkpoints += 1
-                    except (ValueError, TypeError):
-                        continue
+                    # A single snapshot binds the counts to their revision. A
+                    # competing commit makes the upgrade to a writer fail safely.
+                    with catalog.transaction(deferred=True):
+                        check()
+                        revision = catalog.revision(check=check)
+                        notes = checkpoints = 0
+                        for page in catalog.note_pages(check):
+                            check()
+                            for note in page:
+                                kind = str((note.get('meta') or {}).get('type') or '').lower()
+                                if (kind in {'checkpoint', 'session_checkpoint', 'handoff', 'codex_session'}
+                                        or str(note.get('title') or '').startswith('Codex checkpoint - ')):
+                                    checkpoints += 1
+                                notes += 1
+                        check()
+                        summary = {
+                            'updated_at': time.time(), 'catalog_revision': revision,
+                            'notes': notes, 'checkpoints': checkpoints,
+                            'warmed_pending_index': pending, 'fts_optimized': True,
+                            'elapsed_ms': round((time.monotonic() - started) * 1000, 3),
+                        }
+                        db.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('idle_precompute_summary',?)",
+                                   (json.dumps(summary, ensure_ascii=False),))
+                        check()
+                finally:
+                    owner.lock.release()
+        except _IdleDeferred as exc:
+            return skip(str(exc))
         except sqlite3.OperationalError as exc:
-            if (getattr(exc, 'sqlite_errorcode', 0) & 255) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
-                return _skip('sqlite_busy')
+            code = getattr(exc, 'sqlite_errorcode', 0) & 255
+            if code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                return skip('db_contended')
+            if code == sqlite3.SQLITE_INTERRUPT or time.monotonic() >= deadline:
+                return skip('budget_exceeded')
             raise
-        finally:
-            catalog_owner.lock.release()
 
-        elapsed_ms = round((time.monotonic() - started) * 1000.0, 3)
-        self._last_idle_precompute = time.monotonic()
-        summary = {
-            'updated_at': time.time(),
-            'catalog_revision': catalog_rev,
-            'notes': note_count,
-            'checkpoints': warmed_checkpoints,
-            'warmed_pending_index': warmed_pending,
-            'fts_optimized': fts_optimized,
-            'elapsed_ms': elapsed_ms,
-        }
-        try:
-            with self.store.db:
-                self.store.db.execute(
-                    "INSERT OR REPLACE INTO meta(key,value) VALUES('idle_precompute_summary',?)",
-                    (json.dumps(summary, ensure_ascii=False),),
-                )
-        except sqlite3.OperationalError:
-            pass
+        finished = time.monotonic()
+        if finished >= deadline:
+            return skip('budget_exceeded')
+        self._last_idle_precompute = finished
+        self._idle_retry_at = self._idle_failures = 0
         return {
-            'ran': True,
-            'skipped_reason': None,
-            'fts_optimized': fts_optimized,
-            'warmed_pending_index': warmed_pending,
-            'warmed_checkpoints': warmed_checkpoints,
-            'catalog_revision': catalog_rev,
-            'notes': note_count,
-            'elapsed_ms': elapsed_ms,
+            'ran': True, 'skipped_reason': None, 'fts_optimized': True,
+            'warmed_pending_index': pending, 'warmed_checkpoints': checkpoints,
+            'catalog_revision': revision, 'notes': notes,
+            'elapsed_ms': round((self._last_idle_precompute - started) * 1000.0, 3),
         }
 
     def _stream_progress(self,path,kind,rotated,more):
@@ -749,6 +749,31 @@ class Service:
                     break
         return did_work
 
+    def _confirm_capture(self, job, files):
+        # Retry only the idempotent read. Neither publication nor the paid
+        # evaluation can re-enter this loop. Later attempts use durable delays.
+        delays = iter((.05, .1, .2) if not job['error'] else ())
+        deadline = None
+        while True:
+            try:
+                if deadline is None:
+                    verify_files(self.config, files)
+                else:
+                    verify_files(self.config, files, deadline=deadline)
+                return True
+            except RuntimeError as exc:
+                if not re.search(r'\bNOT_FOUND\b', str(exc)):
+                    raise
+                delay = next(delays, None)
+                if deadline is None:
+                    deadline = time.monotonic() + 1
+                if delay is None or time.monotonic() + delay >= deadline:
+                    raise
+                if self._stop_requested() or self.stop.wait(delay) or self._stop_requested():
+                    return False
+                if ingest_delivery.checkpoint(self.store, job['id'], 'preparing', expected='awaiting_index'):
+                    return False
+
     def process_one(self):
         db=self.store.db; now=time.time()
         from capture_batches import recover_started,drain_receipts,adopt_legacy
@@ -779,7 +804,7 @@ class Service:
                 files=json.loads(job['files'])
                 from capture_publication import repair
                 if repair(self,job,payload,files):return
-                verify_files(self.config,files)
+                if not self._confirm_capture(job, files):return
                 with db: db.execute("UPDATE jobs SET state='saved',error=NULL WHERE id=? AND state='awaiting_index'",(jid,))
                 return
             learning=project_candidate(payload,payload.get('_event',{}).get('id') or jid)
@@ -821,9 +846,16 @@ class Service:
                 rebuild_capture(self.memory,payload,notes)
                 with db:
                     db.execute("UPDATE jobs SET state=?,files=?,available=?,error=NULL WHERE id=? AND state='ready_to_save'",
-                        ('awaiting_index' if files else 'skipped',json.dumps(files),time.time()+10,jid))
+                        ('awaiting_index' if files else 'skipped',json.dumps(files),time.time()+.05,jid))
+                if files:
+                    self._readback_due = time.monotonic() + .05
                 return
             from closure_queue import judge_group
+            # Inbox, recovery, review and triage have run. Honor a stop raised
+            # by maintenance before reserving the next paid batch.
+            if getattr(self, '_governance_due', False) and not self._stop_requested():
+                self._schedule_governance()
+                self._governance_worker.join(timeout=.05)
             if self._stop_requested():return
             if not judge_group(self,job,payload):return
             # Persisted group results are saved on subsequent idle passes, without another call.
@@ -836,18 +868,35 @@ class Service:
             state='awaiting_index' if job['state']=='awaiting_index' else ('retry' if attempt<3 else 'failed')
             current=db.execute('SELECT state FROM jobs WHERE id=?',(jid,)).fetchone()[0]
             if current=='ready_to_save': state='ready_to_save' if attempt<3 else 'failed'
-            if job['state']=='awaiting_index' and attempt>=6: state='verification_failed'
             transient=isinstance(exc,(TimeoutError,ConnectionError,OSError)) or any(s in str(exc).lower() for s in ('busy','deadline','unavailable','timed out','worker exited','disconnected'))
             if transient:
                 state='awaiting_index' if job['state']=='awaiting_index' else 'ready_to_save' if current=='ready_to_save' else 'retry'
 
+            if job['state'] == 'awaiting_index':
+                missing = re.search(r'\bNOT_FOUND\b', str(exc))
+                reason = 'index_not_visible' if missing else 'index_unavailable' if transient else 'verification_failed'
+                # A cold native watcher can still be inside its debounce
+                # window. Yield to other jobs between these durable retries.
+                early = (1, 2, 4) if missing and getattr(self, 'observer', None) is not None else ()
+                long_attempt = attempt - len(early)
+                if long_attempt <= 0:
+                    delay = early[attempt - 1]
+                    self._readback_due = time.monotonic() + delay
+                else:
+                    delay = min(3600, 300 * 2 ** min(long_attempt - 1, 4))
+                    if long_attempt >= 6 and not transient:
+                        state = 'verification_failed'
+            else:
+                delay = min(3600, 300 * attempt)
+                reason='resource_unavailable' if transient or any(s in str(exc).lower() for s in ('model metadata','failed to refresh available models')) else 'evaluation_failed'
+            failed_at = time.time()
             with db:
                 changed=db.execute("UPDATE jobs SET state=?,attempts=?,available=?,error=? WHERE id=? AND state=? AND state!='cancelled'",
-                    (state,attempt,time.time()+min(3600,300*attempt),clean(str(exc),1200),jid,current))
+                    (state,attempt,failed_at+delay,clean(str(exc),1200),jid,current))
                 if not changed.rowcount:return
-            reason='index_unavailable' if job['state']=='awaiting_index' else 'resource_unavailable' if transient or any(s in str(exc).lower() for s in ('model metadata','failed to refresh available models')) else 'evaluation_failed'
             shared='index' if job['state'] in {'awaiting_index','ready_to_save'} else 'judge'
-            ingest_delivery.defer(self.store,jid,reason,min(3600,300*attempt),shared_stage=shared if reason in {'index_unavailable','resource_unavailable'} else None)
+            ingest_delivery.defer(self.store,jid,reason,delay,now=failed_at,
+                                  shared_stage=shared if reason in {'index_unavailable','resource_unavailable'} else None)
             logging.warning('Job %s %s: %s',jid[:12],state,clean(str(exc),300))
 
     def status(self):
@@ -863,6 +912,46 @@ class Service:
                 'source_streams':self.store.stream_status(),
                 'calls_24h':model_budget['charged_calls'],
                 'tokens_24h':model_budget['accounted_tokens'],'model_budget':model_budget,'closure':closure}
+
+    def _schedule_governance(self):
+        """Refresh from the reconciled local database, off the capture and broker queues."""
+        self._governance_due = False
+        if self._governance_worker and self._governance_worker.is_alive():
+            return
+        budget = min(10., max(.01, float(self.config.get('governance_timeout_seconds', 2.))))
+        deadline = time.monotonic() + budget
+
+        def expired():
+            return self._governance_cancel.is_set() or time.monotonic() >= deadline
+
+        reader = copy(self.catalog)
+        reader.lock = threading.RLock()
+        reader._scope_aliases_stamp = None
+        reader._selected_cache = OrderedDict()
+        reader._selected_bytes = 0
+        reader.models = None
+
+        def refresh():
+            # A remote refresh would monopolize the broker's single native
+            # worker, even after the RPC caller timed out. Governance needs
+            # neither inference nor native MCP. Keep its SQLite handle private.
+            try:
+                with closing(sqlite3.connect(reader.state, timeout=.01)) as db:
+                    db.row_factory = sqlite3.Row
+                    db.set_progress_handler(expired, 500)
+                    reader.db = db
+                    reader.catalog = reader.catalog.idle_view(db)
+                    if expired():
+                        return
+                    audit = reader.governance(refresh=True)
+                if not expired() and not self._stop_requested():
+                    atomic_json(self.home / 'knowledge-governance.json', audit)
+            except Exception:
+                if not expired():
+                    logging.exception('Knowledge governance deferred')
+
+        self._governance_worker = threading.Thread(target=refresh, name='listener-governance', daemon=True)
+        self._governance_worker.start()
 
     def run(self):
         from watchdog.observers import Observer
@@ -933,8 +1022,9 @@ class Service:
                     WHERE c.state='batch_budget_pending' ORDER BY c.updated"""):
                 self._stream_progress(path,kind,True,True)
             next_scan=time.monotonic()
-            next_topics=0.0
+            next_topics=next_scan+2
             logging.info('Listener started')
+            self.wake.set()
             last_status_at=0.0
             did_work=True  # Publish startup status before the first wait.
             # Finish the current operation, then hand off before admitting more
@@ -945,8 +1035,12 @@ class Service:
                     atomic_json(self.home/'status.json',self.status())
                     last_status_at=now
                 interval=.1 if self._pending_streams else 2
+                if self._readback_due is not None:
+                    interval = min(interval, max(0., self._readback_due - time.monotonic()))
                 self.wake.wait(min(interval,max(0,last_status_at+15-time.monotonic())))
                 self.wake.clear()
+                if self._readback_due is not None and time.monotonic() >= self._readback_due:
+                    self._readback_due = None
                 if self._stop_requested():break
                 if not self.observer.is_alive() or any(not emitter.is_alive() for emitter in self.observer.emitters):
                     with self.lock:self.catalog_gap=True
@@ -970,9 +1064,7 @@ class Service:
                         atomic_json(self.home/'adapter-reconciliation.json',reconcile_adapters(self.home))
                         recover(self.store)
                         if self._stop_requested():break
-                        audit=self.memory.governance(refresh=True)
-                        atomic_json(self.home/'knowledge-governance.json',audit)
-                        if self._stop_requested():break
+                        self._governance_due = True
                         from deferred_writes import WriteQueue
                         compacted=(broker.writes if broker else WriteQueue(self.home)).compact()
                         if compacted['archived']:logging.info('Knowledge receipt archive: %s',compacted)
@@ -1022,6 +1114,8 @@ class Service:
                 before=self.store.db.total_changes
                 processed=self.process_one()
                 if processed or self.store.db.total_changes!=before:did_work=True
+                if self._governance_due and not self._stop_requested():
+                    self._schedule_governance()
                 if not did_work and not self._stop_requested():
                     try:
                         self.run_idle_precompute(
@@ -1032,6 +1126,9 @@ class Service:
                     except Exception:
                         logging.exception('Idle precompute deferred; original sources retained')
         finally:
+            self._governance_cancel.set()
+            if self._governance_worker:
+                self._governance_worker.join(timeout=.05)
             if observer_started:self.observer.stop(); self.observer.join(timeout=5)
             if broker:broker.close()
             if self.catalog is not self.memory:self.catalog.close()
@@ -1091,9 +1188,10 @@ def main():
             else:output=store.queue_status(args.workspace,limit=args.limit)
             print(json.dumps(output,ensure_ascii=False))
         except (ValueError,TypeError,OSError,sqlite3.Error):
-            print(json.dumps({'error':'capture_operation_rejected'}));raise SystemExit(1)
+            print(json.dumps({'error':'capture_operation_rejected'}))
+            return 1
         finally:store.db.close()
-        return
+        return 0
     if args.command in {'timeline','timeline-reindex'}:
         try:
             if args.command=='timeline-reindex':
@@ -1185,6 +1283,7 @@ if __name__=='__main__':
     # Older launch commands share the installed task-capture queue and admission policy.
     target=Path(os.environ.get('ENGINEERING_MEMORY_HOME',Path.home()/'.codex/services/engineering-memory'))/'app'/'listener.py'
     if target.resolve()==Path(__file__).resolve():
-        main()
-    else:
-        os.execv(sys.executable,[sys.executable,str(target),*sys.argv[1:]])
+        raise SystemExit(main())
+    # Windows execv detaches the replacement from the launcher's exit status.
+    # Wait for the actual owner and inherit its stdin, stdout and stderr.
+    raise SystemExit(subprocess.call([sys.executable,str(target),*sys.argv[1:]]))

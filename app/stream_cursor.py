@@ -142,7 +142,11 @@ def ingest(store,path,kind,*,baseline=False,history=False,stats=None,line_bytes=
                 if line.endswith(b'\n') and (time.monotonic()>=deadline or
                         (idle is not None and not idle.is_set())):break
         offset=stream.tell()
-        more=offset<stat.st_size and meta['state'] not in ('partial_line','baselined_partial_pending')
+        # A record may be slow enough for an append to race the budget
+        # boundary. Queue the new tail even if no later notification arrives.
+        latest_size=os.fstat(stream.fileno()).st_size
+        more=offset<latest_size and (latest_size>stat.st_size or
+            meta['state'] not in ('partial_line','baselined_partial_pending'))
         if more:meta['state']='batch_budget_pending'
         elif meta['state']=='reading':meta['state']='caught_up'
         context=sanitize_capture(context,'memory').value;raw=canonical(context)

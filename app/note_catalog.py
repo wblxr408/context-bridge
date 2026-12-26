@@ -4,7 +4,8 @@ Markdown and source-bound admission remain authoritative. An event-fed owner may
 reuse the catalog between events; unwatched callers reconcile before each read.
 """
 from collections import OrderedDict
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
+from copy import copy
 from datetime import datetime, timezone
 from hashlib import sha256
 import io
@@ -207,7 +208,8 @@ class NoteCatalog:
             else:
                 self.db.commit()
         except BaseException:
-            if nested:
+            # SQLITE_INTERRUPT can roll back the entire transaction itself.
+            if nested and self.db.in_transaction:
                 self.db.execute('ROLLBACK TO ' + savepoint)
                 self.db.execute('RELEASE ' + savepoint)
             else:
@@ -344,14 +346,34 @@ class NoteCatalog:
             found.append(note)
         return found
 
-    def _index_pending(self):
-        from admission import attach, current_content
-        from knowledge_units import index_note
+    def idle_view(self, db):
+        """Use the initialized catalog on a private connection, without running migrations."""
+        view = copy(self)
+        view.db = db
+        view.cache = OrderedDict()
+        view.cache_bytes = 0
+        return view
+
+    def _index_pending(self, *, check=None):
+        if check:
+            check()
         if not self.db.execute('SELECT 1 FROM memory_catalog_index_pending LIMIT 1').fetchone():
             return
-        with self.transaction():
-            while True:
-                pending = [r[0] for r in self.db.execute('SELECT path FROM memory_catalog_index_pending LIMIT 128')]
+        # Ordinary callers keep their original all-or-nothing transaction.
+        with self.transaction() if check is None else nullcontext():
+            self._index_pages(check)
+
+    def _index_pages(self, check):
+        from admission import attach, current_content
+        from knowledge_units import index_note
+        # Idle passes commit one bounded page at a time. A cancelled page keeps
+        # its pending markers and never exposes half-built links or FTS rows.
+        while True:
+            if check:
+                check()
+            with self.transaction() if check else nullcontext():
+                limit = 16 if check else 128
+                pending = [r[0] for r in self.db.execute('SELECT path FROM memory_catalog_index_pending LIMIT ?', (limit,))]
                 if not pending:
                     break
                 placeholders = ','.join('?' for _ in pending)
@@ -363,6 +385,8 @@ class NoteCatalog:
                 self.db.executemany('DELETE FROM memory_catalog_links WHERE path=?', [(p,) for p in pending])
                 links, documents = [], []
                 for note in attach(self.db, notes):
+                    if check:
+                        check()
                     path = note['path']
                     index_note(self.db, note, versions[path])
                     body, projection = note['content'], current_content(note)
@@ -374,9 +398,13 @@ class NoteCatalog:
                     original = ' '.join(self.tokenizer(title + body))
                     current = original if projection == body else ' '.join(self.tokenizer(title + projection))
                     documents.append((identities[path], path, original, current))
+                if check:
+                    check()
                 self.db.executemany('INSERT OR IGNORE INTO memory_catalog_links VALUES(?,?,?)', links)
                 self.db.executemany('INSERT INTO memory_catalog_fts(rowid,path,original,current) VALUES(?,?,?,?)', documents)
                 self.db.executemany('DELETE FROM memory_catalog_index_pending WHERE path=?', [(p,) for p in pending])
+                if check:
+                    check()
 
     def adjacency(self, notes, *, history=False):
         """Resolve persisted source edges only inside the eligible query corpus.
@@ -421,11 +449,28 @@ class NoteCatalog:
           WHERE {column} MATCH ? AND path IN (SELECT value FROM json_each(?))
           ORDER BY score DESC,path DESC''', (expression, json.dumps(paths, ensure_ascii=False)))]
 
-    def _next_change(self, now):
+    def note_pages(self, check):
+        check()
+        cursor = self.db.execute('SELECT note FROM memory_catalog_notes ORDER BY path')
+        while True:
+            check()
+            rows = cursor.fetchmany(32)
+            if not rows:
+                return
+            page = []
+            for row in rows:
+                check()
+                page.append(json.loads(row[0]))
+            yield page
+
+    def _next_change(self, now, *, check=None):
         from admission import attach
         from knowledge_lifecycle import instant, recorded_at, temporal
-        candidates = []
-        for note in attach(self.db, self.notes()):
+        pages = self.note_pages(check) if check else (self.notes(),)
+        earliest = None
+        for note in (note for page in pages for note in attach(self.db, page)):
+            if check:
+                check()
             entries = [{**note['meta'], **note.get('_effective_meta', {})}]
             payload = note['meta'].get('memory_payload', {})
             if isinstance(payload, dict) and isinstance(payload.get('claims'), list):
@@ -436,13 +481,13 @@ class NoteCatalog:
                 for value in values:
                     try:
                         when = instant(value)
-                        if when and when > now:
-                            candidates.append(when)
+                        if when and when > now and (earliest is None or when < earliest):
+                            earliest = when
                     except (TypeError, ValueError, OverflowError):
                         pass
-        return min(candidates).isoformat() if candidates else None
+        return earliest.isoformat() if earliest else None
 
-    def revision(self):
+    def revision(self, *, check=None):
         """Constant-size identity; ordinary warm reads only fetch one SQLite row."""
         now = utcnow()
         state = self.db.execute('SELECT * FROM memory_catalog_state').fetchone()
@@ -456,6 +501,6 @@ class NoteCatalog:
                 if due:
                     self.db.execute('UPDATE memory_catalog_state SET revision=revision+1,time_dirty=1')
                 if due or state['time_dirty']:
-                    self.db.execute('UPDATE memory_catalog_state SET next_change=?,time_dirty=0', (self._next_change(now),))
+                    self.db.execute('UPDATE memory_catalog_state SET next_change=?,time_dirty=0', (self._next_change(now, check=check),))
             state = self.db.execute('SELECT * FROM memory_catalog_state').fetchone()
         return state['namespace'] + ':' + str(state['revision'])

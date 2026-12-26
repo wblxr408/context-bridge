@@ -114,6 +114,8 @@ def resume_schedule(previous):
 def install():
     # Validate both launch contracts before stopping the listener or changing
     # any configuration. Preserve unsupported user options for explicit review.
+    from runtime_deployment import release_info
+    release=release_info(ROOT, SERVICE, validate=True)
     bridge=USER/'.codex/bin/basic-memory-mcp-bridge.py'
     codex=patch_toml((USER/'.codex/config.toml').read_text(encoding='utf-8-sig'),PYTHON,bridge)
     claude=patch_claude(json.loads((USER/'.claude.json').read_text(encoding='utf-8-sig')),PYTHON,bridge)
@@ -178,7 +180,8 @@ def install():
         if result.returncode:raise RuntimeError('Native multilingual index migration failed; deployment stays stopped for review')
         ownership.close()
         resume_schedule(previous)
-        result={'status':'installed','backup':str(backup.folder),'task_previous_state':previous,'remaining':'Reconnect the existing Codex/Claude MCP connection, then run the frozen functional evaluations.'}
+        result={'status':'installed','backup':str(backup.folder),'task_previous_state':previous,
+                'release':release,'remaining':'Reconnect the existing Codex/Claude MCP connection, then run the frozen functional evaluations.'}
         (ROOT/'installation-result.json').write_text(json.dumps(result,ensure_ascii=False,indent=2),encoding='utf-8')
         return result
     except Exception:
