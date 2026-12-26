@@ -25,11 +25,15 @@ def patch_toml(raw,python,bridge=None):
     target=str(bridge or Path.home()/'.codex/bin/basic-memory-mcp-bridge.py')
     if current==['mcp'] or current==[target]:
         arguments=[target]
+    elif (isinstance(current,list) and len(current) in (2,3) and
+          current[0]=='-u' and isinstance(current[1],str) and Path(current[1])==Path(target)
+          and current[2:] in ([],['--bind-project-cwd'])):
+        arguments=current
     elif bridge is None and (not current or current==['bridge.py']):
         # Legacy library callers may only be changing an existing interpreter.
         arguments=current
     else:
-        raise ValueError('Unsupported Codex basic-memory args; expected mcp or the installed bridge without extra options')
+        raise ValueError('Unsupported Codex basic-memory args; expected mcp or the installed bridge')
     lines=raw.splitlines();out=[];table='';command=False;hooks=False;has_feature_table=False
     pending=None
     for line in lines:

@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import socketserver
+import subprocess
 import sys
 import tempfile
 import threading
@@ -18,6 +19,38 @@ from test_mcp_e2e import StdioClient, value
 
 
 class ExistingOwnerEntry(unittest.TestCase):
+    def test_codex_launcher_binds_real_cwd_without_inheriting_pwd(self):
+        from session_scope import canonicalize_scope
+        class Handler(socketserver.BaseRequestHandler):
+            def handle(self):
+                request = receive(self.request, MAX_REQUEST)
+                send(self.request, dict(jsonrpc='2.0', id=1, result=request['session']), MAX_RESPONSE)
+
+        with tempfile.TemporaryDirectory(prefix='workspace ') as root, \
+                socketserver.TCPServer(('127.0.0.1', 0), Handler) as owner:
+            endpoint = {'port': owner.server_address[1], 'token': 'fixture'}
+            (Path(root)/'resource-endpoint.json').write_text(json.dumps(endpoint), encoding='utf-8')
+            env = dict(os.environ, ENGINEERING_MEMORY_HOME=root, PWD='D:/unrelated', PYTHONPATH=str(ROOT/'app'))
+            env.pop('BRIDGE_SESSION_SCOPE', None)
+            env.pop('BRIDGE_BIND_PWD', None)
+            request = json.dumps({'jsonrpc':'2.0', 'id':1, 'method':'initialize', 'params':{}})+'\n'
+            thread = threading.Thread(target=owner.serve_forever, daemon=True)
+            thread.start()
+            try:
+                def start(cwd, *args):
+                    out = subprocess.check_output([sys.executable, str(ROOT/'basic-memory-mcp-bridge.py'), *args],
+                        cwd=cwd, env=env, input=request.encode(), timeout=30)
+                    return json.loads(out)['result']['scope']
+                self.assertEqual(start(root, '--bind-project-cwd'), canonicalize_scope(Path(root).resolve().as_posix()))
+                self.assertIsNone(start(root))
+                self.assertIsNone(start(Path.home(), '--bind-project-cwd'))
+                self.assertIsNone(start(Path(root).anchor, '--bind-project-cwd'))
+                self.assertEqual(start(root, '--bind-project-cwd', '--session-scope', 'D:/fixed'), 'd:/fixed')
+                self.assertEqual(start(root, '--session-scope=D:/fixed', '--bind-project-cwd'), 'd:/fixed')
+            finally:
+                owner.shutdown()
+                thread.join()
+
     def test_public_entry_returns_cited_recall_from_the_existing_owner(self):
         with tempfile.TemporaryDirectory() as temporary:
             home = Path(temporary);vault = home / 'vault';vault.mkdir()
@@ -29,11 +62,13 @@ class ExistingOwnerEntry(unittest.TestCase):
             source.write_text(markdown({'scope': 'D:/refund', 'permalink': 'main/refund'},
                                        'ORBIT requires one business effect.'), encoding='utf-8')
             admit_note(memory, source)
-            adapter = Adapter(memory, config, home)
             class Handler(socketserver.BaseRequestHandler):
                 def handle(self):
                     request = receive(self.request, MAX_REQUEST)
                     if request['token'] != 'isolated-owner':return
+                    session = request['session']
+                    adapter = Adapter(memory, config, home, session_scope=session['scope'],
+                                      session_id=session['session_id'])
                     send(self.request, adapter.request(request['message']), MAX_RESPONSE)
             server = socketserver.TCPServer(('127.0.0.1', 0), Handler)
             thread = threading.Thread(target=server.serve_forever, daemon=True);thread.start()
@@ -41,7 +76,8 @@ class ExistingOwnerEntry(unittest.TestCase):
                 'port': server.server_address[1], 'token': 'isolated-owner'}), encoding='utf-8')
             environment = {**os.environ, 'ENGINEERING_MEMORY_HOME': str(home),
                            'PYTHONPATH': str(ROOT / 'app'), 'PYTHONUTF8': '1'}
-            client = StdioClient([sys.executable, str(ROOT / 'basic-memory-mcp-bridge.py')], environment, home / 'stderr.log')
+            client = StdioClient([sys.executable, str(ROOT / 'basic-memory-mcp-bridge.py'),
+                                  '--session-scope', 'D:/refund'], environment, home / 'stderr.log')
             try:
                 try:
                     response = client.receive(client.send('tools/call', {'name': 'memory_recall',

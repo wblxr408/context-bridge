@@ -10,6 +10,15 @@ ROOT=Path(__file__).resolve().parents[1];sys.path.insert(0,str(ROOT))
 from deployment import patch_toml,patch_service,patch_basic_memory,Backup,restore
 
 class Deployment(unittest.TestCase):
+    def test_codex_keeps_unbuffered_workspace_bound_stdio_across_upgrade(self):
+        bridge = (Path.home()/'.codex/bin/basic-memory-mcp-bridge.py').as_posix()
+        args = ['-u', bridge, '--bind-project-cwd']
+        text = '[mcp_servers.basic-memory]\ncommand="old"\nargs='+json.dumps(args)+'\n'
+        result = tomllib.loads(patch_toml(text, 'new'))
+        self.assertEqual(result['mcp_servers']['basic-memory'], {'command': 'new', 'args': args})
+        with self.assertRaises(ValueError):
+            patch_toml(text.replace('--bind-project-cwd', '--arbitrary'), 'new')
+
     def test_restore_recovers_original_budget_with_an_existing_wal_connection(self):
         with tempfile.TemporaryDirectory(dir=ROOT) as temp:
             root=Path(temp);state=root/'state.sqlite'

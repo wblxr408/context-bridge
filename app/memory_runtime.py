@@ -557,8 +557,13 @@ class MemoryRuntime:
             revision = stamp
         if force or revision != getattr(self, '_scope_aliases_rev', None):
             rows = self.db.execute('SELECT alias,identity FROM admission_scope_aliases ORDER BY length(alias) DESC')
+            # Remote repository URLs are evidence, not workspace paths. Several
+            # unrelated URLs collapse to 'unknown'. Never turn that sentinel
+            # (or the reserved global scope) into a project-wide alias.
             self._scope_aliases = tuple((key, key+'/', identity)
-                                        for key, identity in ((scope_key(a), i) for a,i in rows))
+                                        for key, identity in ((scope_key(a), i) for a,i in rows)
+                                        if key not in {'unknown', 'global'}
+                                        and scope_key(identity) not in {'unknown', 'global'})
             self._scope_aliases_rev = revision
         self._scope_aliases_stamp = stamp
 

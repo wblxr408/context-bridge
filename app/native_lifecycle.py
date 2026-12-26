@@ -1197,6 +1197,11 @@ class NativeLifecycle:
                     is_main = self.main_project(bank) or (project is not None and self.main_project(project))
                 else:
                     is_main = row_identity.casefold().startswith(tuple(alias + '/' for alias in self.main_banks))
+                # The session's main-vault records cannot authorize a different
+                # bank, even when its path and permalink happen to match.
+                if not is_main and state['effective_scope'] is not None:
+                    state['scope_filtered'] += 1
+                    continue
                 source = self.lookup(state['records'], row) if is_main else None
                 if is_main:
                     if source is None:

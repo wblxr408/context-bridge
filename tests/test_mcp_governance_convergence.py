@@ -27,7 +27,7 @@ class McpGovernanceConvergence(unittest.TestCase):
         self.memory = MemoryRuntime(self.vault, self.root / 'state.sqlite', use_models=False, catalog_events=True)
         self.addCleanup(self.memory.close)
         self.config = {'vault': str(self.vault), 'memory_models': False, 'model_cache': str(self.root / 'models')}
-        self.adapter = Adapter(self.memory, self.config, self.root)
+        self.adapter = Adapter(self.memory, self.config, self.root, session_scope='D:/refund')
         self.sent = []
         self.adapter.send_native = self.sent.append
 
@@ -59,6 +59,21 @@ class McpGovernanceConvergence(unittest.TestCase):
         self.source('foreign', 'ORBIT foreign refund policy.', scope='D:/other')
         found = self.runtime('recall', 'ORBIT', scope='D:/refund', mode='text')
         self.assertEqual([r['permalink'] for r in found['results']], ['main/local'])
+
+    def test_registered_remote_alias_never_assigns_unscoped_notes_to_a_project(self):
+        self.source('legacy', 'ORBIT unassigned notes.', scope='unknown', approved=False)
+        self.source('explicit', 'ORBIT own notes.', scope='D:/refund')
+        with self.memory.db:
+            self.memory.db.executemany("INSERT INTO admission_scope_aliases VALUES(?,?,?)", [
+                ('https://example.org/one/repo.git', 'project:one', 'repository'),
+                ('https://example.org/two/repo.git', 'project:two', 'repository'),
+                ('D:/refund', 'project:one', 'workspace'),
+            ])
+        scopes = {n['title']: n['scope'] for n in self.memory.notes()}
+        self.assertEqual(scopes, {'legacy': 'unknown', 'explicit': 'project:one'})
+        self.assertEqual(self.memory.resolve_scope('D:/refund/lib'), 'project:one')
+        self.assertNotIn(self.memory.resolve_scope('https://other.example/repo'), ['project:one', 'project:two'])
+        self.assertEqual(self.memory.resolve_scope('global'), 'global')
 
     def test_shared_revision_and_source_binding_reject_an_unannounced_replacement(self):
         path = self.source('local', 'ORBIT approved refund policy.')
@@ -151,9 +166,29 @@ class McpGovernanceConvergence(unittest.TestCase):
         original = {'file_path': 'local.md', 'permalink': 'other/local', 'content': 'Other project historical text.'}
         self.assertEqual(self.response(**original)['result']['structuredContent']['result'], original)
 
+    def test_workspace_search_does_not_trust_a_foreign_bank_with_a_main_permalink(self):
+        self.source('local', 'ORBIT main policy.')
+        for history in (False, True):
+            self.request(query='ORBIT', all_projects=True, include_history=history)
+            foreign = {'file_path': 'local.md', 'permalink': 'main/local', 'project_name': 'other',
+                       'content': 'ORBIT private to the other bank.'}
+            local = {'file_path': 'local.md', 'permalink': 'main/local', 'project_name': 'main',
+                     'content': 'ORBIT main policy.'}
+            result = self.response(results=[foreign, local], has_more=False)
+            data = result['result']['structuredContent']['result']
+            self.assertEqual([r['content'] for r in data['results']], ['ORBIT main policy.'])
+            self.assertEqual(data['total'], 1)
+            self.assertEqual(data['scope_filtered'], 1)
+
+    def unscoped_admin_search(self):
+        # Only the legacy, explicitly unscoped admin can mix independent banks.
+        self.adapter = Adapter(self.memory, {**self.config, 'allow_unscoped_admin': True}, self.root)
+        self.adapter.send_native = self.sent.append
+        self.request(query='ORBIT', all_projects=True)
+
     def test_mixed_bank_search_keeps_other_bank_text_even_when_its_path_matches_main(self):
         self.source('local', 'ORBIT main policy.')
-        self.request(query='ORBIT', all_projects=True, scope='D:/refund')
+        self.unscoped_admin_search()
         foreign = {'file_path': 'local.md', 'permalink': 'other/local', 'project_name': 'other',
                    'content': 'ORBIT other bank original text.'}
         response = self.response(results=[foreign, {'permalink': 'main/local', 'project_name': 'main'}], has_more=False)
@@ -163,7 +198,7 @@ class McpGovernanceConvergence(unittest.TestCase):
 
     def test_explicit_foreign_bank_cannot_be_overridden_by_a_main_shaped_permalink(self):
         self.source('local', 'ORBIT main policy.')
-        self.request(query='ORBIT', all_projects=True, scope='D:/refund')
+        self.unscoped_admin_search()
         foreign = {'file_path': 'local.md', 'permalink': 'main/local', 'project_name': 'other',
                    'content': 'ORBIT another bank can use the same relative permalink.'}
         rows = self.response(results=[foreign], has_more=False)['result']['structuredContent']['result']['results']
