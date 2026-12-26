@@ -200,7 +200,7 @@ class BridgeReceiptVerifierE1Tests(unittest.TestCase):
                     "revision": 1,
                     "result": "aligned",
                     "interpretation": "Do not push directly to main branch.",
-                    "next_action": "Avoid direct pushes to main and open a PR.",
+                    "next_action": "Avoid direct pushes to main.",
                 },
             ],
         }
@@ -210,15 +210,19 @@ class BridgeReceiptVerifierE1Tests(unittest.TestCase):
         stub.calls.clear()
         self.memory._nli_cache.clear(clear_sqlite=True)
 
-        first = verify_bridge_receipt(bundle, "implementation", receipt_path, "demo-e1/rev-1", predictor=predictor)
+        first = verify_bridge_receipt(
+            bundle, "implementation", receipt_path, "demo-e1/rev-1", predictor=predictor, allow_auto_activate=True
+        )
         self.assertEqual(first["status"], "machine_verified")
         self.assertTrue(first["auto_activate_allowed"])
         first_infer_calls = len(stub.calls)
         self.assertGreater(first_infer_calls, 0)
 
-        # Second identical verification: ZERO new NLI inference calls (100% cache hit!)
+        # Reuse the scores for the same receipt, never the caller's activation permission.
         second = verify_bridge_receipt(bundle, "implementation", receipt_path, "demo-e1/rev-1", predictor=predictor)
         self.assertEqual(second["status"], "machine_verified")
+        self.assertFalse(second["auto_activate_allowed"])
+        self.assertFalse(second["verification"]["auto_activate_allowed"])
         self.assertEqual(len(stub.calls), first_infer_calls, "Repeated receipt verification must achieve 100% P4 cache hit")
         self.assertGreater(second["cache_stats"]["hits"], 0)
         self.assertEqual(second["cache_stats"]["misses"], first["cache_stats"]["misses"])
@@ -229,6 +233,17 @@ class BridgeReceiptVerifierE1Tests(unittest.TestCase):
         serialized = str([tuple(r) for r in rows])
         self.assertNotIn("Never push directly to main", serialized)
         self.assertNotIn("禁止修改", serialized)
+
+        # A verified prohibition cannot authorize an additional side effect, even with opt-in.
+        receipt["checks"][1]["next_action"] = "Avoid direct pushes to main and open a PR."
+        extra = verify_bridge_receipt(
+            bundle, "implementation", receipt, "demo-e1/rev-1", predictor=predictor, allow_auto_activate=True
+        )
+        self.assertEqual(extra["status"], "machine_unsupported")
+        self.assertFalse(extra["auto_activate_allowed"])
+        rejected = extra["verification"]["requirements"][1]
+        self.assertEqual(rejected["reason"], "deterministic_guard_unsupported")
+        self.assertIn("unsupported_addition", [guard["kind"] for guard in rejected["guards"]])
 
     def test_criteria_1_to_6_through_bridge_verifier(self):
         from receipt_verifier import make_nli_predictor, verify_bridge_receipt
@@ -326,12 +341,12 @@ class BridgeReceiptVerifierE1Tests(unittest.TestCase):
             d_struct = json.loads(r_struct.stdout)
             self.assertEqual(d_struct["semantic_alignment"], "receiver_attested_not_machine_proven")
 
-            # Machine mode offline on non-contradicted -> machine_unsupported (exit 0, auto_activate_allowed=False)
+            # Unsupported verification must signal failure to shell callers.
             r_off = subprocess.run(
                 [sys.executable, str(script), "receipt", str(bundle), "--scope", "implementation", "--receipt", str(good_receipt), "--snapshot-id", "demo-e1/rev-1", "--verify-mode", "machine", "--offline"],
                 capture_output=True, text=True, encoding="utf-8",
             )
-            self.assertEqual(r_off.returncode, 0, r_off.stderr)
+            self.assertEqual(r_off.returncode, 2, r_off.stderr)
             d_off = json.loads(r_off.stdout)
             self.assertEqual(d_off["status"], "machine_unsupported")
             self.assertFalse(d_off["auto_activate_allowed"])
@@ -341,7 +356,7 @@ class BridgeReceiptVerifierE1Tests(unittest.TestCase):
                 [sys.executable, str(script), "receipt", str(bundle), "--scope", "implementation", "--receipt", str(bad_receipt), "--snapshot-id", "demo-e1/rev-1", "--verify-mode", "machine", "--offline"],
                 capture_output=True, text=True, encoding="utf-8",
             )
-            self.assertNotEqual(r_bad.returncode, 0)
+            self.assertEqual(r_bad.returncode, 1, r_bad.stderr)
             d_bad = json.loads(r_bad.stdout)
             self.assertEqual(d_bad["status"], "machine_contradicted")
 
@@ -354,7 +369,7 @@ class BridgeReceiptVerifierE1Tests(unittest.TestCase):
             ],
             capture_output=True, text=True, encoding="utf-8",
         )
-        self.assertNotEqual(r_mcli.returncode, 0)
+        self.assertEqual(r_mcli.returncode, 1, r_mcli.stderr)
         self.assertEqual(json.loads(r_mcli.stdout)["status"], "machine_contradicted")
 
     def test_mcp_proxy_engineering_runtime_verify_receipt_rpc(self):
@@ -401,7 +416,8 @@ class BridgeReceiptVerifierE1Tests(unittest.TestCase):
             })
             res_ok = reply_ok["result"]["structuredContent"]["result"]
             self.assertEqual(res_ok["status"], "machine_verified")
-            self.assertTrue(res_ok["auto_activate_allowed"])
+            self.assertFalse(res_ok["auto_activate_allowed"])
+            self.assertFalse(res_ok["verification"]["auto_activate_allowed"])
 
             reply_bad = adapter.request({
                 "jsonrpc": "2.0",

@@ -121,21 +121,37 @@ class OtariWorkbenchBatch5UITests(unittest.TestCase):
             receipt_predictor=self.predictor,
         )
 
-    def _bootstrap_browser(self, client: TestClient) -> str:
-        resp = client.get("/")
-        self.assertEqual(resp.status_code, 200)
-        html = resp.text
-        # Raw workbench auth token MUST NEVER leak into HTML or /api/settings!
-        self.assertNotIn(self.app.state.workbench_token, html)
-        self.assertNotIn(self.app.state.workbench_token, client.get("/api/settings").text)
-        self.assertNotIn(self.app.state.csrf_token, client.get("/api/settings").text)
-        set_cookie = resp.headers.get("set-cookie", "")
+    def _bootstrap_browser(self, client: TestClient) -> dict[str, str]:
+        state = client.app.state
+        origin = "http://localhost"
+        public = client.get("/")
+        self.assertEqual(public.status_code, 200)
+        self.assertNotIn("cb_wb_session=", public.headers.get("set-cookie", ""))
+        self.assertNotIn(state.workbench_token, public.text)
+        self.assertNotIn(state.csrf_token, public.text)
+        self.assertEqual(client.get("/api/settings").status_code, 401)
+
+        login = client.post("/api/session", headers={"X-Workbench-Auth": state.workbench_token, "Origin": origin})
+        self.assertEqual(login.status_code, 200)
+        self.assertTrue(login.json()["authenticated"])
+        set_cookie = login.headers.get("set-cookie", "")
         self.assertIn("cb_wb_session=", set_cookie)
         self.assertIn("httponly", set_cookie.lower())
         self.assertIn("samesite=strict", set_cookie.lower())
+
+        resp = client.get("/")
+        self.assertEqual(resp.status_code, 200)
+        html = resp.text
+        self.assertNotIn(state.workbench_token, html)
         match = re.search(r'<meta\s+name="bridge-csrf-token"\s+content="([^"]+)"', html)
         self.assertIsNotNone(match, "Missing CSRF meta tag in rendered / HTML")
-        return match.group(1)
+        self.assertEqual(match.group(1), login.json()["csrf_token"])
+        headers = {"X-Workbench-CSRF": match.group(1), "Origin": origin}
+        settings = client.get("/api/settings", headers=headers)
+        self.assertEqual(settings.status_code, 200)
+        self.assertNotIn(state.workbench_token, settings.text)
+        self.assertNotIn(state.csrf_token, settings.text)
+        return headers
 
     def test_assets_preserve_existing_ids_add_new_panels_and_forbid_innerhtml(self):
         with TestClient(self.app, base_url="http://localhost") as client:
@@ -182,8 +198,7 @@ class OtariWorkbenchBatch5UITests(unittest.TestCase):
 
     def test_browser_ui_session_m4_grant_lifecycle_and_security_rejections(self):
         with TestClient(self.app, base_url="http://localhost") as client:
-            csrf = self._bootstrap_browser(client)
-            ui_headers = {"X-Workbench-CSRF": csrf, "Origin": "http://localhost"}
+            ui_headers = self._bootstrap_browser(client)
 
             # Cookie WITHOUT CSRF header MUST be rejected on both GET and POST!
             self.assertEqual(client.get("/api/scope-grants").status_code, 403)
@@ -203,8 +218,12 @@ class OtariWorkbenchBatch5UITests(unittest.TestCase):
                 401,
             )
 
-            # Agent / MCP / cross-origin / cross-site headers rejected even with valid cookie + CSRF!
             grant_body = {"target_scope": "d:/other", "grant_mode": "once", "ttl_seconds": 600, "reason": "Audit check"}
+            self.assertEqual(client.post("/api/scope-grants", json=grant_body, headers=ui_headers).status_code, 400)
+            binding = {"session_id": "s-ui", "bound_scope": "d:/sandbox"}
+            grant_body.update(binding)
+
+            # Agent / MCP / cross-origin / cross-site headers rejected even with valid cookie + CSRF!
             self.assertEqual(
                 client.post("/api/scope-grants", json=grant_body, headers={**ui_headers, "MCP-Protocol-Version": "2025-11-25"}).status_code,
                 403,
@@ -228,12 +247,18 @@ class OtariWorkbenchBatch5UITests(unittest.TestCase):
             gid = created.json()["grant_id"]
             self.assertEqual(created.json()["grant_mode"], "once")
             self.assertEqual(created.json()["uses_remaining"], 1)
+            self.assertEqual(created.json()["principal_id"], "workbench:user")
+            self.assertEqual(created.json()["session_id"], binding["session_id"])
+            self.assertEqual(created.json()["bound_scope"], binding["bound_scope"])
 
             listed = client.get("/api/scope-grants?active_only=true", headers=ui_headers)
             self.assertEqual(listed.status_code, 200)
             self.assertEqual([g["grant_id"] for g in listed.json()["grants"]], [gid])
 
-            gate = SessionScopeGate(self.memory, session_scope="d:/sandbox", session_id="s-ui", clock=self.clock)
+            gate = SessionScopeGate(
+                self.memory, session_scope="d:/sandbox", session_id="s-ui", clock=self.clock,
+                principal_id=created.json()["principal_id"], strict_binding=True,
+            )
             self.assertTrue(gate.evaluate_query("bm_search", "d:/other").allowed)
             second = gate.evaluate_query("bm_search", "d:/other")
             self.assertFalse(second.allowed)
@@ -248,13 +273,13 @@ class OtariWorkbenchBatch5UITests(unittest.TestCase):
             # Issue `multi` grant, inspect governance-status, then revoke via DELETE!
             multi = client.post(
                 "/api/scope-grants",
-                json={"target_scope": "d:/shared", "grant_mode": "multi", "ttl_seconds": 1800, "reason": "Compare specs"},
+                json={**binding, "target_scope": "d:/shared", "grant_mode": "multi", "ttl_seconds": 1800, "reason": "Compare specs"},
                 headers=ui_headers,
             )
             self.assertEqual(multi.status_code, 201)
             mid = multi.json()["grant_id"]
 
-            status = client.get("/api/governance-status")
+            status = client.get("/api/governance-status", headers=ui_headers)
             self.assertEqual(status.status_code, 200)
             sdata = status.json()
             self.assertEqual(sdata["active_grants_count"], 1)
@@ -270,7 +295,7 @@ class OtariWorkbenchBatch5UITests(unittest.TestCase):
             revoked = client.delete(f"/api/scope-grants/{mid}", headers=ui_headers)
             self.assertEqual(revoked.status_code, 200)
             self.assertTrue(revoked.json()["revoked"])
-            self.assertEqual(client.get("/api/governance-status").json()["active_grants_count"], 0)
+            self.assertEqual(client.get("/api/governance-status", headers=ui_headers).json()["active_grants_count"], 0)
 
     def test_governance_status_preserves_unknown_as_null_never_coerced_to_zero(self):
         # Drop nli_memo_cache table in isolated DB -> must report null, not 0!
@@ -278,7 +303,8 @@ class OtariWorkbenchBatch5UITests(unittest.TestCase):
             self.memory.db.execute("DROP TABLE IF EXISTS nli_memo_cache")
             self.memory.db.commit()
         with TestClient(self.app, base_url="http://localhost") as client:
-            data = client.get("/api/governance-status").json()
+            ui_headers = self._bootstrap_browser(client)
+            data = client.get("/api/governance-status", headers=ui_headers).json()
             self.assertIsNone(data["nli_memo_cache_entries"])
 
         # Workflow without SQLite DB -> all DB-backed counts must be null!
@@ -287,7 +313,8 @@ class OtariWorkbenchBatch5UITests(unittest.TestCase):
             memory=SimpleNamespace(lock=threading.RLock()),
         )
         with TestClient(create_app(fake_flow), base_url="http://localhost") as client2:
-            data2 = client2.get("/api/governance-status").json()
+            ui_headers = self._bootstrap_browser(client2)
+            data2 = client2.get("/api/governance-status", headers=ui_headers).json()
             self.assertIsNone(data2["active_grants_count"])
             self.assertIsNone(data2["recent_audit_denied_count"])
             self.assertIsNone(data2["nli_memo_cache_entries"])
@@ -304,12 +331,12 @@ class OtariWorkbenchBatch5UITests(unittest.TestCase):
                 client.post("/api/verify-receipt", json={"requirements": ledger_num, "receipt": receipt_bad_num}).status_code,
                 401,
             )
-            csrf = self._bootstrap_browser(client)
-            ui_headers = {"X-Workbench-CSRF": csrf, "Origin": "http://localhost"}
+            ui_headers = self._bootstrap_browser(client)
 
             # Missing CSRF -> 403; Agent caller -> 403
             self.assertEqual(
-                client.post("/api/verify-receipt", json={"requirements": ledger_num, "receipt": receipt_bad_num}).status_code,
+                client.post("/api/verify-receipt", json={"requirements": ledger_num, "receipt": receipt_bad_num},
+                            headers={"Origin": "http://localhost"}).status_code,
                 403,
             )
             self.assertEqual(
@@ -355,9 +382,10 @@ class OtariWorkbenchBatch5UITests(unittest.TestCase):
             ndata = nli_res.json()
             self.assertFalse(ndata["offline"])
             self.assertEqual(ndata["status"], "machine_verified")
-            self.assertTrue(ndata["auto_activate_allowed"])
+            self.assertFalse(ndata["auto_activate_allowed"])
+            self.assertFalse(ndata["verification"]["auto_activate_allowed"])
             self.assertEqual(ndata["verification"]["requirements"][0]["verdict"], "verified")
-            self.assertGreater(client.get("/api/governance-status").json()["nli_memo_cache_entries"], 0)
+            self.assertGreater(client.get("/api/governance-status", headers=ui_headers).json()["nli_memo_cache_entries"], 0)
 
     def test_verify_bundle_hmac_endpoint_verifies_valid_and_detects_tamper(self):
         manifest = '{"schema":1,"files":{"START.md":"abc"}}\n'
@@ -380,10 +408,9 @@ class OtariWorkbenchBatch5UITests(unittest.TestCase):
         }
         with TestClient(self.app, base_url="http://localhost") as client:
             self.assertEqual(client.post("/api/verify-bundle-hmac", json=payload).status_code, 401)
-            csrf = self._bootstrap_browser(client)
-            ui_headers = {"X-Workbench-CSRF": csrf, "Origin": "http://localhost"}
+            ui_headers = self._bootstrap_browser(client)
 
-            self.assertEqual(client.post("/api/verify-bundle-hmac", json=payload).status_code, 403)
+            self.assertEqual(client.post("/api/verify-bundle-hmac", json=payload, headers={"Origin": "http://localhost"}).status_code, 403)
             self.assertEqual(
                 client.post("/api/verify-bundle-hmac", json=payload, headers={**ui_headers, "MCP-Protocol-Version": "2025-11-25"}).status_code,
                 403,
@@ -485,37 +512,45 @@ class OrgWebBatch5ScopeUITests(unittest.TestCase):
         self.assertEqual(st_origin, 403)
 
         # Issue default `once` grant as human reviewer
+        binding = {"session_id": "s-org", "bound_scope": "d:/main-repo"}
+        once_data = {"target_scope": "d:/sibling-project", "reason": "核对跨仓依赖接口", "duration_minutes": 15}
+        st_unbound, _ = self._post("scope_grant_issue", once_data, token=self.reviewer_tok)
+        self.assertEqual(st_unbound, 400)
         st_issue, issued = self._post(
             "scope_grant_issue",
-            {"target_scope": "d:/sibling-project", "reason": "核对跨仓依赖接口", "duration_minutes": 15},
+            {**binding, **once_data},
             token=self.reviewer_tok,
         )
         self.assertEqual(st_issue, 200, issued)
         self.assertEqual(issued["grant_mode"], "once")
         self.assertEqual(issued["uses_remaining"], 1)
         self.assertEqual(issued["issued_by"], "org_workbench:研发部/审核甲")
+        self.assertEqual((issued["tenant_id"], issued["principal_id"]), ("研发部", "审核甲"))
+        self.assertEqual(issued["session_id"], binding["session_id"])
+        self.assertEqual(issued["bound_scope"], binding["bound_scope"])
         gid_once = issued["grant_id"]
 
-        # Issue `multi` grant as direct-mode human member
+        # Direct mode also requires a reviewer. Only the owner can list and revoke the grant.
         actors = {a["member"]: a["selection"] for a in self.registry.list_local_actors()}
-        st_multi, multi = self._post(
-            "scope_grant_issue",
-            {"target_scope": "d:/shared-specs", "grant_mode": "multi", "duration_minutes": 45, "reason": "持续跨仓对照"},
-            actor=actors["成员乙"],
-        )
+        multi_data = {**binding, "target_scope": "d:/shared-specs", "grant_mode": "multi",
+                      "duration_minutes": 45, "reason": "持续跨仓对照"}
+        st_member, _ = self._post("scope_grant_issue", multi_data, actor=actors["成员乙"])
+        self.assertEqual(st_member, 403)
+        st_multi, multi = self._post("scope_grant_issue", multi_data, actor=actors["审核甲"])
         self.assertEqual(st_multi, 200, multi)
         self.assertEqual(multi["grant_mode"], "multi")
         self.assertIsNone(multi["uses_remaining"])
-        self.assertEqual(multi["issued_by"], "org_workbench:研发部/成员乙")
+        self.assertEqual(multi["issued_by"], "org_workbench:研发部/审核甲")
         gid_multi = multi["grant_id"]
 
         # Record an audit event in the shared scope DB and verify list returns both grants & audit
         with contextlib.closing(sqlite3.connect(self.scope_db)) as sdb:
             ensure_scope_schema(sdb)
+            audit_context = {**binding, "tenant_id": issued["tenant_id"], "principal_id": issued["principal_id"]}
             record_scope_audit(
                 sdb,
+                **audit_context,
                 tool_name="bm_search",
-                bound_scope="d:/main-repo",
                 requested_scope="d:/sibling-project",
                 decision="allowed_via_grant",
                 grant_id=gid_once,
@@ -525,8 +560,8 @@ class OrgWebBatch5ScopeUITests(unittest.TestCase):
             )
             record_scope_audit(
                 sdb,
+                **audit_context,
                 tool_name="bm_search",
-                bound_scope="d:/main-repo",
                 requested_scope="d:/sibling-project",
                 decision="denied",
                 grant_id=gid_once,
@@ -544,6 +579,13 @@ class OrgWebBatch5ScopeUITests(unittest.TestCase):
         self.assertEqual(listed["denied_count"], 1)
         self.assertEqual(listed["a2abreak_baseline"], "v2.0 (experimental)")
         self.assertEqual({g["grant_id"] for g in listed["grants"]}, {gid_once, gid_multi})
+
+        st_other, other = self._post("scope_grants_list", token=self.member_tok)
+        self.assertEqual(st_other, 200)
+        self.assertEqual(other["grants"], [])
+        self.assertEqual(other["audit"], [])
+        st_forbidden, _ = self._post("scope_grant_revoke", {"grant_id": gid_multi}, token=self.member_tok)
+        self.assertEqual(st_forbidden, 403)
 
         # Revoke `multi` grant
         st_rev, rev = self._post("scope_grant_revoke", {"grant_id": gid_multi}, token=self.reviewer_tok)
@@ -563,7 +605,8 @@ class OrgWebBatch5ScopeUITests(unittest.TestCase):
         lease_tok = self.registry.execute(self.agent_tok, "lease-claim", {"scope": "核心仓", "task": "t-lease"})["token"]
         actors = {a["member"]: a["selection"] for a in self.registry.list_local_actors()}
 
-        issue_data = {"target_scope": "d:/secret-repo", "grant_mode": "multi", "duration_minutes": 60, "reason": "Escalation attempt"}
+        issue_data = {"target_scope": "d:/secret-repo", "grant_mode": "multi", "duration_minutes": 60,
+                      "reason": "Escalation attempt", "session_id": "s-org", "bound_scope": "d:/main-repo"}
         for action, payload in (
             ("scope_grants_list", {}),
             ("scope_grant_issue", issue_data),
@@ -614,7 +657,8 @@ class OrgWebBatch5ScopeUITests(unittest.TestCase):
                 "/api",
                 json.dumps({
                     "action": "scope_grant_issue",
-                    "data": {"target_scope": "d:/other-default", "reason": "Default DB persistence check"},
+                    "data": {"target_scope": "d:/other-default", "reason": "Default DB persistence check",
+                             "session_id": "s-default", "bound_scope": "d:/main-repo"},
                 }),
                 headers,
             )
@@ -622,6 +666,10 @@ class OrgWebBatch5ScopeUITests(unittest.TestCase):
             body = json.loads(resp.read())
             self.assertEqual(resp.status, 200, body)
             self.assertEqual(body["grant_mode"], "once")
+            with contextlib.closing(sqlite3.connect(default_db)) as db:
+                self.assertEqual(db.execute(
+                    "SELECT session_id, bound_scope FROM scope_grants WHERE grant_id = ?", (body["grant_id"],)
+                ).fetchone(), ("s-default", "d:/main-repo"))
         finally:
             conn.close()
 

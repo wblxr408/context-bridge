@@ -71,6 +71,7 @@ class M4WorkbenchScopeGrantsTests(unittest.TestCase):
             "grant_mode": "once",
             "ttl_seconds": 600,
             "session_id": "sess-1",
+            "bound_scope": "d:/sandbox",
             "reason": "Inspect sibling repo config",
         }
         with TestClient(self.app, base_url="http://localhost") as client:
@@ -172,6 +173,7 @@ class M4WorkbenchScopeGrantsTests(unittest.TestCase):
                     "grant_mode": "once",
                     "ttl_seconds": 900,
                     "session_id": "sess-42",
+                    "bound_scope": "d:/sandbox",
                     "reason": "One-time audit inspection",
                 },
                 headers=self.human_headers(),
@@ -182,15 +184,24 @@ class M4WorkbenchScopeGrantsTests(unittest.TestCase):
             self.assertEqual(grant["grant_mode"], "once")
             self.assertEqual(grant["uses_remaining"], 1)
             self.assertEqual(grant["session_id"], "sess-42")
+            self.assertEqual(grant["bound_scope"], "d:/sandbox")
+            self.assertEqual(grant["principal_id"], "workbench:user")
 
             # List grants via GET /api/scope-grants.
             listed = client.get("/api/scope-grants?active_only=true", headers=self.human_headers())
             self.assertEqual(listed.status_code, 200)
             self.assertEqual([g["grant_id"] for g in listed.json()["grants"]], [grant["grant_id"]])
 
+            # A matching workspace and session alone cannot consume another principal's grant.
+            unowned = SessionScopeGate(
+                self.memory, session_scope="d:/sandbox", session_id="sess-42", clock=self.clock
+            )
+            self.assertFalse(unowned.evaluate_query("bm_search", "d:/other-repo").allowed)
+
             # Gate consumes single-use grant once, denies second attempt, and logs both to audit.
             gate = SessionScopeGate(
-                self.memory, session_scope="d:/sandbox", session_id="sess-42", clock=self.clock
+                self.memory, session_scope="d:/sandbox", session_id="sess-42", clock=self.clock,
+                principal_id=grant["principal_id"], strict_binding=True,
             )
             first = gate.evaluate_query("bm_search", "d:/other-repo")
             self.assertTrue(first.allowed)
@@ -213,6 +224,8 @@ class M4WorkbenchScopeGrantsTests(unittest.TestCase):
                     "target_scope": "d:/shared-lib",
                     "grant_mode": "multi",
                     "ttl_seconds": 1800,
+                    "session_id": "sess-42",
+                    "bound_scope": "d:/sandbox",
                     "reason": "Multi-step comparison",
                 },
                 headers=self.human_headers(),
