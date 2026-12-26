@@ -93,8 +93,8 @@ def _imported_revision(package, root):
 
 
 def _interface_errors(package_dir):
-    for name, symbol in (("contextrail.receipt_verify", "verify_structured_receipt"),
-                         ("contextrail.bundle_integrity", "verify_bundle_hmac")):
+    for name, symbol in (("contextrail.receipt_verify", "verify_receipt"),
+                         ("contextrail.bundle_integrity", "verify_bundle")):
         try:
             api = import_module(name)
             if not callable(getattr(api, symbol, None)):

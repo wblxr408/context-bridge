@@ -25,9 +25,9 @@ def make_rail(root, revision, generation=None):
     package.mkdir(parents=True)
     (package / "__init__.py").write_text("", encoding="utf-8")
     (package / "receipt_verify.py").write_text(
-        f"def verify_structured_receipt(receipt): return ({revision!r}, receipt)\n", encoding="utf-8")
+        f"def verify_receipt(receipt): return ({revision!r}, receipt)\n", encoding="utf-8")
     (package / "bundle_integrity.py").write_text(
-        "def verify_bundle_hmac(bundle): return bundle == 'signed'\n", encoding="utf-8")
+        "def verify_bundle(bundle): return bundle == 'signed'\n", encoding="utf-8")
     manifest = {"revision": revision}
     if generation is not None:
         manifest["generation"] = generation
@@ -69,9 +69,9 @@ def test_configure_promotes_existing_release_and_consumes_its_verifier(stack):
     memory = SimpleNamespace()
     signals.configure(memory, stack.config)
     signals.configure(memory, stack.config)
-    from contextrail.receipt_verify import verify_structured_receipt
+    from contextrail.receipt_verify import verify_receipt
 
-    assert verify_structured_receipt("handoff") == (ACTIVE, "handoff")
+    assert verify_receipt("handoff") == (ACTIVE, "handoff")
     assert sys.path[0] == str(stack.active.resolve())
     assert sum(Path(p).resolve() == stack.active for p in sys.path) == 1
     assert memory.knowledge_config == stack.config["knowledge_context"]
@@ -95,8 +95,8 @@ def test_installer_reports_same_release_as_persisted_service_receipt(stack, monk
 
 
 @pytest.mark.parametrize("module, symbol", [
-    ("receipt_verify", "verify_structured_receipt"),
-    ("bundle_integrity", "verify_bundle_hmac"),
+    ("receipt_verify", "verify_receipt"),
+    ("bundle_integrity", "verify_bundle"),
 ])
 def test_broken_release_rejected_before_quiesce(stack, monkeypatch, module, symbol):
     (stack.active / "contextrail" / (module + ".py")).write_text(f"{symbol} = None\n", encoding="utf-8")
@@ -217,7 +217,7 @@ def test_unconfigured_installed_package_uses_its_own_vcs_metadata(stack):
     release = json.loads(Path(result["receipt"]).read_text(encoding="utf-8"))["release"]
     assert release.get("rail_imported_revision") == OLD
     assert release["rail_compatibility_verified"] is False
-    assert "verify_structured_receipt" in release["rail_compatibility_error"]
+    assert "verify_receipt" in release["rail_compatibility_error"]
     assert (stack.home / "app/policy").read_text() == "candidate"
 
 
