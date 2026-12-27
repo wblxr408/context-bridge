@@ -1377,7 +1377,9 @@ class MemoryRuntime:
             keep.add(name+'.md')
             target=self._managed_path('engineering/observations',name+'.md')
             if target.is_file() and parse_note(target,self.vault)['meta'].get('managed_by')!='engineering-memory':raise ConflictError('Observation destination contains a human-authored note')
-            atomic_text(target, markdown(meta,body))
+            rendered=markdown(meta,body)
+            if not target.is_file() or target.read_text(encoding='utf8')!=rendered:
+                atomic_text(target, rendered)
         for path in self._managed_path('engineering/observations','.boundary').parent.glob('*.md'):
             if path.name not in keep and canonical_path(path).is_relative_to(self.vault) and parse_note(path,self.vault)['meta'].get('managed_by')=='engineering-memory':path.unlink()
 

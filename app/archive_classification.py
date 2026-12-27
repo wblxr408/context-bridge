@@ -125,6 +125,60 @@ def _stamp(path):
         return None
 
 
+def _combine(rows, records, reviewed):
+    """Rebuild the reversible display groups. Never trust a note's own merge claims."""
+    from method_equivalence import clause_key
+    eligible=set()
+    for path,(_,note) in records.items():
+        row=rows[path]
+        for field in ('merged_into','merged_display','merge_sources'):
+            row.pop(field,None)
+        if (row.get('memory_scope')=='global' and not row.get('archived')
+                and note['_admission']['decision'] in ('reference','accepted')):
+            eligible.add(path)
+
+    def join(primary, members, summary):
+        rows[primary].update(merged_display=summary,merge_sources=sorted(members-{primary}))
+        for path in members-{primary}:
+            rows[path]['merged_into']=primary
+        eligible.difference_update(members)
+
+    # Complementary conclusions require a local review of the entire group.
+    # An edit or revocation of any member invalidates the synthesis as a unit.
+    for primary,plan in (reviewed.items() if isinstance(reviewed,dict) else ()):
+        if not isinstance(plan,dict):
+            continue
+        versions,summary=plan.get('versions'),plan.get('summary')
+        if (not isinstance(versions,dict) or primary not in versions or len(versions)<2
+                or not set(versions)<=eligible or not isinstance(summary,str)
+                or not summary.strip() or len(summary)>6144 or has_revision_narrative(summary)):
+            continue
+        if all(records[path][1]['_admission']['decision']=='reference' and
+               [rows[path]['catalog_version'],rows[path]['review']]==version
+               for path,version in versions.items()):
+            join(primary,set(versions),summary)
+
+    groups=defaultdict(set)
+    for path in sorted(eligible):
+        note=records[path][1]
+        body=current_content(note).strip()
+        if (not body or len(body)>6144 or body!=rows[path]['display_content'].strip()
+                or canonical_scope(note['scope'])!='global' or has_revision_narrative(body)):
+            continue
+        meta={**note['meta'],**note.get('_effective_meta',{})}
+        if meta.get('type') not in ('preference','procedure','pattern','note','reusable_method'):
+            continue
+        # No matching by title, truncated previews or similar scores. Keep structured
+        # fields, targets, order and even unrecognized qualifiers distinct.
+        fields={k:v for k,v in meta.items() if k not in ('title','date','permalink','updated')}
+        key=(note['_admission']['decision'],json.dumps(fields,sort_keys=True,default=str),clause_key(body))
+        groups[key].add(path)
+    for members in groups.values():
+        if len(members)>1:
+            primary=min(members)
+            join(primary,members,rows[primary]['display_content'])
+
+
 class ArchiveIndex:
     """Use the listener's catalog delta, never scan workspaces or reinterpret Markdown as authority."""
     def __init__(self, home):
@@ -136,8 +190,10 @@ class ArchiveIndex:
         path=self.path
         stamp=_stamp(path)
         with memory.lock:
+            folder=memory.vault/'engineering'/'observations'
+            directory_stamp=_stamp(folder)
             revision=memory.db.execute('SELECT revision FROM memory_catalog_state WHERE singleton=1').fetchone()[0]
-            if not reconcile and self.seen==(revision,stamp):
+            if not reconcile and self.seen==(revision,stamp,directory_stamp):
                 return
             if stamp and (stamp[2]>_LIMIT or path.resolve().parent!=path.parent.resolve()):
                 raise ValueError('Unsafe archive index')
@@ -152,6 +208,9 @@ class ArchiveIndex:
                 roots={canonical_scope(k):_identity(v) for k,v in
                        memory.db.execute('SELECT alias,identity FROM admission_scope_aliases') if _identity(v)}
                 rows=self._render(memory, data['entries'], records, roots)
+                _combine(rows,records,data.get('reviewed_merges'))
+                if directory_stamp is not None and folder.resolve()==folder:
+                    self._observations(memory,folder,rows)
         if rows!=data['entries']:
             raw=json.dumps(dict(data,entries=rows),ensure_ascii=False,separators=(',',':')).encode('utf8')
             if len(raw)>_LIMIT:
@@ -166,7 +225,44 @@ class ArchiveIndex:
             finally:
                 temporary.unlink(missing_ok=True)
         self.records=records
-        self.seen=(revision,stamp)
+        self.seen=(revision,stamp,directory_stamp)
+
+    def _observations(self,memory,folder,rows):
+        # These derived notes are intentionally outside recall's source
+        # catalog. Reuse the publisher's exact projection for changed cards.
+        from observation_projection import document
+        from memory_runtime import parse_note
+        expected=None
+        found=set()
+        for file in folder.glob('*.md'):
+            if not re.fullmatch('[0-9a-f]{32}[.]md',file.name) or file.resolve()!=file:
+                continue
+            key=file.relative_to(memory.vault).as_posix()
+            found.add(key)
+            stamp=_stamp(file)
+            old=rows.get(key,{})
+            if not stamp or stamp[1:]==(old.get('mtime_ns'),old.get('size')):
+                continue
+            if expected is None:
+                expected={name:(meta,body) for name,meta,body in map(document,memory.observations())}
+            if file.stem not in expected:
+                continue
+            meta,body=expected[file.stem]
+            note=parse_note(file,memory.vault)
+            if note['meta']!=meta or note['content']!=body or _stamp(file)!=stamp:
+                continue
+            scope,project,label=_identity(meta['scope']) or ('unknown','','')
+            if project and canonical_scope(old.get('project_key'))==project:
+                label=old.get('scope_label') or label
+            value=meta['value']
+            if not value or has_revision_narrative(value):
+                value='正文待核对，可打开原文查看。'
+            rows[key]=dict(memory_scope=scope,project_key=project,scope_label=label,display_content=value[:6144],
+                           mtime_ns=stamp[1],size=stamp[2],managed_observation=True)
+        for key in list(rows):
+            if (key.startswith('engineering/observations/') and
+                    rows[key].get('managed_observation') and key not in found):
+                del rows[key]
 
     def _records(self,memory):
         previous=self.records

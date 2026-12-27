@@ -1,12 +1,12 @@
 """Derived owner-only method index. Never inject another workspace's text."""
 from collections import defaultdict
 from itertools import combinations
-import json
 import sqlite3
 import posixpath
 
 from admission import canonical_scope,current_content
-from knowledge_facts import rule, semantic_value
+from knowledge_facts import rule
+from method_equivalence import method_key, verification_limits
 from knowledge_lifecycle import build_view
 from knowledge_units import qualifications
 
@@ -40,12 +40,10 @@ def _candidate(memory,note):
         return
     # Verifications vary between projects. All applicability, exception,
     # planning and diagnostic clauses must agree. No fuzzy permission matches.
-    normalized={k:[semantic_value(x) for x in values] if k=="action" else values
-                for k,values in method.items() if k!="verify"}
     conditions=qualifications(note)
     if conditions and not _safe(conditions):
         return
-    key=json.dumps([normalized,conditions],ensure_ascii=False,sort_keys=True)
+    key=method_key(method,conditions),verification_limits(method)
     return key,dict(scope=scope,review=review["review_id"],source=note["permalink"],
                     rule=method,conditions=conditions,tests={t.strip().casefold() for t in tests})
 
@@ -125,8 +123,7 @@ def reuse(memory,key,scope):
         _,held,negative,_=signals(memory.db,scope,local)
         reference=group[0]
         def semantics(method):
-            return {k:[semantic_value(x) for x in values] if k=="action" else values
-                    for k,values in method.items() if k!="verify"}
+            return method_key(method,reference["conditions"]),verification_limits(method)
         for n in local:
             if (canonical_scope(memory.resolve_scope(scope))!=canonical_scope(n["scope"])
                     or n["path"] in held or n["path"] in negative or n["meta"].get("memory_event")

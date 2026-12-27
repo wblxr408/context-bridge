@@ -2,14 +2,17 @@
 from collections import defaultdict
 from hashlib import sha256
 import json
+from pathlib import Path
 import re
 
 import admission
 from checkpoint_lifecycle import safe_path
 from knowledge_dedup import invalidate_dependents
-from knowledge_facts import ROLES
+from knowledge_facts import ROLES, LABEL, rule as read_rule
 from knowledge_transfer import independent_evidence, reviewed_methods
+from knowledge_units import qualifications
 from memory_runtime import markdown, parse_note
+from method_equivalence import clause_key, method_key
 from project_lifecycle import COLD, _PRIVATE, _scopes, project_status
 
 
@@ -33,8 +36,66 @@ def _publishable(item, names):
                         for name in names))
 
 
-def _desired(memory, notes, closed):
-    """Only identical reviewed clauses survive. Different verifications stay private."""
+def _archive_entries(memory):
+    """Read the viewer's classifications as review triggers, never as permissions."""
+    try:
+        path = safe_path(memory.state.parent, "archive-classification.json")
+        if path.stat().st_size > 16 * 1024 * 1024:
+            return {}
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        if (not isinstance(data, dict) or type(data.get("version")) is not int or data["version"] != 1
+                or not isinstance(data.get("vault"), str) or Path(data["vault"]) != memory.vault
+                or not isinstance(data.get("entries"), dict)):
+            return {}
+    except (OSError, ValueError, RecursionError):
+        return {}
+    return {k: v for k, v in data["entries"].items()
+            if isinstance(v, dict) and v.get("archived") is True and v.get("memory_scope") == "project"
+            and v.get("archive_kind") in (None, "stage", "snapshot", "project")}
+
+
+def _matches_archive(memory, note, entry, item):
+    if not entry:
+        return False
+    raw = entry.get("project_key")
+    if not isinstance(raw, str) or ".." in raw.replace("\\", "/").split("/"):
+        return False
+    if admission.canonical_scope(memory.resolve_scope(raw)) != item["scope"]:
+        return False
+    if "review" in entry and (type(entry["review"]) is not int or entry["review"] != item["review"]):
+        return False
+    if "catalog_version" in entry and entry["catalog_version"] != memory.catalog.source_version(note["path"]):
+        return False
+    try:
+        stamp = safe_path(memory.vault, note["path"]).stat()
+    except (OSError, ValueError):
+        return False
+    return (type(entry.get("mtime_ns")) is int and entry["mtime_ns"] == stamp.st_mtime_ns
+            and type(entry.get("size")) is int and entry["size"] == stamp.st_size)
+
+
+def _covered(note, item, key):
+    """A curated lesson already covering this whole rule wins over another generated copy."""
+    if qualifications(note) != item["conditions"]:
+        return False
+    body = admission.current_content(note)
+    parsed = read_rule(body, note=note)
+    if parsed and parsed.get("when") and parsed.get("action"):
+        return method_key(parsed, item["conditions"]) == key
+    fragments = [LABEL.sub("", t.strip()) for t in re.split(r"\n|(?<=。)|(?<=\.)\s+", body) if t.strip()]
+    # The owner may keep antecedent and consequence on one line.
+    parts = []
+    for text in fragments:
+        parts.extend(re.split(r"(?<=[时前后])[，,]\s*", text, maxsplit=1))
+    parts = [clause_key(part) for part in parts if part]
+    terms = [clause_key(v) for role, values in item["rule"].items() if role != "verify" for v in values]
+    return any(parts[i:i+len(terms)] == terms for i in range(len(parts)))
+
+
+def _desired(memory, notes, closed, archived, result):
+    """Require a reviewed archive source or a closed project in each independent pair."""
+    if not closed and not any(n["path"] in archived for n in notes):
+        return {}
     # A source can change before the existing listener receives the event.
     # Recheck only paths involved in verified procedures, never rescan the vault.
     if memory._catalog_events:
@@ -44,22 +105,28 @@ def _desired(memory, notes, closed):
             notes = memory._source_view(reviewed_only=True)
     by_path = {n["path"]: n for n in notes}
     originals = [json.loads(row[0]) for row in memory.db.execute(
-        "SELECT note FROM memory_catalog_notes WHERE path GLOB ?", (FOLDER + "*.md",)
+        """SELECT note FROM memory_catalog_notes WHERE path GLOB ? OR path IN (
+             SELECT path FROM admission_reviews WHERE scope='global' AND decision IN ('accepted','reference')
+               AND id IN (SELECT max(id) FROM admission_reviews GROUP BY path))""", (FOLDER + "*.md",)
     )]
-    authored = [admission.current_content(n) for n in admission.attach(memory.db, originals)
+    authored = [n for n in admission.attach(memory.db, originals)
                 if n["meta"].get("managed_by") != "engineering-memory"
+                and admission.canonical_scope(n["scope"]) == "global"
                 and n["_admission"]["decision"] in ("reference", "accepted")]
+    known = {n["path"] for n in originals}
     groups = defaultdict(list)
     alternatives = defaultdict(set)
     live = {scope: "active" for scope in closed}
-    for path, _, item in reviewed_methods(memory, notes, project_states=live):
+    for path, (key, limits), item in reviewed_methods(memory, notes, project_states=live):
         note = by_path[path]
-        if _scopes(memory, note) != {item["scope"]}:
+        roots = [note["meta"].get(k) for k in ("cwd", "workspace", "repository")]
+        if (_scopes(memory, note) != {item["scope"]}
+                or any(v and (not isinstance(v, str) or
+                              admission.canonical_scope(memory.resolve_scope(v)) != item["scope"]) for v in roots)):
             continue
-        rule = {k: v for k, v in item["rule"].items() if k != "verify"}
-        context = json.dumps([rule["when"], item["conditions"]], sort_keys=True, ensure_ascii=False)
-        key = json.dumps([rule, item["conditions"]], sort_keys=True, ensure_ascii=False)
-        alternatives[context].add(key)
+        item["archived"] = item["scope"] in closed or _matches_archive(memory, note, archived.get(path), item)
+        context = method_key({"when": item["rule"]["when"]}, item["conditions"])
+        alternatives[context].add((key, limits))
         groups[context, key].append(item)
     desired = {}
     for (context, key), candidates in groups.items():
@@ -67,21 +134,38 @@ def _desired(memory, notes, closed):
             continue
         names = {c["scope"].rsplit("/", 1)[-1].removeprefix("project:") for c in candidates}
         eligible = [c for c in candidates if _publishable(c, names)]
-        support = independent_evidence(eligible, require_scope=closed)
+        anchors = {c["scope"] for c in eligible if c["archived"]}
+        if not anchors:
+            continue
+        result["local_candidates"] += len(anchors)
+        # An earlier, active copy in the same project must not displace an archived proof.
+        eligible = [c for c in eligible if c["archived"] or c["scope"] not in anchors]
+        support = independent_evidence(eligible, require_scope=anchors)
         if not support:
             continue
         relative = FOLDER + "方法-" + sha256(key.encode()).hexdigest()[:24] + ".md"
+        # Keep a published identity when upgrading the former literal-only grouping.
+        for c in eligible:
+            raw = {k: v for k, v in c["rule"].items() if k != "verify"}
+            old = json.dumps([raw, c["conditions"]], sort_keys=True, ensure_ascii=False)
+            legacy = FOLDER + "方法-" + sha256(old.encode()).hexdigest()[:24] + ".md"
+            if relative not in known and legacy in known:
+                relative = legacy
         example = support[0]
         rule = example["rule"]
-        terms = [text for role, values in rule.items() if role != "verify" for text in values]
-        if any(all(text in original for text in terms) for original in authored):
+        if any(_covered(note, example, key) for note in authored):
             continue
         body = []
         for role in ("when", "plan", "diagnose", "action", "avoid"):
             body.extend("- [" + ROLES[role][0] + "] " + value for value in rule.get(role, []))
         for field, value in sorted(example["conditions"].items()):
             body.append("- " + field + " · " + str(value))
-        checks = [v for v in rule["verify"] if all(v in c["rule"]["verify"] for c in support)]
+        common = set.intersection(*({clause_key(v) for v in c["rule"]["verify"]} for c in support))
+        checks = []
+        for check in rule["verify"]:
+            if clause_key(check) in common:
+                checks.append(check)
+                common.remove(clause_key(check))
         for check in checks or ["在目标项目中独立验证适用条件、实际结果和例外。"]:
             body.append("- [验收] " + check)
         meta = dict(type="reusable_method", title=rule["action"][0][:96],
@@ -96,16 +180,19 @@ def reconcile(memory):
     """Keep exactly one non-authoritative card per independently corroborated method."""
     if memory.session_scope is not None:
         raise PermissionError("Owner maintenance only")
-    result = dict(created=[], updated=[], withdrawn=[], blocked=[])
+    result = dict(created=[], updated=[], withdrawn=[], blocked=[], local_candidates=0)
     db = memory.db
+    archived = _archive_entries(memory)
     with memory.lock, memory.catalog.transaction():
         closed = {row["project_id"] for row in project_status(db) if row["state"] in COLD}
-        if not closed and not db.execute(
+        if not closed and not archived and not db.execute(
             "SELECT 1 FROM memory_catalog_notes WHERE path GLOB ? LIMIT 1", (FOLDER + "方法-*.md",)
         ).fetchone():
             return result
         with memory._catalog_read():
-            desired = _desired(memory, memory._source_view(reviewed_only=True), closed) if closed else {}
+            desired = {}
+            if closed or archived:
+                desired = _desired(memory, memory._source_view(reviewed_only=True), closed, archived, result)
             existing = {path for (path,) in db.execute(
                 "SELECT path FROM memory_catalog_notes WHERE path GLOB ?", (FOLDER + "方法-*.md",)
             ) if re.fullmatch(r"方法-[0-9a-f]{24}\.md", path[len(FOLDER):])}

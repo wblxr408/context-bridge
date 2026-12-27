@@ -35,6 +35,26 @@ class ConclusionRecall(unittest.TestCase):
                                     graph_hops=0, scope='D:/lab')
         return [r['excerpt'].strip() for r in result['results']]
 
+    def test_equivalent_current_global_conclusions_recall_once_with_exceptions_preserved(self):
+        def save(name,body):
+            file=self.vault/(name+'.md')
+            file.write_text(markdown(dict(type='preference',title='课件核验',status='accepted',scope='global',
+                                          permalink='main/'+name),body),encoding='utf8')
+            review(self.memory.db,parse_note(file,self.vault),'accepted','global','Reviewed instruction',
+                   {'current_spans':[body],'effective_metadata':{'status':'accepted','type':'preference'}})
+            self.memory.catalog_changed(file)
+        a='导出课件时，核对页码和备注。'
+        b='当导出课件时，检查备注与页码。'
+        c='仅向校内导出课件时，不检查备注与页码。'
+        save('a',a)
+        save('b',b)
+        save('private',c)
+        rows=self.excerpts('课件')
+        self.assertEqual(len([v for v in rows if v in (a,b)]),1,rows)
+        self.assertIn(c,rows)
+        save('b','导出课件时，检查备注和音频。')
+        self.assertEqual(len(self.excerpts('课件')),3)
+
     def test_previous_alias_and_source_are_available_only_to_history(self):
         fact = '参考企业为 NorthstarAI、Cedar。'
         self.reviewed([fact, '- [correction] 用户将原名单中的 ShuttleName 明确澄清为 NorthstarAI。',

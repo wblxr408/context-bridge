@@ -38,6 +38,48 @@ class ArchiveResults(unittest.TestCase):
         self.service.flush_events()
         return json.loads(self.file.read_bytes())['entries'] if self.file.is_file() else {}
 
+    def reference(self,name,body,**meta):
+        p=self.save(name,body,scope=meta.pop('scope','global'),**meta)
+        note=parse_note(p,self.vault)
+        review(self.memory.db,note,'reference',note['scope'],'local review',{'basis':'review'})
+        return p
+
+    def test_similar_global_rules_fold_and_unfold_without_joining_limits_or_permissions(self):
+        self.reference('a.md','导出课件时，核对页码和备注。')
+        second=self.reference('b.md','当导出课件时，检查备注与页码。')
+        self.reference('no.md','导出课件时，不检查备注与页码。')
+        self.reference('v3.md','当导出课件时，检查备注与页码。',version='v3')
+        self.reference('private.md','导出课件时，核对页码和备注。',scope='project:one')
+        self.save('raw.md','导出课件时，核对页码和备注。',scope='global',merged_into='a.md')
+        items=self.read()
+        self.assertEqual(items['a.md'].get('merge_sources'),['b.md'])
+        self.assertEqual([p for p,e in items.items() if e.get('merged_into')],['b.md'])
+        self.assertEqual(items['b.md']['merged_into'],'a.md')
+        self.assertEqual(self.read(),items)
+        self.assertFalse(self.memory.recall('课件',scope='project:other',mode='text')['results'])
+        review(self.memory.db,parse_note(second,self.vault),'history','global','superseded',{'basis':'old'})
+        items=self.read()
+        self.assertNotIn('merge_sources',items['a.md'])
+        self.assertNotIn('merged_into',items['b.md'])
+
+    def test_reviewed_combination_is_bound_to_all_source_versions(self):
+        self.reference('main.md','选用组件前检查兼容性。')
+        self.reference('extra.md','引入外部组件前核对许可。')
+        rows=self.read()
+        summary='选用外部组件前，核对兼容性和许可。'
+        data=json.loads(self.file.read_bytes())
+        data['reviewed_merges']={'main.md':dict(summary=summary,versions={
+            k:[v['catalog_version'],v['review']] for k,v in rows.items()})}
+        self.file.write_text(json.dumps(data),encoding='utf8')
+        combined=self.read()
+        self.assertEqual(combined['main.md'].get('merged_display'),summary)
+        self.assertEqual(combined['extra.md']['merged_into'],'main.md')
+        self.assertEqual(combined['main.md']['display_content'],rows['main.md']['display_content'])
+        self.reference('extra.md','许可仅适用于内部预览。')
+        current=self.read()
+        self.assertNotIn('merged_display',current['main.md'])
+        self.assertNotIn('merged_into',current['extra.md'])
+
     def test_published_capture_is_bound_to_its_real_workspace(self):
         name='40-Automatic/a.md'
         p=self.save(name,'## Lesson\n\n逐题作答。\n\n## Evidence\n\n旧的聊天例子',automatic_capture=True,source_event='abc')
@@ -101,6 +143,32 @@ class ArchiveResults(unittest.TestCase):
         self.save('projects/工具/one.md')
         self.assertEqual(self.read().get(name),row)
         self.assertFalse(self.memory.recall('原始索引',scope='D:/other',mode='text')['results'])
+
+    def test_governance_refresh_preserves_the_reviewed_observation_card(self):
+        text='以后本项目的课件要保留原始页序。'
+        record=self.memory.retain('review-card',[dict(subject='课件',predicate='页序',kind='preference',
+                        value=text,quote=text,source='user',scope='D:/课件')],{'user':text})
+        src=Path(record['source'])
+        review(self.memory.db,parse_note(src,self.vault),'accepted','D:/课件','Source-bound preference',
+               {'current_spans':[text],'effective_metadata':{'status':'accepted','type':'preference'}})
+        self.memory.catalog_changed(src)
+        self.memory.governance(refresh=True)
+        self.service._refresh_archive(reconcile=True)
+        cards={k:v for k,v in self.read().items() if k.startswith('engineering/observations/')}
+        self.assertEqual([v['display_content'] for v in cards.values()],[text])
+        name,=cards
+        custom='课件保留原始页序。'
+        data=json.loads(self.file.read_bytes())
+        data['entries'][name]['display_content']=custom
+        self.file.write_text(json.dumps(data),encoding='utf8')
+        self.memory.governance(refresh=True)
+        self.service._refresh_archive(reconcile=True)
+        row=self.read()[name]
+        self.assertEqual(row['display_content'],custom)
+        self.assertEqual(row['scope_label'],'课件')
+        self.memory.forget_event('review-card')
+        self.service._refresh_archive(reconcile=True)
+        self.assertNotIn(name,self.read())
 
     def test_preserve_manual_card_and_reject_conflicting_or_ambiguous_roots(self):
         p=self.save('codex/lab/one.md',cwd='D:/')
