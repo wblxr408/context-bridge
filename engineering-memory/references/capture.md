@@ -22,6 +22,16 @@ Update a matching note when possible. Keep one cause, remedy and verification to
 
 Limit verification claims to the tested behavior. An accepted decision or preference establishes the user's choice. It gives no evidence of technical effectiveness. Keep unverified hypotheses in task state.
 
+## 项目复盘
+
+按已确认的工作区身份区分项目。只在用户明确结束项目、项目有正式结项记录或服务明确退役时，使用现有维护入口 `project-complete` 或 `project-retire` 并记录依据。单个里程碑完成、目录暂时不可用或长期无更新不能证明整个项目结束。只归档对应阶段或被后续进度替代的历史快照。项目恢复使用 `project-reopen`。
+
+结项时复用项目内的历史与验证结果，按适用条件、做法、例外和可验证的结果合并候选。只保留一份项目复盘。无可归档内容时跳过空笔记。来源和审阅依据留在项目历史与本机审阅记录中。项目局部选择、未核实结论和操作流水不写入跨项目区。
+
+至少两个独立项目的有效审核和不同验证依据支持同一方法，且条件与例外一致、未发现冲突、无项目身份或私密信息时，现有服务才自动生成跨项目参考。核对已有同类方法，优先合并，保留影响使用的版本条件和验证边界。对无法安全自动提炼的内容，只有在独立证据充分，或用户明确指定更广适用范围时，才按上方写入规则另行提炼。用户偏好本身不能证明技术效果。
+
+跨项目参考不自动注入，不授予项目原文的读取权限。来源撤销、出现冲突或依据不再满足条件时，撤回未被人工修改的自动参考，人工修改的条目另行核对。重复结项或重试时沿用已有复盘和方法，不重复保存。
+
 ## Save and verify
 
 For a qualifying event, extract the conclusion, search for matching notes (or reuse an already established match), read candidates, then update or create the smallest useful note and verify the saved content. The user authorizes proactive local capture under these rules; do not ask for routine confirmation. Preserve unrelated content. Explain a material change in the reply when needed. Do not send or share notes externally without authorization.

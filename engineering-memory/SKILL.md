@@ -13,6 +13,7 @@ Load only the relevant procedure, and reuse it within the task:
 
 - **Recall:** Before relying on personal engineering history or making a consequential technical decision, read [retrieval](references/retrieval.md). Reuse applicable notes already read; changed scope or evidence can trigger a new search.
 - **Capture:** Read [capture](references/capture.md) before writing. Honor explicit save requests. Otherwise save only a lasting user preference, verified reusable lesson or continuing constraint that changes a concrete future decision. Skip one-off tasks, routine acceptance results and temporary choices. Keep handoffs in task state.
+- **项目归档与复盘**　只在明确结项或退役时按[项目复盘](references/capture.md#项目复盘)处理整个项目。阶段交付和旧快照单独归档。跨项目区仅保留可迁移的方法和适用边界。
 - **Background listener:** For multi-client monitoring, status, source configuration, budgets, or stop/start, read [listener operations](references/listener.md). The user has authorized Codex and Claude Code sources plus periodic incremental reconciliation.
 - **Connection failure:** If native tools are missing or cannot connect, read [connection fallback](references/connection.md). Its local helper uses the same MCP service and supports read-only retrieval.
 

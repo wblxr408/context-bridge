@@ -56,38 +56,47 @@ def _independent(x,y):
             and x["source"]!=y["source"] and x["tests"]-y["tests"] and y["tests"]-x["tests"])
 
 
-def shared(memory,notes):
+def reviewed_methods(memory,notes,*,project_states=None):
     """An existing review can be revoked even while its Markdown is unchanged."""
-    live=build_view(notes,deduplicate=False)
-    grouped=defaultdict(list)
+    live=build_view(notes,deduplicate=False,project_states=project_states)
     held=set()
-    try:
-        held.update(r[0] for r in memory.db.execute(
-            "SELECT review FROM memory_owner_signals WHERE signal='hold'"))
-        held.update(r[0] for r in memory.db.execute(
-            "SELECT review FROM memory_context_outcomes WHERE outcome IN ('corrected','failed')"))
-    except sqlite3.OperationalError as exc:
-        if "no such table" not in str(exc):
-            raise
+    for query in ("SELECT review FROM memory_owner_signals WHERE signal='hold'",
+                  "SELECT review FROM memory_context_outcomes WHERE outcome IN ('corrected','failed')"):
+        try:
+            held.update(r[0] for r in memory.db.execute(query))
+        except sqlite3.OperationalError as exc:
+            if "no such table" not in str(exc):
+                raise
     for note in notes:
         if not live[note["path"]]["usable_as_current"] or note["_admission"]["review_id"] in held:
             continue
         item=_candidate(memory,note)
         if item:
-            grouped[item[0]].append(item[1])
+            yield note["path"],item[0],item[1]
+
+
+def shared(memory,notes):
+    grouped=defaultdict(list)
+    for _,key,item in reviewed_methods(memory,notes):
+        grouped[key].append(item)
     for candidates in grouped.values():
-        candidates.sort(key=lambda x:x["review"])
-        selected=[]
-        for a,b in combinations(candidates,2):
-            if _independent(a,b):
-                selected=[a,b]
-                break
-        if not selected:
+        selected=independent_evidence(candidates)
+        if selected:
+            yield "method:"+".".join(str(x["review"]) for x in selected),selected
+
+
+def independent_evidence(candidates, *, require_scope=None):
+    candidates=sorted(candidates,key=lambda x:x["review"])
+    for a,b in combinations(candidates,2):
+        if require_scope is not None and not ({a["scope"],b["scope"]} & require_scope):
             continue
-        for c in candidates:
-            if all(_independent(c,s) for s in selected):
-                selected.append(c)
-        yield "method:"+".".join(str(x["review"]) for x in selected),selected
+        if _independent(a,b):
+            selected=[a,b]
+            for c in candidates:
+                if all(_independent(c,s) for s in selected):
+                    selected.append(c)
+            return selected
+    return []
 
 
 def discoveries(memory,notes,limit,offset):

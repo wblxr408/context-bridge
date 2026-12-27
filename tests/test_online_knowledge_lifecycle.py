@@ -117,6 +117,247 @@ class Online(unittest.TestCase):
         self.cli("project-reopen", "--scope", "alpha", "--reason", "change")
         self.assertEqual(self.hits(), {"main/architecture", "main/shared"})
 
+    def method(self, name, *, scope="alpha", check="Check the debit",
+               action="Deduplicate cobalt receipts", **fields):
+        parts = ["When fulfilling a request", action, "Exclude invalid receipts", check]
+        self.note(
+            name, "\n\n".join(parts), scope=scope, type="procedure", status="verified",
+            proof=dict(
+                current_spans=parts, rule_roles=["when", "action", "avoid", "verify"],
+                review_method="scoped_consumer_evidence", verification={"tests": [check]},
+                effective_metadata={"status": "verified", "verified_at": datetime.now(timezone.utc).isoformat()},
+            ),
+            **fields,
+        )
+
+    def test_close_reviews_local_methods_once(self):
+        self.method("first")
+        self.method("repeat", check="Check concurrent debits")
+        self.method("restricted", exceptions="Manual receipts")
+        self.method("external", scope="beta", check="Other private verification")
+        self.method("expired", valid_to="2000-01-01")
+        self.method("example", acceptance_fixture=True)
+        self.note("decision", "cobalt retention period", managed=False)
+        args = ("project-complete", "--scope", "alpha", "--reason", "delivered", "--expected-revision", "1")
+        result = self.cli(*args)
+        self.assertIn("retrospective", result)
+        archive = result["retrospective"]
+        self.assertEqual(archive["summary_revision"], 1)
+        self.assertEqual(len(archive["methods"]), 2)
+        general = next(item for item in archive["methods"] if not item["conditions"])
+        self.assertEqual(general["rule"]["avoid"], ["Exclude invalid receipts"])
+        self.assertEqual(set(general["rule"]["verify"]), {"Check the debit", "Check concurrent debits"})
+        self.assertEqual({item["source"] for item in general["evidence"]}, {"main/first", "main/repeat"})
+        self.assertTrue(all(item["review"] for item in general["evidence"]))
+        self.assertEqual([m["conditions"] for m in archive["methods"] if m["conditions"]],
+                         [{"exceptions": "Manual receipts"}])
+        cold = parse_note(self.vault / archive["path"], self.vault)
+        self.assertEqual(cold["scope"], "alpha")
+        self.assertIn("cobalt retention period", cold["content"])
+        self.assertNotIn("Other private verification", cold["content"])
+        self.assertFalse(self.hits())
+        self.assertFalse(self.m.recall("cobalt", scope="gamma", mode="text")["results"])
+        again = self.cli(*args)
+        self.assertEqual((again["event_id"], again["retrospective"]), (result["event_id"], archive))
+        self.assertEqual(self.cli("project-archive", "--scope", "alpha"), archive)
+        self.assertEqual(self.cli("project-status", "--scope", "alpha")["lifecycle_revision"], 2)
+
+    def test_retire_without_verified_evidence_has_no_empty_history(self):
+        parts = ["On timeout", "Retry cobalt", "Check reply"]
+        self.note("draft", "\n\n".join(parts), type="procedure", status="verified",
+                  proof=dict(current_spans=parts, rule_roles=["when", "action", "verify"]))
+        self.trivia()
+        args = ("project-retire", "--scope", "alpha", "--reason", "offline")
+        self.assertEqual(self.cli(*args)["state"], "retired")
+        self.assertEqual(self.cli(*args)["lifecycle_revision"], 2)
+        summary = self.cli("project-archive", "--scope", "alpha")
+        self.assertEqual((summary["methods"], summary["path"]), ([], None))
+        self.assertEqual(self.hits(True), {"main/draft", "main/temp"})
+        self.assertFalse([n for n in self.m.notes() if n["meta"].get("type") == "project_retrospective"])
+
+    def test_new_closure_after_reopen_starts_a_new_review(self):
+        self.method("first")
+        args = ("project-retire", "--scope", "alpha", "--reason", "end")
+        first = self.cli(*args)
+        self.assertIn("retrospective", first)
+        previous = first["retrospective"]
+        self.assertEqual(len(previous["methods"]), 1)
+        self.assertIn(previous["permalink"], self.hits(True))
+        self.cli("project-reopen", "--scope", "alpha", "--reason", "new work")
+        self.assertEqual(self.hits(), {"main/first"})
+        self.method("second", check="Verify recovery")
+        next_close = self.cli(*args)
+        self.assertEqual(next_close["lifecycle_revision"], 4)
+        revised = next_close["retrospective"]
+        self.assertEqual(revised["summary_revision"], 2)
+        self.assertEqual(revised["permalink"], previous["permalink"])
+        self.assertEqual(len(revised["methods"][0]["evidence"]), 2)
+
+    def test_cli_can_resume_an_owner_closed_project_without_a_second_closure(self):
+        import project_lifecycle as p
+
+        self.method("current")
+        self.method("local", check=r"Verify C:\Users\alice\workspace")
+        first = p.complete_project(self.db, "alpha", reason="done", expected_revision=1,
+                                   origin={"actor": "owner"}, event_id="owner-done")
+        args = ("project-complete", "--scope", "alpha", "--reason", "already delivered")
+        resumed = self.cli(*args)
+        self.assertEqual(resumed["event_id"], first["event_id"])
+        self.assertEqual(resumed["retrospective"]["methods"][0]["rule"]["verify"], ["Check the debit"])
+        self.assertEqual(self.cli("project-status", "--scope", "alpha")["reason"], "done")
+        self.assertNotIn("alice", json.dumps(resumed))
+        self.note("current", "updated project decision", managed=False)
+        revised = self.cli(*args)["retrospective"]
+        self.assertEqual(revised["methods"], [])
+        self.assertEqual(revised["summary_revision"], 2)
+        self.assertNotIn("Deduplicate cobalt receipts",
+                         parse_note(self.vault / revised["path"], self.vault)["content"])
+        with self.assertRaisesRegex(ValueError, "lifecycle_revision_mismatch"):
+            p.close_project(self.m, "alpha", retire=False, reason="stale", expected_revision=0)
+
+    def cross_project(self):
+        return [n for n in self.m.notes() if n["scope"] == "global" and n["meta"].get("type") == "reusable_method"]
+
+    def test_cross_project_reference_requires_two_proofs_and_retracts_on_revocation(self):
+        import project_lifecycle as p
+
+        self.method("internal-order-id")
+        args = ("project-complete", "--scope", "alpha", "--reason", "end")
+        self.cli(*args)
+        self.assertEqual(self.cross_project(), [])
+        self.method("internal-retry-id", scope="beta", check="Confirm the settlement")
+        self.cli(*args)
+        cards = self.cross_project()
+        self.assertEqual(len(cards), 1)
+        item = cards[0]
+        self.assertEqual(item["_admission"]["decision"], "reference")
+        self.assertFalse(item["meta"]["auto_inject"])
+        self.assertIn("When fulfilling a request", item["content"])
+        self.assertIn("Deduplicate cobalt receipts", item["content"])
+        self.assertIn("Exclude invalid receipts", item["content"])
+        raw = (self.vault / item["path"]).read_text(encoding="utf8")
+        for value in ("internal-order-id", "internal-retry-id", "alpha", "beta", "Confirm the settlement"):
+            self.assertNotIn(value, raw)
+        self.assertFalse(self.m.recall("cobalt", scope="gamma", mode="text")["results"])
+        before = item["_admission"]["review_id"]
+        self.cli(*args)
+        self.assertEqual([n["_admission"]["review_id"] for n in self.cross_project()], [before])
+        held = next(n for n in self.m.notes() if n["permalink"] == "main/internal-retry-id")
+        review(self.db, held, "rejected", "beta", "revoked", {"reviewed": True})
+        self.assertEqual(p.reconcile_project_methods(self.m)["withdrawn"], [item["path"]])
+        self.assertFalse(self.cross_project())
+        self.assertFalse(self.m.recall("cobalt", scope="gamma", mode="text", include_history=True)["results"])
+
+    def test_cross_project_reference_preserves_other_authors_and_ignores_secrets(self):
+        import project_lifecycle as p
+
+        self.method("one")
+        self.method("two", scope="beta", check="Check the retry")
+        self.cli("project-retire", "--scope", "alpha", "--reason", "done")
+        cards = self.cross_project()
+        self.assertEqual(len(cards), 1)
+        card = self.vault / cards[0]["path"]
+        with card.open("a", encoding="utf8") as f:
+            f.write("\nManual qualification.\n")
+        self.method("one", check="Check token=private-value")
+        result = p.reconcile_project_methods(self.m)
+        self.assertIn(cards[0]["path"], result["blocked"])
+        self.assertIn("Manual qualification.", card.read_text(encoding="utf8"))
+        self.assertEqual(len(self.cross_project()), 1)
+        bound = MemoryRuntime(self.vault, self.home / "state.sqlite", use_models=False, session_scope="D:/work")
+        self.addCleanup(bound.close)
+        with self.assertRaises(PermissionError):
+            p.reconcile_project_methods(bound)
+
+    def test_cross_project_method_rejects_project_identity_conflicting_or_same_proofs(self):
+        self.method("one")
+        self.method("copy", scope="beta")
+        args = ("project-retire", "--scope", "alpha", "--reason", "done")
+        result = self.cli(*args)
+        self.assertEqual(result.get("cross_project", {}).get("created"), [])
+        self.assertFalse(self.cross_project())
+        for check in ("Check alpha account", "Read C:/user/secret", "Check token=private-value"):
+            self.method("copy", scope="beta", check=check)
+            self.cli(*args)
+            self.assertFalse(self.cross_project())
+        self.method("copy", scope="beta", check="Verify ledger")
+        self.method("different", scope="beta", check="Verify B", action="Never deduplicate cobalt receipts")
+        self.cli(*args)
+        self.assertFalse(self.cross_project())
+
+    def test_same_method_lifecycle_reopen_and_fresh_evidence_update(self):
+        import project_lifecycle as p
+
+        self.method("one", scope="D:/a")
+        self.method("two", scope="D:/b", check="Verify ledger")
+        first = self.cli("project-complete", "--scope", "D:/a", "--reason", "completed")
+        self.assertEqual(len(first["cross_project"]["created"]), 1)
+        path = first["cross_project"]["created"][0]
+        self.method("new", scope="D:/west", check="Check records")
+        self.assertEqual(p.reconcile_project_methods(self.m)["updated"], [path])
+        self.assertEqual([n["path"] for n in self.cross_project()], [path])
+        self.assertEqual(self.cli("project-reopen", "--scope", "D:/a", "--reason", "resumed")[
+            "cross_project"]["withdrawn"], [path])
+        self.assertFalse(self.cross_project())
+
+    def test_proofs_are_rechecked_even_before_a_delayed_source_notification(self):
+        import project_lifecycle as p
+
+        self.method("one")
+        self.method("two", scope="beta", check="Verify ledger")
+        p.complete_project(self.db, "alpha", reason="done")
+        listener = MemoryRuntime(self.vault, self.home / "state.sqlite", use_models=False, catalog_events=True)
+        self.addCleanup(listener.close)
+        first = p.reconcile_project_methods(listener)["created"]
+        self.assertEqual(len(first), 1)
+        with (self.vault / "two.md").open("a", encoding="utf8") as f:
+            f.write("Only for a single run.\n")
+        self.assertEqual(p.reconcile_project_methods(listener)["withdrawn"], first)
+        self.assertFalse(self.cross_project())
+
+    def test_authored_cross_project_lesson_is_not_duplicated(self):
+        self.method("one")
+        self.method("two", scope="beta", check="Verify ledger")
+        directory = self.vault / "engineering" / "cross-project-methods"
+        directory.mkdir(parents=True)
+        original = self.note("engineering/cross-project-methods/owner",
+                             "When fulfilling a request\nDeduplicate cobalt receipts\nExclude invalid receipts",
+                             scope="global", managed=False)
+        self.cli("project-retire", "--scope", "alpha", "--reason", "done")
+        self.assertFalse(self.cross_project())
+        self.assertEqual(self.hits(), {original["permalink"]})
+
+    def test_listener_archives_only_confirmed_closures_once_then_refreshes_changes(self):
+        import project_lifecycle as p
+
+        self.method("first")
+        self.note("decision", "Keep the cobalt ledger", managed=False)
+        p.complete_project(self.db, "alpha", reason="confirmed")
+        first = p.reconcile_projects(self.m)
+        histories = [n for n in self.m.notes() if n["meta"].get("type") == "project_retrospective"]
+        self.assertEqual(len(histories), 1)
+        self.assertIn("Keep the cobalt ledger", histories[0]["content"])
+        self.assertIn("Deduplicate cobalt receipts", histories[0]["content"])
+        self.assertEqual(first["retrospectives"]["alpha"]["summary_revision"], 1)
+        self.assertFalse(p.reconcile_projects(self.m)["retrospectives"])
+        self.note("decision", "Use the corrected cobalt ledger", managed=False)
+        self.assertEqual(p.reconcile_projects(self.m)["retrospectives"]["alpha"]["summary_revision"], 2)
+        histories = [n for n in self.m.notes() if n["meta"].get("type") == "project_retrospective"]
+        self.assertEqual(len(histories), 1)
+        self.assertIn("Use the corrected cobalt ledger", histories[0]["content"])
+
+    def test_manual_retrospective_changes_are_not_overwritten_by_the_listener(self):
+        import project_lifecycle as p
+
+        self.note("decision", "Keep the cobalt ledger")
+        args = self.cli("project-complete", "--scope", "alpha", "--reason", "finished")
+        target = self.vault / args["retrospective"]["path"]
+        with target.open("a", encoding="utf8") as f:
+            f.write("Additional owner constraint.\n")
+        self.note("decision", "Use the corrected ledger")
+        self.assertEqual(p.reconcile_projects(self.m).get("blocked_retrospectives"), ["alpha"])
+        self.assertIn("Additional owner constraint.", target.read_text(encoding="utf8"))
+
     def test_probe_outage_and_reappearance(self):
         import project_lifecycle as p
 

@@ -589,9 +589,70 @@ def triage_project(memory, project_id, *, now=None):
         return result
 
 
+def close_project(memory, project_id, *, retire, reason, expected_revision=None):
+    """One owner CLI operation. A retry in the same closed revision reuses its receipt."""
+    if memory.session_scope is not None:
+        raise PermissionError("Owner maintenance only")
+    project = _id(memory.resolve_scope(project_id, refresh=True))
+    state = "retired" if retire else "completed"
+    transition = retire_project if retire else complete_project
+    with memory.lock, memory.catalog.transaction():
+        current = project_status(memory.db, project)
+        if current["state"] == state:
+            revision = current["lifecycle_revision"]
+            previous = memory.db.execute(
+                "SELECT event_id,expected_revision FROM project_lifecycle_events "
+                "WHERE project_id=? AND applied_revision=?", (project, revision)
+            ).fetchone()
+            if not previous or not str(reason or "").strip():
+                raise ValueError("invalid lifecycle event")
+            if type(expected_revision) is not int or expected_revision != previous[1]:
+                _check(current, expected_revision)
+            result = dict(type="project_lifecycle_event", event_id=previous[0], project_id=project,
+                          state=state, applied_revision=revision, lifecycle_revision=revision, idempotent=True)
+        else:
+            result = transition(memory.db, project, reason=reason, expected_revision=expected_revision)
+        summary = archive_project_history(memory, project)
+    return dict(result, counts=summary["counts"], retrospective=summary,
+                cross_project=reconcile_project_methods(memory))
+
+
+def reconcile_project_methods(memory):
+    """Refresh derived, non-injectable methods after lifecycle or source changes."""
+    from project_methods import reconcile
+
+    return reconcile(memory)
+
+
+def _review_methods(memory, project, notes, report):
+    """Consolidate reviewed project evidence without granting cross-project access."""
+    from knowledge_transfer import reviewed_methods
+
+    candidates = {x["path"]: x["sanitized_method"] for x in report["reusable_candidates"]}
+    if not candidates:
+        return []
+    groups = {}
+    # Ignore only this project's new cold status. Check expiry, supersession,
+    # conflicts, review evidence and owner holds against the whole source set.
+    sources = sorted(_sources(memory, notes, project), key=lambda n: n["path"])
+    for path, key, item in reviewed_methods(memory, sources, project_states={project: "active"}):
+        if (item["scope"] != project or candidates.get(path) != item["rule"]
+                or _PRIVATE.search(_json(item["conditions"]))):
+            continue
+        method = groups.setdefault(key, dict(rule=dict(item["rule"], verify=[]),
+                                             conditions=item["conditions"], evidence=[]))
+        checks = method["rule"]["verify"]
+        checks.extend(check for check in item["rule"]["verify"] if check not in checks)
+        method["evidence"].append(dict(source=item["source"], review=item["review"]))
+    return list(groups.values())
+
+
 def archive_project_history(memory, project_id, *, now=None):
+    from knowledge_facts import ROLES
     from memory_runtime import atomic_text, markdown, parse_note
 
+    if memory.session_scope is not None:
+        raise PermissionError("Owner maintenance only")
     project = _id(memory.resolve_scope(project_id, refresh=True))
     slug = re.sub(r"[^a-z0-9_.-]+", "_", project).strip(". ")[:80]
     if not slug or slug != project or slug in {"con", "prn", "aux", "nul"}:
@@ -600,20 +661,31 @@ def archive_project_history(memory, project_id, *, now=None):
     with memory.lock, memory.catalog.transaction(), memory._catalog_read():
         report = triage_project(memory, project, now=now)
         notes = {n["path"]: n for n in memory.notes()}
+        methods = _review_methods(memory, project, notes.values(), report)
+        result = dict(counts=report["counts"], methods=methods, path=None, permalink=None, summary_revision=0)
+        if not methods and not report["archive_candidates"]:
+            return result
         path = safe_path(memory.vault, relative)
         previous = None
         if path.exists():
-            previous = parse_note(path, memory.vault)["meta"]
+            prior = admission.attach(memory.db, [parse_note(path, memory.vault)])[0]
+            previous = prior["meta"]
+            record = prior["_admission"]
             if (
                 previous.get("managed_by") != "engineering-memory"
                 or previous.get("project_id") != project
                 or previous.get("type") != "project_retrospective"
+                or record["decision"] != "history"
+                or not isinstance(record["evidence"], dict)
+                or record["evidence"].get("review_method") != "project_retrospective"
             ):
                 raise FileExistsError(path)
-        bindings, body = [], ["# Project retrospective", project]
+        title = "项目复盘 · " + project
+        bindings, body = [], ["# " + title]
         for candidate in sorted(report["archive_candidates"], key=lambda x: x["path"]):
             n = notes[candidate["path"]]
-            bindings.append({k: candidate[k] for k in ("path", "permalink", "document_hash")})
+            bindings.append(dict(path=n["path"], permalink=n["permalink"],
+                                 document_hash=candidate["document_hash"], review=n["_admission"]["review_id"]))
             body.append("## " + n["title"])
             for field in (
                 "objective",
@@ -627,17 +699,25 @@ def archive_project_history(memory, project_id, *, now=None):
             ):
                 if n["meta"].get(field):
                     body.append("**" + field.replace("_", " ").title() + "**\n\n" + str(n["meta"][field]))
-            body.extend(
-                [admission.current_content(n), "[[" + n["permalink"] + "]] · " + candidate["document_hash"]]
-            )
+            body.extend([admission.current_content(n), "[[" + n["permalink"] + "]]"])
+        method_bindings = [method["evidence"] for method in methods]
+        for method in methods:
+            body.append("## 项目内复用候选")
+            if method["conditions"]:
+                body.extend("- " + field + " · " + str(value) for field, value in method["conditions"].items())
+            for role, values in method["rule"].items():
+                body.extend("- [" + ROLES[role][0] + "] " + text for text in values)
+            body.append(" · ".join("[[" + item["source"] + "]]" for item in method["evidence"]))
         revision = report["lifecycle_revision"]
-        result = dict(path=relative, permalink="main/" + relative[:-3], summary_revision=1)
+        result.update(path=relative, permalink="main/" + relative[:-3], summary_revision=1)
         if previous:
             result["summary_revision"] = previous["summary_revision"]
-            if previous["source_bindings"] == bindings and previous["lifecycle_revision"] == revision:
+            if (previous["source_bindings"] == bindings and previous["lifecycle_revision"] == revision
+                    and previous.get("method_bindings", []) == method_bindings):
                 return result
             result["summary_revision"] += 1
         meta = dict(
+            title=title,
             type="project_retrospective",
             managed_by="engineering-memory",
             project_id=project,
@@ -646,10 +726,13 @@ def archive_project_history(memory, project_id, *, now=None):
             auto_inject=False,
             lifecycle_revision=revision,
             source_bindings=bindings,
+            method_bindings=method_bindings,
             permalink=result["permalink"],
             summary_revision=result["summary_revision"],
         )
         atomic_text(path, markdown(meta, "\n\n".join(body) + "\n"))
+        admission.review(memory.db, parse_note(path, memory.vault), "history", project,
+                         "Project-local retrospective", {"review_method": "project_retrospective"})
         memory.catalog_changed(path)
         return result
 
@@ -1007,7 +1090,7 @@ def reconcile_projects(
 ):
     db, stamp = memory.db, _now(now)
     ensure_schema(db)
-    report = {"probed": 0, "presence": Counter(), "triaged": {}}
+    report = {"probed": 0, "presence": Counter(), "triaged": {}, "retrospectives": {}, "blocked_retrospectives": []}
     with memory.lock:
         with memory.catalog.transaction():
             for root, identity in db.execute("SELECT alias,identity FROM admission_scope_aliases"):
@@ -1070,8 +1153,21 @@ def reconcile_projects(
                         n["path"]: (document_hash(n), row["lifecycle_revision"], n["_admission"]["review_id"])
                         for n in _sources(memory, notes, project)
                     }
-                    if current != saved:
+                    if current == saved:
+                        continue
+                    if row["state"] not in COLD:
                         report["triaged"][project] = triage_project(memory, project, now=stamp)["counts"]
+                        continue
+                    try:
+                        summary = archive_project_history(memory, project, now=stamp)
+                    except FileExistsError:
+                        report["blocked_retrospectives"].append(project)
+                        continue
+                    report["triaged"][project] = summary["counts"]
+                    if summary["path"]:
+                        report["retrospectives"][project] = {
+                            "summary_revision": summary["summary_revision"], "methods": len(summary["methods"])
+                        }
         purge = purge_expired(memory, now=stamp)
         report.update({k: len(v) for k, v in purge.items()})
         return report

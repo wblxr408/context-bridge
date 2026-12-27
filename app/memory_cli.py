@@ -98,14 +98,20 @@ def _project_cli(argv):
     try:
         action=args.action
         scope=memory.resolve_scope(getattr(args,'scope',None))
-        if action in transitions:
+        if action in ('project-complete','project-retire'):
+            result=projects.close_project(memory,scope,retire=action=='project-retire',
+                                          reason=args.reason,expected_revision=args.expected_revision)
+        elif action in transitions:
             result=transitions[action](memory.db,scope,reason=args.reason,expected_revision=args.expected_revision)
-            if result['state'] in projects.COLD:
-                result['counts']=projects.triage_project(memory,scope)['counts']
+            result["cross_project"]=projects.reconcile_project_methods(memory)
         elif action=='project-status':result=projects.project_status(memory.db,scope)
         elif action=='project-triage':result=projects.triage_project(memory,scope)
-        elif action=='project-reconcile':result=projects.reconcile_projects(memory)
-        elif action=='project-archive':result=projects.archive_project_history(memory,scope)
+        elif action=='project-reconcile':
+            result=projects.reconcile_projects(memory)
+            result["cross_project"]=projects.reconcile_project_methods(memory)
+        elif action=='project-archive':
+            result=projects.archive_project_history(memory,scope)
+            projects.reconcile_project_methods(memory)
         elif action=='project-quarantine':
             result=projects.quarantine_eligible(memory,scope,grace_days=args.grace_days,
                 dry_run=args.dry_run,expected_revision=args.expected_revision)

@@ -521,6 +521,8 @@ class Service:
         self.stop=threading.Event(); self.observer=None
         self.memory = runtime_from_config(config, home)
         self.catalog=None;self.catalog_gap=False
+        from archive_classification import ArchiveIndex
+        self.archive_index=ArchiveIndex(self.home)
         self.catalog_notification_limit=max(1,min(4096,int(config.get('catalog_notification_limit',4096))))
         self._pending_streams=OrderedDict()
         self._last_idle_precompute=0.0
@@ -752,6 +754,7 @@ class Service:
             except (OSError,sqlite3.Error):
                 with self.lock:self.catalog_gap=True
                 logging.exception('Catalog event application deferred; original sources retained')
+            self._refresh_archive()
         # Several consecutive renames can arrive in a single notification
         # batch. Only the final destination of each chain can still be read.
         destinations={}
@@ -779,6 +782,12 @@ class Service:
                     except (OSError,sqlite3.Error): logging.exception('Event ingestion failed')
                     break
         return did_work
+
+    def _refresh_archive(self, *, reconcile=False):
+        try:
+            self.archive_index.refresh(self.catalog,reconcile=reconcile)
+        except (OSError,sqlite3.Error,ValueError,TypeError,KeyError,RecursionError):
+            logging.exception('Archive refresh deferred; prior cards preserved')
 
     def _confirm_capture(self, job, files):
         # Retry only the idempotent read. Neither publication nor the paid
@@ -1112,6 +1121,9 @@ class Service:
                         import project_lifecycle
                         # Broker mode keeps the local SQLite owner on self.catalog.
                         result=project_lifecycle.reconcile_projects(self.catalog)
+                        if self._stop_requested():break
+                        result['methods']=project_lifecycle.reconcile_project_methods(self.catalog)
+                        self._refresh_archive(reconcile=True)
                         if self._stop_requested():break
                         atomic_json(self.home/'project-lifecycle.json',result)
                     except Exception:
