@@ -156,6 +156,34 @@ def _desired(memory, notes, closed, archived, result):
     return desired
 
 
+def owned_reference(db, note):
+    """Only the method owner can refresh a source-bound derived reference."""
+    review = note["_admission"]
+    proof = review.get("evidence")
+    if (review["decision"] != "reference" or note["scope"] != "global"
+            or not isinstance(proof, dict) or note["meta"].get("type") != "reusable_method"
+            or note["meta"].get("managed_by") != "engineering-memory"):
+        return False
+    if proof.get("review_method") == OWNER:
+        return True
+    # Older listeners qualified derived methods as if they were raw event notes.
+    # Only recover that one automatic transition on the identical source version.
+    checks = ["source_version_bound", "original_authority_missing"]
+    if (proof.get("review_method") != "original_source_qualification_v1"
+            or proof.get("checks") != checks or type(proof.get("original_review_id")) is not int
+            or review["reason"] != "Automatic source qualification: " + "; ".join(checks)):
+        return False
+    prior = db.execute(
+        "SELECT id,document,decision,scope,evidence FROM admission_reviews "
+        "WHERE path=? AND id<? ORDER BY id DESC LIMIT 1", (note["path"], review["review_id"])
+    ).fetchone()
+    if (not prior or prior["id"] != proof["original_review_id"] or prior["decision"] != "reference"
+            or prior["scope"] != "global" or prior["document"] != admission.document(note)):
+        return False
+    previous = json.loads(prior["evidence"])
+    return isinstance(previous, dict) and previous.get("review_method") == OWNER
+
+
 def reconcile(memory):
     """Keep one non-authoritative reference for each supported method."""
     if memory.session_scope is not None:
@@ -177,9 +205,7 @@ def reconcile(memory):
                     note = admission.attach(db, [parse_note(target, memory.vault)])[0]
                     review = note["_admission"]
                     proof = review.get("evidence")
-                    if (review["decision"] != "reference" or not isinstance(proof, dict)
-                            or proof.get("review_method") != OWNER or note["meta"].get("type") != "reusable_method"
-                            or note["meta"].get("managed_by") != "engineering-memory"):
+                    if not owned_reference(db, note):
                         result["blocked"].append(relative)
                         continue
                     if not wanted:

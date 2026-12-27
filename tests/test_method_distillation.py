@@ -124,6 +124,50 @@ class Distill(unittest.TestCase):
         self.assertEqual(len(reconcile_project_methods(self.memory)["created"]),1)
         self.assertEqual(self.cards()[0]["content"].count("one debit"),1)
 
+    def test_listener_qualification_preserves_later_updates_and_withdrawal(self):
+        import review_work
+        from listener import Store
+        store=Store(self.home)
+        self.addCleanup(store.db.close)
+        source=self.portable()
+        path,=reconcile_project_methods(self.memory)["created"]
+        review_work.enroll(self.memory,store)
+        review_work.step(self.memory,store)
+        other=self.portable("other","project:shop")
+        self.assertEqual(reconcile_project_methods(self.memory)["updated"],[path])
+        review_work.enroll(self.memory,store)
+        review_work.step(self.memory,store)
+        for src in (source,other):
+            src.unlink()
+            self.memory.catalog_changed(src)
+        self.assertEqual(reconcile_project_methods(self.memory)["withdrawn"],[path])
+
+    def test_old_qualification_only_repairs_an_exact_unmodified_owned_projection(self):
+        import review_work
+        self.portable()
+        path,=reconcile_project_methods(self.memory)["created"]
+        prior,=self.cards()
+        decision,scope,proof=review_work.qualify(self.memory,prior,prior["_admission"]["review_id"])
+        review(self.memory.db,prior,decision,scope,"Automatic source qualification: "+"; ".join(proof["checks"]),proof)
+        self.assertEqual(reconcile_project_methods(self.memory)["updated"],[path])
+        self.assertFalse(reconcile_project_methods(self.memory)["updated"])
+        fixed,=self.cards()
+        review(self.memory.db,fixed,"reference","global","Human review",{"reviewed":True})
+        self.assertEqual(reconcile_project_methods(self.memory)["blocked"],[path])
+
+    def test_queued_source_qualification_cannot_overwrite_a_newer_review(self):
+        import review_work
+        from listener import Store
+        store=Store(self.home)
+        self.addCleanup(store.db.close)
+        source=self.portable()
+        note=parse_note(source,self.vault)
+        review(self.memory.db,note,"candidate","project:cash","check",{"prior":True})
+        self.assertEqual(review_work.enroll(self.memory,store),1)
+        self.portable()
+        self.assertEqual(review_work.step(self.memory,store),1)
+        self.assertEqual(len(reconcile_project_methods(self.memory)["created"]),1)
+
     def test_structured_observation_must_be_an_exact_reviewed_result(self):
         check="A→B→C，回滚后 A→C。"
         path=self.portable(when="移除有序队列里的组件时。",action="按标识删除对应元素。",

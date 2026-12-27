@@ -29,11 +29,13 @@ def initialize(db):
     db.commit()
 
 def enroll(memory,store,limit=512):
+    from project_methods import owned_reference
     db=store.db;initialize(db);count=0
     for n in memory.notes():
         if count>=limit:break
         decision=n.get('_admission',{}).get('decision')
         if decision not in {'candidate','needs_review','reference'}:continue
+        if decision=='reference' and owned_reference(memory.db,n):continue
         raw=document(n);prior=n.get('_admission',{}).get('review_id') or 0
         dep=dependency(db,n['meta'])
         if decision=='reference':
@@ -114,12 +116,17 @@ def step(memory,store,limit=8):
             else:
                 decision,scope,proof=qualify(memory,n,row['source_review_id']);checks=proof['checks']
                 if decision=='reference':proof['effective_metadata']={'status':'reference'}
-                # A concurrent edit cannot acquire this review; attach() will withhold it.
-                if document(parse_note(path,memory.vault))!=row['source_document']:
-                    state='review_source_changed';checks.append('source_changed_during_review')
-                else:
-                    review(memory.db,n,decision,scope,'Automatic source qualification: '+'; '.join(checks),proof)
-                    state='reviewed_admitted' if decision=='accepted' else 'reviewed_reference'
+                # A later decision can supersede this job even if the file is unchanged.
+                with memory.catalog.transaction():
+                    latest=memory.db.execute('SELECT coalesce(max(id),0) FROM admission_reviews WHERE path=?',
+                                             (row['path'],)).fetchone()[0]
+                    if latest!=row['source_review_id']:
+                        state='review_source_changed';checks.append('review_changed_before_publication')
+                    elif document(parse_note(path,memory.vault))!=row['source_document']:
+                        state='review_source_changed';checks.append('source_changed_during_review')
+                    else:
+                        review(memory.db,n,decision,scope,'Automatic source qualification: '+'; '.join(checks),proof)
+                        state='reviewed_admitted' if decision=='accepted' else 'reviewed_reference'
             result={'review_method':'original_source_qualification_v1','source_path':row['path'],'source_snapshot':row['job_id'],
                 'decision':decision,'checks':checks,'current_spans':proof.get('current_spans',[]),'technical_truth_verified':False}
             with db:
