@@ -32,7 +32,7 @@ class Distill(unittest.TestCase):
                                  "\n\n".join(parts)), encoding="utf8")
         case = parse_note(path, self.vault)
         proof = dict(review_method="scoped_consumer_evidence", current_spans=parts,
-                     verification={"tests": [test or name]}, rule_roles=["when", "action", "avoid", "verify"],
+                     verification={"tests": [name if test is None else test]}, rule_roles=["when", "action", "avoid", "verify"],
                      effective_metadata=dict(status="verified", verified_at=datetime.now(timezone.utc).isoformat()))
         review(self.memory.db, case, "accepted", scope, "consumer evidence", proof)
         self.memory.catalog_changed(path)
@@ -47,6 +47,136 @@ class Distill(unittest.TestCase):
 
     def cards(self):
         return [n for n in self.memory.notes() if n["meta"].get("type") == "reusable_method"]
+
+    def portable(self,name="first",scope="project:cash",**overrides):
+        data=dict(when="并发重试退款时。",action="按凭证流水号去重。",avoid="不同流水号的付款不得合并。",
+                  check="复测同一流水重放三次只入账一次，不同流水各自入账。",test=name+"-private-case")
+        return self.save(name,scope,**{**data,**overrides})
+
+    def test_one_verified_method_does_not_wait_for_closure_or_another_project(self):
+        from knowledge_index import browse, reuse
+        source=self.portable()
+        result=reconcile_project_methods(self.memory)
+        self.assertEqual(len(result['created']),1)
+        card,=self.cards()
+        self.assertEqual(card["_admission"]["decision"],"reference")
+        self.assertFalse(card["meta"]["auto_inject"])
+        self.assertEqual(len(card["_admission"]["evidence"]["source_reviews"]),1)
+        self.assertIn("不同流水号的付款不得合并",card["content"])
+        self.assertIn("重放三次只入账一次",card["content"])
+        self.assertNotIn("private-case",card["content"])
+        self.assertFalse(self.memory.recall("流水号",scope="project:other",mode="text")["results"])
+        methods=browse(self.memory,None,library=True)["methods"]
+        self.assertEqual(len(methods),1)
+        self.assertIsNone(reuse(self.memory,methods[0]["id"],"project:other"))
+        self.mark(source)
+        self.assertFalse(reconcile_project_methods(self.memory)["created"])
+        self.assertEqual(self.cards()[0]["path"],card["path"])
+
+    def test_archived_method_gains_and_loses_support_without_losing_the_first_valid_proof(self):
+        first=self.portable()
+        self.mark(first)
+        self.portable("copy")
+        reconcile_project_methods(self.memory)
+        self.assertEqual(len(self.cards()),1)
+        single=self.cards()[0]
+        self.assertEqual(len(single["_admission"]["evidence"]["source_reviews"]),1)
+        other=self.portable("other","project:shop",action="使用凭证流水号进行去重。")
+        self.assertEqual(reconcile_project_methods(self.memory)["updated"],[single["path"]])
+        self.assertEqual(len(self.cards()[0]["_admission"]["evidence"]["source_reviews"]),2)
+        review(self.memory.db,parse_note(other,self.vault),"rejected","project:shop","withdrawn",{"owner":True})
+        self.assertEqual(reconcile_project_methods(self.memory)["updated"],[single["path"]])
+        self.assertEqual(len(self.cards()[0]["_admission"]["evidence"]["source_reviews"]),1)
+        for path in (first,self.vault/"copy.md"):
+            review(self.memory.db,parse_note(path,self.vault),"rejected","project:cash","withdrawn",{"owner":True})
+        self.assertEqual(reconcile_project_methods(self.memory)["withdrawn"],[single["path"]])
+
+    def test_one_finished_project_can_supply_a_portable_method_with_boundaries(self):
+        complete_project(self.memory.db,"project:cash",reason="done")
+        self.portable(version="v3",exceptions="人工登记除外")
+        self.assertEqual(len(reconcile_project_methods(self.memory)["created"]),1)
+        card,=self.cards()
+        self.assertIn("v3",card["content"])
+        self.assertIn("人工登记除外",card["content"])
+        self.assertFalse(reconcile_project_methods(self.memory)["updated"])
+        self.portable("incompatible","project:shop",action="禁止按凭证流水号去重。",version="v3",exceptions="人工登记除外")
+        self.assertEqual(reconcile_project_methods(self.memory)["withdrawn"],[card["path"]])
+
+    def test_single_project_red_flags_are_not_evidence_of_transferability(self):
+        from knowledge_index import browse
+        complete_project(self.memory.db,"project:cash",reason="done")
+        for fields in (dict(check="全部测试通过。"),dict(check="实测通过。"),dict(check="验证了，正常。"),
+                       dict(check="用相同输入执行，核对返回的总数。"),
+                       dict(check="等待复测，预期只入账一次。"),
+                       dict(action="仅限本项目的台账使用。"),dict(action="向 cash 服务提交。"),
+                       dict(conditions="只在此仓库适用"),dict(check="实测 /tmp/log 只记录一次。"),
+                       dict(conditions="当前项目专用"),dict(acceptance_fixture=True),
+                       dict(action="调用 ledger_store.internal_write()。"),dict(test="")):
+            with self.subTest(fields=fields):
+                self.portable(**fields)
+                reconcile_project_methods(self.memory)
+                self.assertFalse(self.cards())
+                self.assertFalse(browse(self.memory,None,library=True)["methods"])
+
+    def test_a_generic_verified_check_is_enough_without_specific_chinese_preamble(self):
+        self.portable(when="When retrying a payment",action="Deduplicate by receipt number.",
+                      avoid="Keep distinct receipts separate.",check="Replaying a receipt produced exactly one debit.")
+        self.assertEqual(len(reconcile_project_methods(self.memory)["created"]),1)
+        self.assertEqual(self.cards()[0]["content"].count("one debit"),1)
+
+    def test_structured_observation_must_be_an_exact_reviewed_result(self):
+        check="A→B→C，回滚后 A→C。"
+        path=self.portable(when="移除有序队列里的组件时。",action="按标识删除对应元素。",
+                           avoid="不重排其他组件。",check=check)
+        note=parse_note(path,self.vault)
+        approved=next(n for n in self.memory.notes() if n["path"]==path.name)
+        evidence=approved["_admission"]["evidence"]
+        for observed,count in [("未引用的成功记录",0),(check,1)]:
+            evidence["verification"]["observed"]=observed
+            review(self.memory.db,note,"accepted","project:cash","consumer proof",evidence)
+            reconcile_project_methods(self.memory)
+            self.assertEqual(len(self.cards()),count)
+        self.assertNotIn("未引用",self.cards()[0]["content"])
+
+    def test_receipt_identifiers_are_private_not_part_of_the_method(self):
+        test_id="tests.shop_installation.TestLifecycle.test_upgrade_preserves_all_existing_hooks_in_order"
+        self.portable(when="升级受管插件时。",action="按安装回执识别旧条目，在原位置替换。",
+                      avoid="删除后追加会改变调用顺序。",check="升级和移除后其余插件继续执行。",
+                      test=test_id)
+        self.assertEqual(len(reconcile_project_methods(self.memory)["created"]),1)
+        card,=self.cards()
+        self.assertNotIn(test_id,json.dumps(card))
+        self.assertIn("其余插件继续执行",card["content"])
+
+    def test_single_source_does_not_require_specific_validation_words(self):
+        self.portable(when="从长列表跳转录屏时。",action="先将详情页标题滚入视口。",
+                      avoid="控件树可见并不代表画面可见。",check="成片逐帧回看，原先的空白区已出现标题和正文。")
+        self.assertEqual(len(reconcile_project_methods(self.memory)["created"]),1)
+
+    def test_single_method_does_not_disappear_when_a_corresponding_project_is_active(self):
+        self.portable()
+        reconcile_project_methods(self.memory)
+        self.assertEqual(len(self.cards()),1)
+        before=self.cards()[0]
+        self.portable("other","project:shop",action="依据凭证流水号去重。")
+        self.assertEqual(reconcile_project_methods(self.memory)["updated"],[before["path"]])
+        self.assertEqual(len(self.cards()[0]["_admission"]["evidence"]["source_reviews"]),2)
+
+    def test_a_checked_result_and_its_restrictions_survive_library_selection(self):
+        from knowledge_index import browse,reuse
+        self.portable(limitations="仅处理单币种收款")
+        reconcile_project_methods(self.memory)
+        self.assertIn("仅处理单币种收款",self.cards()[0]["content"])
+        method,=browse(self.memory,None,library=True)["methods"]
+        self.assertTrue(reuse(self.memory,method["id"],"project:cash"))
+        self.portable("other","project:other",limitations="包括多币种收款")
+        self.assertIsNone(reuse(self.memory,method["id"],"project:other"))
+
+    def test_two_copies_cannot_override_an_explicit_project_boundary(self):
+        self.mark(self.portable(conditions="当前项目专用"))
+        self.portable("copy","project:shop",conditions="当前项目专用")
+        self.assertFalse(reconcile_project_methods(self.memory)["created"])
+        self.assertFalse(self.cards())
 
     def test_stage_or_snapshot_can_support_a_method_without_closing_a_project(self):
         first = self.save("first", "project:cash")

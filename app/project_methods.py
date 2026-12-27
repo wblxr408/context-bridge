@@ -9,31 +9,15 @@ import admission
 from checkpoint_lifecycle import safe_path
 from knowledge_dedup import invalidate_dependents
 from knowledge_facts import ROLES, LABEL, rule as read_rule
-from knowledge_transfer import independent_evidence, reviewed_methods
-from knowledge_units import qualifications
+from knowledge_transfer import (bound_to_scope, independent_evidence, method_conditions,
+                                portable_sources, reviewed_methods, single_source)
 from memory_runtime import markdown, parse_note
 from method_equivalence import clause_key, method_key
-from project_lifecycle import COLD, _PRIVATE, _scopes, project_status
+from project_lifecycle import COLD, project_status
 
 
 FOLDER = "engineering/cross-project-methods/"
 OWNER = "project_method_reference_v1"
-_IDENTITY = re.compile(
-    r"(?i)(?:[/\\@]|\[\[|://|[a-z0-9-]+\.(?:com|net|org|cn|local)\b|\b(?:\d{1,3}\.){3}\d{1,3}\b"
-    r"|(?:姓名|用户名|客户名|邮箱|账号|密钥|口令|密码|令牌|电话|地址|项目名|仓库名)\s*[：:=]"
-    r"|\b(?:account|project|repo|host|client|user|owner|name)\s*[:=]|[a-z0-9_-]{32,})"
-)
-
-
-def _publishable(item, names):
-    from knowledge_index import _safe
-
-    parts = [item["rule"], item["conditions"], sorted(item["tests"])]
-    text = json.dumps(parts, ensure_ascii=False).casefold()
-    return (_safe(parts) and not _PRIVATE.search(text) and not _IDENTITY.search(text)
-            and not any(name in text if len(name) > 2 else
-                        re.search(r"(?:项目|仓库|project|repo)\s*" + re.escape(name) + r"\b", text)
-                        for name in names))
 
 
 def _archive_entries(memory):
@@ -76,7 +60,7 @@ def _matches_archive(memory, note, entry, item):
 
 def _covered(note, item, key):
     """A curated lesson already covering this whole rule wins over another generated copy."""
-    if qualifications(note) != item["conditions"]:
+    if method_conditions(note) != item["conditions"]:
         return False
     body = admission.current_content(note)
     parsed = read_rule(body, note=note)
@@ -93,9 +77,7 @@ def _covered(note, item, key):
 
 
 def _desired(memory, notes, closed, archived, result):
-    """Require a reviewed archive source or a closed project in each independent pair."""
-    if not closed and not any(n["path"] in archived for n in notes):
-        return {}
+    """Use a portable verified result directly, or corroborate an archived method."""
     # A source can change before the existing listener receives the event.
     # Recheck only paths involved in verified procedures, never rescan the vault.
     if memory._catalog_events:
@@ -119,10 +101,7 @@ def _desired(memory, notes, closed, archived, result):
     live = {scope: "active" for scope in closed}
     for path, (key, limits), item in reviewed_methods(memory, notes, project_states=live):
         note = by_path[path]
-        roots = [note["meta"].get(k) for k in ("cwd", "workspace", "repository")]
-        if (_scopes(memory, note) != {item["scope"]}
-                or any(v and (not isinstance(v, str) or
-                              admission.canonical_scope(memory.resolve_scope(v)) != item["scope"]) for v in roots)):
+        if not bound_to_scope(memory,note,item):
             continue
         item["archived"] = item["scope"] in closed or _matches_archive(memory, note, archived.get(path), item)
         context = method_key({"when": item["rule"]["when"]}, item["conditions"])
@@ -132,15 +111,15 @@ def _desired(memory, notes, closed, archived, result):
     for (context, key), candidates in groups.items():
         if len(alternatives[context]) != 1:
             continue
-        names = {c["scope"].rsplit("/", 1)[-1].removeprefix("project:") for c in candidates}
-        eligible = [c for c in candidates if _publishable(c, names)]
+        eligible = portable_sources(candidates)
         anchors = {c["scope"] for c in eligible if c["archived"]}
-        if not anchors:
+        single = single_source(eligible)
+        if not anchors and not single:
             continue
         result["local_candidates"] += len(anchors)
         # An earlier, active copy in the same project must not displace an archived proof.
         eligible = [c for c in eligible if c["archived"] or c["scope"] not in anchors]
-        support = independent_evidence(eligible, require_scope=anchors)
+        support = independent_evidence(eligible, require_scope=anchors or None) or single
         if not support:
             continue
         relative = FOLDER + "方法-" + sha256(key.encode()).hexdigest()[:24] + ".md"
@@ -171,13 +150,14 @@ def _desired(memory, notes, closed, archived, result):
         meta = dict(type="reusable_method", title=rule["action"][0][:96],
                     scope="global", status="reference", auto_inject=False, managed_by="engineering-memory",
                     permalink="main/" + relative[:-3])
-        proof = dict(review_method=OWNER, source_reviews=sorted(c["review"] for c in support))
+        proof = dict(review_method=OWNER, source_reviews=sorted(c["review"] for c in support),
+                     basis="verified_transferable_result" if len(support)==1 else "independent_project_evidence")
         desired[relative] = (markdown(meta, "\n\n".join(body) + "\n"), proof)
     return desired
 
 
 def reconcile(memory):
-    """Keep exactly one non-authoritative card per independently corroborated method."""
+    """Keep one non-authoritative reference for each supported method."""
     if memory.session_scope is not None:
         raise PermissionError("Owner maintenance only")
     result = dict(created=[], updated=[], withdrawn=[], blocked=[], local_candidates=0)
@@ -185,14 +165,8 @@ def reconcile(memory):
     archived = _archive_entries(memory)
     with memory.lock, memory.catalog.transaction():
         closed = {row["project_id"] for row in project_status(db) if row["state"] in COLD}
-        if not closed and not archived and not db.execute(
-            "SELECT 1 FROM memory_catalog_notes WHERE path GLOB ? LIMIT 1", (FOLDER + "方法-*.md",)
-        ).fetchone():
-            return result
         with memory._catalog_read():
-            desired = {}
-            if closed or archived:
-                desired = _desired(memory, memory._source_view(reviewed_only=True), closed, archived, result)
+            desired = _desired(memory, memory._source_view(reviewed_only=True), closed, archived, result)
             existing = {path for (path,) in db.execute(
                 "SELECT path FROM memory_catalog_notes WHERE path GLOB ?", (FOLDER + "方法-*.md",)
             ) if re.fullmatch(r"方法-[0-9a-f]{24}\.md", path[len(FOLDER):])}
@@ -230,7 +204,7 @@ def reconcile(memory):
                 else:
                     continue
                 note = parse_note(target, memory.vault)
-                admission.review(db, note, "reference", "global", "Independent project evidence", wanted[1])
+                admission.review(db, note, "reference", "global", "Reviewed transferable method", wanted[1])
                 invalidate_dependents(db, [relative, note["permalink"]])
                 memory.catalog_changed(target)
                 result[action].append(relative)

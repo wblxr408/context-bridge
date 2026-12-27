@@ -535,7 +535,7 @@ def _evaluate(memory, project, notes, now, hashes=None):
     from knowledge_transfer import shared
 
     readers = _readers(memory, notes, now)
-    support = {c["source"] for _, group in shared(memory, notes) for c in group}
+    support = {c["source"] for _, group in shared(memory, notes) if len(group)>1 for c in group}
     sources = _sources(memory, notes, project)
     # Compute intrinsic conflicts even after project visibility has gone cold.
     view = build_view(sources, project_states={project: "active"})
