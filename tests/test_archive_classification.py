@@ -62,6 +62,19 @@ class ArchiveResults(unittest.TestCase):
         self.assertNotIn('merge_sources',items['a.md'])
         self.assertNotIn('merged_into',items['b.md'])
 
+    def test_combined_guide_card_and_recall_choose_the_same_current_source(self):
+        statements=['导出课件时，核对页码和备注。','当导出课件时，检查备注与页码。']
+        for i,text in enumerate(statements,1):
+            p=self.save(f'guide{i}.md',text,scope='global',type='guide',status='accepted',date=f'2026-02-0{i}')
+            review(self.memory.db,parse_note(p,self.vault),'accepted','global','Owner guide',
+                   {'current_spans':[text],'automatic_when':[]})
+        items=self.read()
+        self.assertEqual(items['guide1.md'].get('merged_into'),'guide2.md')
+        self.assertEqual(items['guide2.md']['merged_display'],statements[-1])
+        hits=self.memory.recall('课件',scope='D:/other',mode='text',compact=False,graph_hops=0)['results']
+        self.assertEqual([r['excerpt'].strip() for r in hits],[statements[-1]])
+        self.assertEqual(len(hits[0]['evidence_sources']),2)
+
     def test_reviewed_combination_is_bound_to_all_source_versions(self):
         self.reference('main.md','选用组件前检查兼容性。')
         self.reference('extra.md','引入外部组件前核对许可。')

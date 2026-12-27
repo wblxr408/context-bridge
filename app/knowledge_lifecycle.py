@@ -42,6 +42,7 @@ def recorded_at(meta):
 APPLICABILITY_QUALIFIERS=('applicability','version','conditions','exceptions')
 TEMPORAL_BOUNDS=('valid_from','valid_until','valid_to')
 QUALIFIERS=APPLICABILITY_QUALIFIERS+TEMPORAL_BOUNDS
+METHOD_TYPES={'preference','procedure','pattern','reusable_method','guide','note','decision'}
 
 
 def applicability(meta):
@@ -80,12 +81,11 @@ def duplicate_identity(n):
     meta={**n['meta'],**n.get('_effective_meta',{})}
     concept=_CANON_ENC.encode([meta.get(k) for k in ('subject','predicate','value','fact_key')])
     if (canonical_scope(n['scope'])=='global' and n.get('_admission',{}).get('decision')=='accepted'
-            and key(meta.get('type')) in {'preference','procedure','pattern','reusable_method'}
-            and len(body)<=240 and '\n' not in current_content(n).strip()):
+            and key(meta.get('type')) in METHOD_TYPES):
         # Only the reviewed assertion participates. Version, conditions, exceptions,
         # validity, and the original claim identity remain part of the key.
-        from method_equivalence import clause_key
-        body=clause_key(current_content(n).strip())
+        from method_equivalence import conclusion_key
+        body=conclusion_key(n,current_content(n).strip())
     return (key(n['scope']),applicable(meta),key(meta.get('type')),concept,sha256(body.encode('utf-8')).hexdigest())
 
 def trust(n):

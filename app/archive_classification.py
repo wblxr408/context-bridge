@@ -127,7 +127,8 @@ def _stamp(path):
 
 def _combine(rows, records, reviewed):
     """Rebuild the reversible display groups. Never trust a note's own merge claims."""
-    from method_equivalence import clause_key
+    from knowledge_lifecycle import METHOD_TYPES,trust
+    from method_equivalence import conclusion_key
     eligible=set()
     for path,(_,note) in records.items():
         row=rows[path]
@@ -166,16 +167,17 @@ def _combine(rows, records, reviewed):
                 or canonical_scope(note['scope'])!='global' or has_revision_narrative(body)):
             continue
         meta={**note['meta'],**note.get('_effective_meta',{})}
-        if meta.get('type') not in ('preference','procedure','pattern','note','reusable_method'):
+        if meta.get('type') not in METHOD_TYPES:
             continue
         # No matching by title, truncated previews or similar scores. Keep structured
         # fields, targets, order and even unrecognized qualifiers distinct.
-        fields={k:v for k,v in meta.items() if k not in ('title','date','permalink','updated')}
-        key=(note['_admission']['decision'],json.dumps(fields,sort_keys=True,default=str),clause_key(body))
+        key=(note['_admission']['decision'],conclusion_key(note,body))
         groups[key].add(path)
     for members in groups.values():
         if len(members)>1:
             primary=min(members)
+            if records[primary][1]['_admission']['decision']=='accepted':
+                primary=max(members,key=lambda path:trust(records[path][1]))
             join(primary,members,rows[primary]['display_content'])
 
 

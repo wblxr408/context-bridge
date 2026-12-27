@@ -35,6 +35,17 @@ class ConclusionRecall(unittest.TestCase):
                                     graph_hops=0, scope='D:/lab')
         return [r['excerpt'].strip() for r in result['results']]
 
+    def test_guide_variants_with_different_limitations_remain_separate(self):
+        texts=['导出课件时，核对页码和备注。','当导出课件时，检查备注与页码。']
+        for i,body in enumerate(texts):
+            file=self.vault/f'guide{i}.md'
+            file.write_text(markdown(dict(type='guide',title='课件',status='accepted',scope='global',
+                                          limitations=['仅授权校内使用','只适用于公开课'][i]),body),encoding='utf8')
+            review(self.memory.db,parse_note(file,self.vault),'accepted','global','Reviewed limits',
+                   {'current_spans':[body]})
+            self.memory.catalog_changed(file)
+        self.assertCountEqual(self.excerpts('课件'),texts)
+
     def test_equivalent_current_global_conclusions_recall_once_with_exceptions_preserved(self):
         def save(name,body):
             file=self.vault/(name+'.md')

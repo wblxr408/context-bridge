@@ -73,6 +73,16 @@ def clause_key(text):
     return json.dumps([extract_polarity(text), _clause(text.strip())], ensure_ascii=False)
 
 
+def conclusion_key(note, body):
+    """Same content and boundaries for a displayed or recalled global conclusion."""
+    meta={**note['meta'],**note.get('_effective_meta',{})}
+    fields={k:v for k,v in meta.items() if k not in ('title','date','permalink','updated')}
+    proof=note.get('_admission',{}).get('evidence')
+    limits={k:proof[k] for k in ('automatic_when','limitations','conditions','exceptions','rule_roles')
+            if isinstance(proof,dict) and k in proof}
+    return json.dumps([fields,limits,clause_key(body)],sort_keys=True,default=str,ensure_ascii=False)
+
+
 def method_key(rule, conditions):
     """Verification details differ across projects. Keep every operative clause in order."""
     roles = {role: [clause_key(v) for v in values] for role, values in rule.items() if role != "verify"}
