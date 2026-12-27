@@ -21,11 +21,12 @@ SCHEMA = f'{_REVIEW_TABLE};\n{_REVIEW_INDEX};'
 _REVIEW_SCHEMA_LOCK = threading.Lock()
 
 _DOCUMENT_ENCODER = json.JSONEncoder(ensure_ascii=False, sort_keys=True, default=str)
-_ONE_OFF = re.compile(r'这次|本次|仅此次|临时|暂时|演示结束|结束后.*(?:还原|恢复)|下次.*再定|this time|for this task|temporary|temporarily', re.I)
-_DECISION = re.compile(r'决定|确定|统一采用|后续|今后|长期|默认|we decided|from now on|by default', re.I)
-_PREFERENCE = re.compile(r'以后|今后|从现在起|请记住|长期偏好|默认|from now on|always|I prefer|by default', re.I)
+_ONE_OFF = re.compile(r'这次|本次|此次|这份|本份|这张|这版|临时(?!文件|目录|缓存|表)|暂时|仅限本轮|演示结束|结束后.*(?:还原|恢复)|下次.*再定|this time|for this (?!project\b)|temporary(?! files?| directory)|temporarily', re.I)
+_DECISION = re.compile(r'决定|确定|统一采用|后续|今后|以后|长期|默认|必须|不得|we decided|from now on|by default', re.I)
+_PREFERENCE = re.compile(r'以后|今后|从现在起|每次|始终|一律|请记住|长期偏好|默认|from now on|always|I prefer|by default', re.I)
 _NEGATED = re.compile(r'这次|本次|仅此次|下次.*再定|不是.*长期|不要.*记住|this time|for this task|not.*preference', re.I)
-_CONTINUING = re.compile(r'以后|今后|始终|长期|默认|所有项目|always|from now on|long.term|by default', re.I)
+_CONTINUING = re.compile(r'以后|今后|从现在起|始终|长期|每次|一律|所有项目|所有仓库|统一采用|全局默认|(?:本项目|此项目|该项目|这个项目).{0,32}(?:默认|必须|不得)|always|from now on|long.term|(?:in|for|across) (?:this|all) projects?\b', re.I)
+_QUESTION = re.compile(r'[?？]|是否|是不是|要不要|会不会|能不能|还是|[吗么呢][。！\s]*$|^(?:should|could|would|can)\s', re.I)
 _REQUEST = re.compile(r'^\s*(?:##?\s*My request:|我的(?:要求|请求)[：:]|</(?:document|attachment)>)', re.I)
 _REFERENCE = re.compile(r'(?:以下|下面).*(?:文档|原文|示例|引用)|(?:文档|资料|原文|示例)如下|<(?:document|attachment)(?:\s|>)|^# Files mentioned', re.I)
 _CONDITION = re.compile(r'但|但是|仅(?:当|限|在|适用)|只有|条件是|除非|except|however|only if', re.I)
@@ -138,6 +139,41 @@ def canonical_scope(value):
         return normalized + "/"
     return "unknown" if normalized in {"unknown", "unspecified", "none"} else normalized
 
+class TaskOnly(ValueError):
+    """Valid source material that does not warrant a long-term write."""
+
+
+def continuing_declaration(unit):
+    # A default in a deliverable or a question is not a standing instruction.
+    return bool(_CONTINUING.search(unit) and not _ONE_OFF.search(unit) and not _QUESTION.search(unit))
+
+
+def require_reusable_lesson(note):
+    """Check only the retained paragraph, never the model's own rationale."""
+    if note['durability'] not in {'verified_reusable_result', 'clarified_failure'}:
+        return
+    text = note['value']
+    if note['durability_quote'] != text:
+        raise ValueError('Technical applicability must be bound to the retained paragraph')
+    if not reusable_evidence(text):
+        raise TaskOnly('No self-contained trigger, cause, intervention and observed result')
+
+
+# A lower bound on evidence, not proof of the technical claim. The semantic
+# judge still checks whether forgetting this would change a future action.
+_LESSON_SIGNALS = tuple(re.compile(pattern, re.I) for pattern in (
+    r'每当|再次|重复|复现|重试|并发|遇到|只要|如果|条件下|以后|今后|\b(?:whenever|if|under|reproduc\w*|retries|retry|repeated\w*|concurrent\w*)\b',
+    r'根因|原因是|由于|导致|引发|造成|因为|root cause|because|caused by|due to|results? in',
+    r'改为|改用|修复|解决|回退|避免|必须|需要|应当|才能|替换|禁止|修正|\b(?:fix\w*|resolv\w*|use|using|avoid|must|require\w*|instead|replac\w*|workaround)\b',
+    r'复测|实测|验证|回归|重现|复现|对照|仍然失败|不再|observed|reproduc\w*|verified|validated|tested|passed|failed|regression',
+))
+
+
+def reusable_evidence(text):
+    return (12 <= len(text) <= 1800 and not _ONE_OFF.search(text)
+            and all(pattern.search(text) for pattern in _LESSON_SIGNALS))
+
+
 def durable_note(note,payload):
     """Conservative extractive gate. Does not pretend regex proves free-text entailment."""
     evidence=note['evidence'];value=note.get('value')
@@ -153,9 +189,14 @@ def durable_note(note,payload):
     if basis not in {'explicit_future_preference','verified_reusable_result','consequential_decision','clarified_failure'}:
         raise ValueError('Missing durable event basis')
     if not quote or not any(quote in q['quote'] for q in evidence):raise ValueError('Durability evidence missing')
-    if _ONE_OFF.search(quote):
-        raise ValueError('One-off event is task history; cannot establish continuing policy')
-    if basis=='consequential_decision' and not any(q['source']=='user' and value in q['quote'] for q in evidence):
+    if basis=='explicit_future_preference' and note['kind']!='preference':
+        raise ValueError('Only explicit preferences may use preference evidence')
+    if _ONE_OFF.search(quote) or _ONE_OFF.search(value):
+        raise TaskOnly('One-off event is task history')
+    if basis in {'consequential_decision','explicit_future_preference'} and not continuing_declaration(quote):
+        raise TaskOnly('No continuing user declaration')
+    if basis in {'consequential_decision','explicit_future_preference'} and not any(
+            q['source']=='user' and value == q['quote'] for q in evidence):
         raise ValueError('Accepted choice needs direct decision-maker evidence')
     if basis=='consequential_decision' and (note['kind']!='decision' or not _DECISION.search(quote)):
         raise ValueError('A requested action alone does not establish a durable decision')
@@ -173,8 +214,6 @@ def durable_note(note,payload):
         # generated universal statement replacing the quoted limited statement.
         if _NEGATED.search(quote):
             raise ValueError('One-off or negated preference is task history')
-        if not _CONTINUING.search(quote):
-            raise ValueError('No explicit continuing preference evidence')
     return note
 
 def user_units(user):

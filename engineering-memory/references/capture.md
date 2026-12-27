@@ -1,26 +1,26 @@
-## Event-driven capture
+## Decide whether to save
 
-Actively assess new or changed knowledge when any of these events occurs:
-- A fix or experiment produces a meaningful verification result: consider conditions, cause, remedy, and verification.
-- An attempted approach fails and the failure conditions become clear, especially when a working alternative is found: consider what to avoid and why.
-- A consequential decision is accepted, revised, or abandoned: consider constraints, rationale, alternatives, and conditions for reassessment.
-- The user corrects the assistant or explicitly states a lasting preference: consider the precise convention and its scope; do not generalize a one-off request without evidence.
-- A milestone is accepted, work is handed off, or a task finishes: consider reusable lessons and separately retain necessary unfinished work as task/checkpoint state.
-- New evidence invalidates an existing note: consider correction or supersession, preserving why it changed.
+For proactive writes, default to skipping. Ask what concrete decision or action would change if this information were forgotten six months from now. Use that horizon to judge lasting value, without imposing an expiry date. If the answer is unclear or limited to finishing this task, leave it in task history. Apply the same test before appending to an existing note.
 
-These are semantic checkpoints inside the task. The user subsequently authorized a background listener for Codex and Claude Code, with periodic incremental reconciliation and failure recovery. Periodic checks alone do not justify a model call; only new candidate events enter the bounded semantic queue. Do not re-evaluate unchanged conversations on a timer or every N messages. Assess only the event's new or changed information using context already available. At task completion, check once for formed conclusions that have not yet been captured; do not rescan or resave unchanged material. Session start alone does not justify creating a knowledge note.
+Only retain new or changed knowledge in these categories:
 
-## Value, granularity, and evidence
+- A lasting preference the user explicitly stated, within the scope they specified. A correction to a single deliverable does not establish a standing preference.
+- A reusable engineering lesson supported by actual verification. Capture the conditions, cause, action and observed result. A rare, costly failure can qualify on one verified occurrence.
+- A decision or constraint that remains in force and whose loss could cause material rework, data loss or an incorrect operation. Record what future work must respect and why.
 
-Save a durable lesson when it contains new user/project-specific or hard-won information, could change a future action or avoid repeated work/loss, and is actionable with explicit applicability and evidence. Rare but costly failures can qualify without repetition. Clear recurring preferences can qualify on the user's explicit statement alone.
+Skip one-off requirements, temporary choices, routine acceptance results, progress, operation logs, guesses and generic advice even when a task succeeds. A greeting site's cover and music checks stay with that task. If retiring a site reveals that its host is shared and specific data must be preserved, retain only that continuing constraint. Omit the cleanup sequence and completed checks.
 
-Use one note per independently retrievable, applicable, and maintainable lesson or decision. Keep one cause, its remedy, and verification together. Split conclusions with different applicability or independent update lifecycles. Update an existing matching note with new evidence; link related notes or an index instead of duplicating content. Do not create a note per message, command, or failed attempt.
+Honor explicit requests to save particular material within the authorized scope. Preserve the requested purpose and time limits. An explicit archive request does not establish a standing rule. Use task or checkpoint state for unfinished work and handoffs. Never store credentials or secrets.
 
-Each durable note should explain context and applicability, the problem or decision, the action or conclusion, evidence, limitations or exclusions, and when to reconsider it. Include verification dates and relevant environment/version details when they matter. Add concise observations and meaningful relations to existing notes.
+At completion consider only new, unrecorded conclusions. Correct superseded knowledge with evidence and the reason for the change. Use the existing listener and incremental reconciliation. Do not re-evaluate unchanged conversations on a timer or trigger a model call merely because a session started or a periodic check ran.
 
-Match claims to evidence: mark technical conclusions verified only for what was actually tested or directly evidenced. Record useful unverified hypotheses as experimental with an explicit verification gap, or retain them in task state if they lack durable value. Record a chosen decision as accepted without implying its outcome has been validated. A user-stated preference is evidence of that preference, not proof of technical efficacy. Do not mark this workflow's long-term effectiveness verified merely because its configuration was saved.
+## Scope and evidence
 
-Exclude ordinary action logs, generic advice, duplicate common knowledge, unexplained errors, transient progress, credentials, and secrets from durable lessons. Keep necessary short-lived progress and open questions in task or handoff records.
+Keep project decisions, local paths and environment-specific evidence in their own project. A cross-project lesson needs independent supporting contexts or an explicit user statement of broader applicability. Separate any transferable principle from project details. State both the applicable conditions and exclusions. Follow the service's scope and access controls. A title, folder or self-declared `scope` cannot grant access or promote a note. Keep uncertain scope unassigned until resolved.
+
+Update a matching note when possible. Keep one cause, remedy and verification together. Separate independently maintained conclusions and link related notes instead of duplicating them. Include dates or versions when they affect applicability and explain when to reconsider the conclusion.
+
+Limit verification claims to the tested behavior. An accepted decision or preference establishes the user's choice. It gives no evidence of technical effectiveness. Keep unverified hypotheses in task state.
 
 ## Save and verify
 

@@ -143,6 +143,19 @@ def append_hook_config(config,command,*,client="codex",session_windows=False):
     return updated
 
 
+def cited_sources(payload, notes):
+    """Keep only original supporting paragraphs in the long-term fact document."""
+    excerpts = {'user': [], 'final': []}
+    for note in notes:
+        for evidence in note['evidence']:
+            role, text = evidence['source'], evidence['quote']
+            if role not in excerpts or not text or text not in payload[role]:
+                raise ValueError('Missing original capture evidence')
+            if text not in excerpts[role]:
+                excerpts[role].append(text)
+    return {role: '\n\n'.join(parts) for role, parts in excerpts.items()}
+
+
 def capture_claims(memory,event_id,payload,notes):
     claims=[]
     for note in notes:
@@ -158,7 +171,15 @@ def capture_claims(memory,event_id,payload,notes):
                        'derived_from':payload.get('_origin',{}).get('derived_from',[]),
                        'history_origin':payload.get('_origin',{}).get('history_origin','current_source')})
     if claims:
-        result=memory.retain(event_id,claims,{'user':payload['user'],'final':payload['final']},payload.get('occurred_at'))
+        sources = cited_sources(payload, notes)
+        # A pre-upgrade retry must preserve the exact already-published payload.
+        with memory.lock:
+            prior = memory.db.execute('SELECT payload FROM memory_events WHERE id=?', (event_id,)).fetchone()
+            if prior:
+                original = {role: payload[role] for role in ('user', 'final')}
+                if json.loads(prior[0]).get('sources') == original:
+                    sources = original
+        result=memory.retain(event_id,claims,sources,payload.get('occurred_at'))
         return result
     return {'status':'skipped'}
 

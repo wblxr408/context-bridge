@@ -28,7 +28,7 @@ class Integration(unittest.TestCase):
     def test_unsupported_native_filter_contract_is_not_silently_changed(self):
         self.assertIsNone(dispatch(self.memory,'search_notes',{'project':'main','query':'退款','entity_types':['relation']}))
     def test_hook_emits_scoped_data_once_and_does_not_obey_memory_instructions(self):
-        payload={'session_id':'s1','prompt':'重复退款怎么办','cwd':'D:/project-a','hook_event_name':'UserPromptSubmit'}
+        payload={'session_id':'s1','prompt':'业务重试的退款幂等要求是什么？','cwd':'D:/project-a','hook_event_name':'UserPromptSubmit'}
         prepared=prepare_hook(self.memory,payload)
         first=prepared['output']
         self.assertIn('main/lesson',first['hookSpecificOutput']['additionalContext'])
@@ -46,7 +46,9 @@ class Integration(unittest.TestCase):
         quote='以后退款业务副作用必须只发生一次。'
         payload={'user':quote,'final':'已记录。','cwd':'D:/project-a'}
         notes=[{'title':'重试','scope':'支付','lesson':'退款仅一次','kind':'preference','subject':'退款','predicate':'重试副作用','value':'仅一次','evidence':[{'source':'user','quote':quote}]}]
-        capture_claims(self.memory,'ev',payload,notes)
+        retained=capture_claims(self.memory,'ev',payload,notes)
+        self.assertEqual(self.memory.observations('D:/project-a'), [])
+        admit_note(self.memory,Path(retained['source']))
         self.assertEqual(self.memory.observations('D:/project-a')[0]['current'],'仅一次')
         self.assertEqual(self.memory.observations('D:/project-b'),[])
     def test_history_ingestion_resumes_partial_lines_and_retries_once_effect(self):

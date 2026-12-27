@@ -265,7 +265,7 @@ def _event_outcome(entry, output):
 
 def validate_result(batch, result):
     from otari_gateway import validate_json, GatewayError
-    from listener import validate_notes
+    from listener import publication_judgment
     contract = json.loads(batch['contract'])
     try:validate_json(result, contract['schema'])
     except GatewayError as exc:raise ValueError(str(exc)) from exc
@@ -288,7 +288,7 @@ def validate_result(batch, result):
             for note in output['notes']:
                 if any(q['quote'] not in entry['event'][q['source']] for q in note['evidence']):
                     raise ValueError('Returned quote is outside the frozen input window')
-        validate_notes(output, entry['_payload'], entry['existing_notes'])
+        by_id[entry['id']] = publication_judgment(output, entry['_payload'], entry['existing_notes'])
     return entries, by_id
 
 

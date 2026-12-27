@@ -54,9 +54,9 @@ class CaptureOutput(unittest.TestCase):
             result=fixture.result_for(request)
             events={row['id']:row for row in result['events']}
             events[deferred].update(notes=[],reason='deferred_output_budget')
-            events[empty].update(notes=[],reason='no_durable_evidence')
+            self.assertNotIn(empty, events, 'An explicitly temporary demo should not consume a judgment slot')
             events[false_negative].update(notes=[],reason='no_durable_evidence')
-            return {'events':[events[x] for x in (deferred,retained,empty,false_negative)]},{'input_tokens':50,'output_tokens':55}
+            return {'events':[events[x] for x in (deferred,retained,false_negative)]},{'input_tokens':50,'output_tokens':55}
         with patch.object(listener,'judge',side_effect=classify) as provider:
             for _ in range(6): self.service.process_one()
         self.assertEqual(provider.call_count,1)
@@ -67,7 +67,7 @@ class CaptureOutput(unittest.TestCase):
             self.assertEqual(rows[identity]['state'],'needs_review')
             self.assertEqual(json.loads(rows[identity]['result'])['capture_outcome']['disposition'],status)
             self.assertIn(expected[identity][1],json.loads(rows[identity]['payload'])['user'])
-        self.assertEqual(rows[empty]['state'],'skipped')
+        self.assertEqual(rows[empty]['state'],'filtered')
         status=capture_batches.status(self.service.store)['batches'][0]
         self.assertEqual(status['outcomes'][missing]['disposition'],'missing_event')
         self.assertEqual(status['outcomes'][deferred]['disposition'],'deferred_output_budget')

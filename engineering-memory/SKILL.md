@@ -1,6 +1,6 @@
 ---
 name: engineering-memory
-description: Retrieve personal engineering history and capture reusable lessons in Basic Memory at task decisions, verification results, corrections, and handoffs.
+description: Retrieve engineering history from Basic Memory and retain lasting preferences, verified reusable lessons and consequential ongoing constraints. Skip one-off task details and routine acceptance results by default.
 ---
 
 # Engineering memory
@@ -10,7 +10,7 @@ Use the existing `basic-memory` MCP service, project `main`. The confirmed local
 Load only the relevant procedure, and reuse it within the task:
 
 - **Recall:** Before relying on personal engineering history or making a consequential technical decision, read [retrieval](references/retrieval.md). Reuse applicable notes already read; changed scope or evidence can trigger a new search.
-- **Capture:** When verification, a clarified failure, a decision change, user correction, milestone, or handoff yields a potentially reusable lesson, read [capture](references/capture.md) before deciding whether and how to save. At task completion, check for formed conclusions not yet captured. The background listener may reconcile changed files periodically; do not repeatedly re-evaluate unchanged conversations.
+- **Capture:** Read [capture](references/capture.md) before writing. Honor explicit save requests. Otherwise save only a lasting user preference, verified reusable lesson or continuing constraint that changes a concrete future decision. Skip one-off tasks, routine acceptance results and temporary choices. Keep handoffs in task state.
 - **Background listener:** For multi-client monitoring, status, source configuration, budgets, or stop/start, read [listener operations](references/listener.md). The user has authorized Codex and Claude Code sources plus periodic incremental reconciliation.
 - **Connection failure:** If native tools are missing or cannot connect, read [connection fallback](references/connection.md). Its local helper uses the same MCP service and supports read-only retrieval.
 

@@ -37,7 +37,9 @@ def reconcile(memory,limit=32):
                         # Unknown or changed manual content never inherits a job's authority.
                         if meta.get('memory_event'):
                             stored=meta.get('memory_payload',{})
-                            if stored.get('sources')!={'user':p['user'],'final':p['final']}:raise ValueError('Retained sources differ')
+                            from memory_integration import cited_sources
+                            if stored.get('sources') not in ({'user':p['user'],'final':p['final']}, cited_sources(p, notes)):
+                                raise ValueError('Retained sources differ')
                             from memory_runtime import markdown
                             expected='\n\n'.join(c['value']+'\n\n> '+c['quote'] for c in stored['claims'])
                             if n['content'].strip()!=expected.strip():raise ValueError('Retained body differs')

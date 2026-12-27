@@ -1,9 +1,9 @@
 """Cheap evidence-preserving triage and fair scheduling in the existing jobs owner."""
 import json,re,time
-from admission import POLICY,durable_note,user_units
+from admission import POLICY,continuing_declaration,durable_note,reusable_evidence,user_units
 from learning_origin import project_candidate
-from task_experience import task_payload
-TRIAGE=POLICY+':terminal-task-v3'
+from task_experience import paragraphs,task_payload
+TRIAGE=POLICY+':lasting-capture-v1'
 
 def generated(payload):
     """Client envelopes are evidence of a run, never the owner's declaration."""
@@ -60,15 +60,11 @@ def triage(payload):
             notes.append(n)
             if len(notes)==3:break
     if notes:return 'ready_to_save','direct_explicit_language_preference',notes
-    text=p.get('user','')+'\n'+p.get('final','')
-    # Require a formed reusable signal, rather than every 'done/fixed' progress log.
-    durable=re.search(r'根因|原因是|教训|失败原因|root cause|because|workaround|以后|今后|长期|默认|决定|from now on|by default|we decided',text,re.I)
-    verified=re.search(r'验证通过|测试通过|已验证|验证结果|\bpassed\b|\bverified\b',text,re.I)
-    if not durable and not verified:return 'filtered','task_or_progress_without_reusable_evidence',[]
-    continuing=re.search(r'以后|今后|长期|默认|决定|确定采用|统一采用|from now on|by default|we decided',p.get('user',''),re.I)
-    cause=re.search(r'根因|原因是|失败原因|root cause|workaround',text,re.I)
-    action=re.search(r'已修复|修复了|修复后|已解决|改为|回退|fixed|resolved|implemented',text,re.I)
-    if not continuing and not (cause and action and verified):return 'filtered','no_verified_event_basis',[]
+    # The same evidence threshold applies before dispatch and at publication.
+    units = user_units(p.get('user', ''))
+    continuing = any(continuing_declaration(unit) for unit in units)
+    if not continuing and not any(reusable_evidence(unit) for unit in units + paragraphs(p.get('final', ''))):
+        return 'filtered','no_verified_event_basis',[]
     if not continuing and p.get('task_case',{}).get('outcome') not in {'success','failure'}:
         return 'filtered','task_outcome_unconfirmed',[]
     return 'queued','semantic_review_required',[]

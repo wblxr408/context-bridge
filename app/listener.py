@@ -62,9 +62,11 @@ def content_text(content):
 
 
 def meaningful(user, final):
+    from admission import continuing_declaration, reusable_evidence
     text = user + '\n' + final
-    explicit = len(user.strip()) >= 20 and bool(re.search(r'以后|始终|约定|偏好|记住|from now on|always|prefer',user,re.I))
-    return explicit or (len(text.strip()) >= 100 and bool(SIGNAL.search(text)))
+    explicit = len(user.strip()) >= 12 and bool(re.search(r'以后|今后|始终|约定|偏好|记住|from now on|always|prefer',user,re.I))
+    return (explicit or (len(text.strip()) >= 100 and bool(SIGNAL.search(text)))
+            or continuing_declaration(user) or reusable_evidence(user) or reusable_evidence(final))
 
 
 def _end_turn(context):
@@ -441,10 +443,34 @@ def validate_notes(result, payload, existing):
             raise ValueError('Unknown related note')
         if SENSITIVE.search(json.dumps(note,ensure_ascii=False)):
             raise ValueError('Sensitive-looking value rejected')
-        from admission import durable_note
+        from admission import durable_note, require_reusable_lesson
         durable_note(note,payload)
+        require_reusable_lesson(note)
         approved.append(note)
     return approved
+
+
+def publication_judgment(result, payload, existing):
+    """Drop task-only siblings without hiding invalid sources or retrying a paid batch."""
+    from admission import TaskOnly
+    try:
+        kept = validate_notes(result, payload, existing)
+    except TaskOnly:
+        kept = []
+        for note in result['notes']:
+            try:
+                kept.extend(validate_notes({'notes': [note]}, payload, existing))
+            except TaskOnly:
+                continue
+    # The extractive contract requires a self-contained value. Do not copy
+    # unrelated paragraphs from the same task into evidence or fact metadata.
+    kept = [{**n, 'evidence': [q for q in n['evidence'] if q['quote'] == n['value']]} for n in kept]
+    if kept == result['notes']:
+        return result
+    filtered = {**result, 'notes': kept}
+    if not kept and result.get('reason') not in {'deferred_output_budget', 'deferred_input_window', 'deferred_review'}:
+        filtered['reason'] = 'no_durable_evidence'
+    return filtered
 
 
 def save_notes(config, jid, payload, notes):
@@ -834,8 +860,14 @@ class Service:
                         db.execute('INSERT INTO admission_rejudgments VALUES(?,?,?)',(jid,job['result'],time.time()))
                         db.execute("UPDATE jobs SET state='queued',result=NULL,available=? WHERE id=? AND state='ready_to_save'",(time.time(),jid))
                     return
+                # Also gate judgments queued before this retention change.
+                judgment = publication_judgment(envelope['judgment'],payload,envelope['existing'])
+                notes = judgment['notes']
+                if judgment is not envelope['judgment']:
+                    envelope['judgment'] = judgment
+                    envelope['capture_outcome'] = {'disposition':'retained' if notes else 'no_durable_evidence',
+                                                   'complete':True,'notes':len(notes)}
                 with db: db.execute("UPDATE jobs SET result=? WHERE id=? AND state='ready_to_save'",(json.dumps(envelope,ensure_ascii=False),jid))
-                notes=validate_notes(envelope['judgment'],payload,envelope['existing'])
                 if self._stop_requested():return
                 if ingest_delivery.checkpoint(self.store,jid,'saving',expected='ready_to_save'):return
                 files=save_notes(self.config,jid,payload,notes)
