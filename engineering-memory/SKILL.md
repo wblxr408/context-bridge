@@ -5,6 +5,8 @@ description: Retrieve engineering history from Basic Memory and retain lasting p
 
 # Engineering memory
 
+只在当前任务需要时使用最新有效结论。每条结论写一次，保留条件和例外。更正后用最终说法，旧称、聊天经过和重复引文留在历史资料中。
+
 Use the existing `basic-memory` MCP service, project `main`. The confirmed local vault is `C:/Users/wblxr/basic-memory`. The unrelated `memory` server is not this knowledge base. This skill guides the agent; Basic Memory provides storage, indexing, and tools. Plugin SessionStart/PreCompact hooks supply lifecycle context, not autonomous evaluation of every conversation event.
 
 Load only the relevant procedure, and reuse it within the task:

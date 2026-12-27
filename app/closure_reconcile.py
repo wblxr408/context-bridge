@@ -40,9 +40,9 @@ def reconcile(memory,limit=32):
                             from memory_integration import cited_sources
                             if stored.get('sources') not in ({'user':p['user'],'final':p['final']}, cited_sources(p, notes)):
                                 raise ValueError('Retained sources differ')
-                            from memory_runtime import markdown
-                            expected='\n\n'.join(c['value']+'\n\n> '+c['quote'] for c in stored['claims'])
-                            if n['content'].strip()!=expected.strip():raise ValueError('Retained body differs')
+                            from conclusions import fact_body
+                            if n['content'].strip() not in (fact_body(stored['claims']).strip(),fact_body(stored['claims'],legacy=True).strip()):
+                                raise ValueError('Retained body differs')
                             if any(c['value'] not in {x['value'] for x in notes} for c in stored['claims']):raise ValueError('Unreviewed retained claim')
                             outcome='accepted' if notes and all(x['kind']=='preference' for x in notes) else 'needs_review'
                             reason='Validated original completed event and exact retained source; technical claims still require validation'

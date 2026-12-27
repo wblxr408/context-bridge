@@ -443,10 +443,18 @@ def validate_notes(result, payload, existing):
             raise ValueError('Unknown related note')
         if SENSITIVE.search(json.dumps(note,ensure_ascii=False)):
             raise ValueError('Sensitive-looking value rejected')
-        from admission import durable_note, require_reusable_lesson
+        from admission import TaskOnly, durable_note, has_revision_narrative, require_reusable_lesson
         durable_note(note,payload)
         require_reusable_lesson(note)
-        approved.append(note)
+        # These fields also become retrieval keys or fact qualifiers. Removing
+        # one could change applicability, so decline the item if it is mixed.
+        if any(has_revision_narrative(note.get(field, '')) for field in
+               ('title', 'subject', 'predicate', 'scope', 'limitations')):
+            raise TaskOnly('Capture fields contain revision history')
+        # All submitted evidence has been checked above. Only the independent
+        # original paragraph belongs in a retained claim or its source list.
+        approved.append({**note, 'lesson': note['value'],
+                         'evidence': [q for q in quotes if q['quote'] == note['value']]})
     return approved
 
 
@@ -462,9 +470,6 @@ def publication_judgment(result, payload, existing):
                 kept.extend(validate_notes({'notes': [note]}, payload, existing))
             except TaskOnly:
                 continue
-    # The extractive contract requires a self-contained value. Do not copy
-    # unrelated paragraphs from the same task into evidence or fact metadata.
-    kept = [{**n, 'evidence': [q for q in n['evidence'] if q['quote'] == n['value']]} for n in kept]
     if kept == result['notes']:
         return result
     filtered = {**result, 'notes': kept}

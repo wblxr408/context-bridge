@@ -12,6 +12,7 @@ import sqlite3
 import threading
 from urllib.parse import unquote, urlparse
 from task_experience import exact_quote, require_outcome
+from conclusions import after_revision, has_revision_narrative, live_proof
 
 POLICY='knowledge-admission-v3'
 _REVIEW_TABLE = '''CREATE TABLE IF NOT EXISTS admission_reviews(
@@ -82,6 +83,8 @@ def attach(db,notes):
             same=r['document']==doc
             n['_doc_sha']=sha256(doc.encode('utf-8')).hexdigest()
         proof=json.loads(r['evidence']) if same else []
+        if same and r['decision']=='accepted':
+            proof=live_proof(proof,n['content'])
         n['_admission']={'decision':r['decision'] if same else 'candidate',
             'reason':r['reason'] if same else 'Document changed after review' if r else 'No source-bound admission review',
             'review_id':r['id'] if r else None,'evidence':proof}
@@ -200,6 +203,10 @@ def durable_note(note,payload):
         raise ValueError('Accepted choice needs direct decision-maker evidence')
     if basis=='consequential_decision' and (note['kind']!='decision' or not _DECISION.search(quote)):
         raise ValueError('A requested action alone does not establish a durable decision')
+    if basis in {'consequential_decision','explicit_future_preference'}:
+        units=user_units(payload.get('user',''),include_revisions=True)
+        if value in units and value not in after_revision(units):
+            raise TaskOnly('A later revision requires a new independent declaration')
     if basis=='consequential_decision' and (quote!=value or quote not in user_units(payload.get('user',''))):
         raise ValueError('Decision authority needs a complete independent user declaration')
     if note['kind']=='preference':
@@ -214,9 +221,11 @@ def durable_note(note,payload):
         # generated universal statement replacing the quoted limited statement.
         if _NEGATED.search(quote):
             raise ValueError('One-off or negated preference is task history')
+    if has_revision_narrative(value):
+        raise TaskOnly('Keep an independent final conclusion, not a revision narrative')
     return note
 
-def user_units(user):
+def user_units(user, *, include_revisions=False):
     """Whole independent paragraphs; retain negation/conditions and skip quoted data."""
     units=[];fenced=False;buffer=[];reference=False
     for line in user.splitlines()+['']:
@@ -234,7 +243,7 @@ def user_units(user):
                     if len(combined)<=1800:units.append(combined)
                 else:units.append(unit)
         else:buffer.append(line)
-    return units
+    return units if include_revisions else after_revision(units)
 
 def preference_scope(quote,cwd):
     limited=re.search(r'仅|只(?:在|限|适用)|本项目|(?:不要|不应|无需|不是|并非|不能|不得).{0,12}(?:所有项目|全局)|除.{0,40}外|不包括|不适用|not.*all projects|only|except',quote,re.I)

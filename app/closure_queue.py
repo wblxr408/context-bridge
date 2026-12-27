@@ -1,6 +1,6 @@
 """Cheap evidence-preserving triage and fair scheduling in the existing jobs owner."""
 import json,re,time
-from admission import POLICY,continuing_declaration,durable_note,reusable_evidence,user_units
+from admission import POLICY,continuing_declaration,durable_note,has_revision_narrative,reusable_evidence,user_units
 from learning_origin import project_candidate
 from task_experience import paragraphs,task_payload
 TRIAGE=POLICY+':lasting-capture-v1'
@@ -31,8 +31,8 @@ def triage(payload):
         return 'import_review_required','independent_source_review',[]
     if not meaningful(p.get('user',''),p.get('final','')):return 'filtered','no_durable_signal',[]
     notes=[]
+    units=[unit for unit in user_units(p.get("user","")) if not has_revision_narrative(unit)]
     if p.get('kind') in {'codex','claude'}:
-        units=user_units(p.get("user",""))
         # Explicit scoped declaration, no quoted or inferred policy. Keep the
         # entire sentence including its limits and never promote a quoted task.
         if len(units)==1 and units[0]==p["user"].strip() and p.get("cwd"):
@@ -61,9 +61,9 @@ def triage(payload):
             if len(notes)==3:break
     if notes:return 'ready_to_save','direct_explicit_language_preference',notes
     # The same evidence threshold applies before dispatch and at publication.
-    units = user_units(p.get('user', ''))
     continuing = any(continuing_declaration(unit) for unit in units)
-    if not continuing and not any(reusable_evidence(unit) for unit in units + paragraphs(p.get('final', ''))):
+    if not continuing and not any(reusable_evidence(unit) and not has_revision_narrative(unit)
+                                  for unit in units + paragraphs(p.get('final', ''))):
         return 'filtered','no_verified_event_basis',[]
     if not continuing and p.get('task_case',{}).get('outcome') not in {'success','failure'}:
         return 'filtered','task_outcome_unconfirmed',[]

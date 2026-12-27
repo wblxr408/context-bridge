@@ -670,7 +670,8 @@ class MemoryRuntime:
                 if not active:
                     lifecycle_filtered+=1
                     continue
-                note = dict(note,content='\n\n'.join(h['value']+'\n\n> '+h['quote'] for h in active))
+                from conclusions import fact_body
+                note = dict(note,content=fact_body(active))
                 if not include_history:
                     note['evidence_sources']=sorted(proofs[event])
                     # Each value and quote has already passed current_content on the
@@ -1244,7 +1245,8 @@ class MemoryRuntime:
                 raise ConflictError('Managed event destination contains a human-authored note')
             raw = self._event_document(event_id,payload)
             # Publish authoritative source before caching; retry rebuilds a missing cache.
-            if not target.is_file() or target.read_text(encoding='utf-8')!=raw:
+            existing = target.read_text(encoding='utf-8') if target.is_file() else None
+            if existing != raw and not (row and existing == self._event_document(event_id,payload,legacy=True)):
                 atomic_text(target, raw)
             self.catalog_changed(self._event_path(event_id))
             with self.db:
@@ -1379,7 +1381,8 @@ class MemoryRuntime:
         for path in self._managed_path('engineering/observations','.boundary').parent.glob('*.md'):
             if path.name not in keep and canonical_path(path).is_relative_to(self.vault) and parse_note(path,self.vault)['meta'].get('managed_by')=='engineering-memory':path.unlink()
 
-    def _event_document(self, event_id, payload):
+    def _event_document(self, event_id, payload, *, legacy=False):
+        from conclusions import fact_body
         claims=payload['claims']
         return markdown({'title': claims[0]['subject'] + '：' + claims[0]['predicate'],
                             'type': 'memory_fact', 'knowledge_kind':claims[0].get('kind','fact'), 'status': 'accepted' if all(c['source']=='user' and c.get('authority',True) for c in claims) else 'experimental',
@@ -1389,7 +1392,7 @@ class MemoryRuntime:
                             'source_event':event_id,
                             'derived_from':list(dict.fromkeys(ref for c in claims for ref in c.get('derived_from',[]) if isinstance(ref,str)))[:32],
                             'history_origin':'retained_fact'},
-                           '\n\n'.join(c['value'] + '\n\n> ' + c['quote'] for c in claims))
+                           fact_body(claims,legacy=legacy))
 
     def forget_event(self, event_id):
         with self.lock:
@@ -1405,7 +1408,8 @@ class MemoryRuntime:
                 try:expected=self._event_document(event_id,payload)
                 except (KeyError,IndexError,TypeError,AttributeError) as exc:
                     raise ConflictError('Fact evidence requires manual review') from exc
-                if target.read_text(encoding='utf-8')!=expected:
+                actual=target.read_text(encoding='utf-8')
+                if actual!=expected and actual!=self._event_document(event_id,payload,legacy=True):
                     raise ConflictError('The fact has been edited since publication')
                 target.unlink()
             self.catalog_changed(target)

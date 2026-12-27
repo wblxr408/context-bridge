@@ -120,6 +120,12 @@ class NoteCatalog:
             db.execute("INSERT INTO memory_catalog_index_policy VALUES('reviewed-relations-v1')")
         from knowledge_units import install
         install(db)
+        if not db.execute("SELECT 1 FROM memory_catalog_index_policy WHERE name='reviewed-conclusions-v1'").fetchone():
+            db.execute("""INSERT OR IGNORE INTO memory_catalog_index_pending
+                          SELECT path FROM admission_reviews WHERE decision='accepted'
+                          AND id IN (SELECT max(id) FROM admission_reviews GROUP BY path)""")
+            db.execute("INSERT OR IGNORE INTO memory_catalog_index_policy VALUES('reviewed-conclusions-v1')")
+            db.execute('UPDATE memory_catalog_state SET revision=revision+1')
         db.commit()
 
     def _relative(self, path):

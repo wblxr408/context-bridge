@@ -1,5 +1,7 @@
 ## Proactive retrieval
 
+Use the smallest current conclusion that affects this request. Check both subject and purpose. A company name appearing in a reference list does not make the whole list relevant to a question about that company. Retain relevant limitations. Consult earlier wording and review history only for a history, change or evidence question, or when needed to resolve a concrete conflict.
+
 - Retrieve before answering questions about previous decisions, work, or user conventions, and before resuming work that depends on that history. Explicit user requests to retrieve always trigger retrieval.
 - At the start of project implementation, diagnosis, planning, research, review, or technical questions that plausibly depend on personal engineering knowledge, retrieve relevant decisions, constraints, and pitfalls before planning or answering. Generic explanations, trivial chat, copy edits, and tasks with no plausible dependency on personal history can skip retrieval.
 - Before consequential decisions about architecture, technology, frameworks, libraries, packaging, deployment, databases, concurrency, performance, security, builds, or CI/CD, ensure the relevant history has been retrieved and read.

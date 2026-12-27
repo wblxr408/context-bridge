@@ -161,7 +161,8 @@ def select_rows(memory, scope, prompt, rows, payload, *, deadline=None):
 
         from knowledge_feedback import owner_effects
         effects=owner_effects(memory.db,scope)
-        selected = [by_path[r["path"]] for r in rows if r["path"] in by_path]
+        selected = [by_path[r["path"]] for r in rows
+                    if r["path"] in by_path and task.allows_automatic(by_path[r["path"]])]
         originals = {r["path"]: r for r in rows}
         restricted=set()
         for n in selected:

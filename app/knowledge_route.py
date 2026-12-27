@@ -107,8 +107,8 @@ class ReviewMatcher:
             self.positions[term] = spans
         return self.positions[term]
 
-    def accepts(self, facets):
-        groups = tuple(tuple(t for t in group[:16] if isinstance(t, str) and 2 <= len(t) <= 48)
+    def accepts(self, facets, *, max_terms=16):
+        groups = tuple(tuple(t for t in group[:max_terms] if isinstance(t, str) and 2 <= len(t) <= 48)
                        for group in facets if isinstance(group, list))
         if len(groups) != len(facets) or not all(groups):
             return False
@@ -178,6 +178,7 @@ class Task:
     terms: frozenset
     workspace: str
     explicit: bool
+    anchors: tuple = ()
 
     @classmethod
     def from_prompt(cls, question, scope, stage=None):
@@ -192,12 +193,38 @@ class Task:
             op="code"
         words=subject(q,workspace) if op=="research" else q
         terms = distinctive(set(tokens(words)) - COMMON - set(tokens(workspace)))
-        return cls(q, op, frozenset(terms), workspace,
-                   bool(literal_anchors(question) or _EXPLICIT_RE.search(question)))
+        anchors = literal_anchors(question)
+        return cls(q, op, frozenset(terms), workspace, bool(anchors or _EXPLICIT_RE.search(question)), anchors)
 
     @cached_property
     def wanted(self):
         return domains(self.question)
+
+    @cached_property
+    def matcher(self):
+        return ReviewMatcher(self.question)
+
+    def allows_automatic(self, note):
+        """An optional source-bound review can narrow delivery, never grant access.
+
+        Each alternative needs independent signals (e.g. a subject AND its intended
+        use). A company in a list or a literal search hit alone is insufficient.
+        """
+        review = note.get("_admission", {})
+        proof = review.get("evidence")
+        if not isinstance(proof, dict) or "automatic_when" not in proof:
+            return True
+        alternatives = proof["automatic_when"]
+        if review.get("decision") != "accepted" or not isinstance(alternatives, list) or len(alternatives) > 8:
+            return False
+        exclusions = proof.get("automatic_exclude", [])
+        if (not isinstance(exclusions, list) or len(exclusions) > 32 or
+                any(not isinstance(term, str) or not 2 <= len(term) <= 48 or self.matcher.locations(term)
+                    for term in exclusions)):
+            return False
+        return any(isinstance(groups, list) and 2 <= len(groups) <= 4
+                   and all(isinstance(group, list) and 1 <= len(group) <= 32 for group in groups)
+                   and self.matcher.accepts(groups, max_terms=32) for groups in alternatives)
 
     @cached_property
     def named_subject(self):
@@ -252,6 +279,11 @@ class Task:
         if self.explicit:
             if count>1 and not topical:
                 return None
+            # Quoting an item should not pull every global list containing it
+            # into the prompt. Keep literal tool paths and error identifiers.
+            if global_note and not titles-WEAK and not workflow:
+                if not any(anchor in folded.replace("\\", "/") for anchor in self.anchors):
+                    return None
         elif not prior and not workflow and not reviewed:
             if self.stage=="research" and NEGATIVE_ADOPTION.search(folded) and not NEGATIVE_ADOPTION.search(self.question):
                 if not strong:
@@ -276,7 +308,7 @@ class Task:
                         return None
                 if count>1 and not topical and len(titles-WEAK)<2:
                     return None
-            if global_note and not semantic:
+            if global_note:
                 wanted,actual=self.wanted,domains(title)
                 if wanted and actual and not wanted.intersection(actual):
                     return None

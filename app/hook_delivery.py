@@ -276,7 +276,7 @@ def _prepare(memory, payload, max_chars, max_bytes, *, deadline, mode):
     if mode not in {'adaptive','text'}:
         raise ValueError('Optional Hook mode must be adaptive or text')
     if deadline is not None and time.monotonic()>=deadline:return empty
-    policy = POLICY+':subject-v2:'+mode
+    policy = POLICY+':subject-v3:'+mode
     generation=payload.get('context_generation',0)
     client=payload.get('_native_hook_client') or ('codex' if payload.get('_native_codex_hook') is True else None)
     if client in ('codex','claude'):

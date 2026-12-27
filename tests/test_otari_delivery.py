@@ -46,10 +46,14 @@ class DeliveryContract(unittest.TestCase):
         self.assertEqual(flow.run(task['id'])['status'], 'completed')
 
     def test_latest_explicit_correction_is_the_current_evidence(self):
+        from admission_fixture import admit_note
         for event_id, date, text in [('old', '2026-11-01T00:00:00Z', 'Refund policy: use the initial operation token.'),
                                      ('new', '2026-11-02T00:00:00Z', 'Refund policy: use the corrected stable business key.')]:
-            self.memory.retain(event_id, [{'subject': 'Refund policy', 'predicate': 'identity',
+            saved = self.memory.retain(event_id, [{'subject': 'Refund policy', 'predicate': 'identity', 'kind': 'preference',
                 'value': text, 'quote': text, 'source': 'user', 'authority': True, 'scope': 'global'}], {'user': text, 'final': ''}, date)
+            # Authority metadata alone cannot promote a fact into a current answer.
+            self.assertNotIn(text, [r['current'] for r in self.memory.observations()])
+            admit_note(self.memory, Path(saved['source']), 'global')
         flow = self.workflow()
         result = flow.run(flow.create('refund policy identity')['id'])
         self.assertEqual(result['status'], 'completed')
@@ -58,7 +62,7 @@ class DeliveryContract(unittest.TestCase):
         self.assertEqual([x['event_id'] for x in evidence['current_evidence']], ['new'])
 
     def test_extraction_recovery_retains_one_event_after_partial_publication(self):
-        text = 'Refund policy requires exactly one business effect per operation.'
+        text = 'From now on, for all projects, always require one business effect per refund operation.'
         base = self.factory
         extraction_count = []
         class ExtractingGateway:
@@ -68,7 +72,8 @@ class DeliveryContract(unittest.TestCase):
                     note = {'title': 'Refund policy', 'kind': 'preference', 'scope': 'global',
                         'lesson': text, 'limitations': 'Applies to refunds.', 'related_path': '',
                         'subject': 'Refund policy', 'predicate': 'business effect', 'value': text,
-                        'evidence': [{'source': 'user', 'quote': text}]}
+                        'evidence': [{'source': 'user', 'quote': text}],
+                        'durability': 'explicit_future_preference', 'durability_quote': text}
                     value = {'reason': 'Explicit user policy', 'notes': [note]}
                     return GatewayReply(json.dumps(value), value,
                         {'input_tokens': 10, 'output_tokens': 5, 'otari': {'cost_usd': None}}, ())
@@ -76,9 +81,13 @@ class DeliveryContract(unittest.TestCase):
         self.factory = lambda config: ExtractingGateway()
         flow = self.workflow()
         task = flow.create('refund policy', event={'user': text, 'final': ''})
-        original = self.memory.page
-        with patch.object(self.memory, 'page', side_effect=RuntimeError('simulated interruption after retain')):
+        retain = self.memory.retain
+        def interrupt_after_publication(*args, **kwargs):
+            retain(*args, **kwargs)
+            raise RuntimeError('simulated interruption before recording the result')
+        with patch.object(self.memory, 'retain', side_effect=interrupt_after_publication):
             self.assertEqual(flow.run(task['id'])['status'], 'paused')
+        self.assertEqual(self.memory.db.execute('SELECT count(*) FROM memory_events').fetchone()[0], 1)
         self.assertEqual(flow.run(task['id'])['status'], 'completed')
         self.assertEqual(len(extraction_count), 1)
         self.assertEqual(self.memory.db.execute('SELECT count(*) FROM memory_events').fetchone()[0], 1)

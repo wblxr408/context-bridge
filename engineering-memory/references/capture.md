@@ -12,7 +12,7 @@ Skip one-off requirements, temporary choices, routine acceptance results, progre
 
 Honor explicit requests to save particular material within the authorized scope. Preserve the requested purpose and time limits. An explicit archive request does not establish a standing rule. Use task or checkpoint state for unfinished work and handoffs. Never store credentials or secrets.
 
-At completion consider only new, unrecorded conclusions. Correct superseded knowledge with evidence and the reason for the change. Use the existing listener and incremental reconciliation. Do not re-evaluate unchanged conversations on a timer or trigger a model call merely because a session started or a periodic check ran.
+At completion consider only new, unrecorded conclusions. Update the existing fact in place. State the final value once, with the conditions, exclusions and uncertainty that affect a future action. Keep provenance and the reason for correction in review evidence or history. Omit mistaken names, who clarified what, chat timestamps, duplicate observation bullets and incidental tasks from the current text. Preserve dates when the date itself determines validity. Never remove a real exception because it has a correction label. For automatic capture, skip an ambiguous mixed paragraph if no independent, directly supported final statement remains. Use the existing listener and incremental reconciliation. Do not re-evaluate unchanged conversations on a timer or trigger a model call merely because a session started or a periodic check ran.
 
 ## Scope and evidence
 
@@ -24,7 +24,7 @@ Limit verification claims to the tested behavior. An accepted decision or prefer
 
 ## Save and verify
 
-For a qualifying event, extract the conclusion, search for matching notes (or reuse an already established match), read candidates, then update or create the smallest useful note and verify the saved content. The user authorizes proactive local capture under these rules; do not ask for routine confirmation. Preserve unrelated content and explain corrections to prior conclusions. Do not send or share notes externally without authorization.
+For a qualifying event, extract the conclusion, search for matching notes (or reuse an already established match), read candidates, then update or create the smallest useful note and verify the saved content. The user authorizes proactive local capture under these rules; do not ask for routine confirmation. Preserve unrelated content. Explain a material change in the reply when needed. Do not send or share notes externally without authorization.
 
 Prefer Basic Memory write/edit tools. If those tools are unavailable, the confirmed local Markdown vault may be edited with normal file tools and then read through Basic Memory to confirm visibility; the read-only query helper cannot perform writes. If deduplication or verification is unavailable, preserve a task-local draft or explicitly pending capture and report its status, rather than claiming an indexed save. Avoid silently creating duplicates during an outage.
 
