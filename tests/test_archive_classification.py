@@ -147,6 +147,37 @@ class ArchiveResults(unittest.TestCase):
         self.assertEqual(items[method]['memory_scope'],'global')
         self.assertFalse(self.memory.recall('核对页码',scope='D:/other',mode='text')['results'])
 
+    def test_search_cache_and_versions_are_history_not_more_project_conclusions(self):
+        path=self.save('lesson.md','ORBIT refund has one business effect.',scope='D:/shop',
+                       status='accepted',permalink='main/lesson')
+        from admission_fixture import admit_note
+        admit_note(self.memory,path)
+        self.memory.catalog_changed(path)
+        self.read()
+        def publish():
+            page=self.memory.page('Refund rule','ORBIT',scope='D:/shop',refresh=True)
+            self.assertEqual(page['status'],'current',page)
+            self.assertIn('business effect',page['content'])
+            self.service._refresh_archive(reconcile=True)
+            return [v for k,v in self.read().items() if k.startswith('engineering/knowledge-pages/')]
+        cards=publish()
+        self.assertEqual(len(cards),2)
+        for row in cards:
+            self.assertEqual((row['scope_label'],row['archive_kind']),('shop','snapshot'))
+            self.assertTrue(row['archived'])
+            self.assertNotIn('business effect',row['display_content'])
+        self.assertEqual(len(publish()),3)
+        version=next(self.vault.glob('engineering/knowledge-pages/*/versions/*.md'))
+        with version.open('a',encoding='utf8') as stream:
+            stream.write('\n\n人工补充，不能当作原缓存。')
+        self.service._refresh_archive(reconcile=True)
+        changed=self.read()[version.relative_to(self.vault).as_posix()]
+        self.assertEqual(changed['memory_scope'],'unknown')
+        self.assertFalse(changed.get('archived'))
+        self.assertNotIn('business effect',changed['display_content'])
+        self.assertFalse(self.read()['lesson.md'].get('archived'))
+        self.assertEqual(len(self.memory.recall('ORBIT',scope='D:/shop',mode='text')['results']),1)
+
     def test_derived_pages_excluded_from_recall_keep_their_archive_cards(self):
         name='engineering/knowledge-pages/group/notes.md'
         p=self.save(name,'组合资料含原始索引。',type='knowledge_page',managed_by='engineering-memory')
@@ -219,6 +250,21 @@ class ArchiveResults(unittest.TestCase):
         first,second=items['40-Automatic/delta.md'],items['projects/second/n.md']
         self.assertEqual(first['memory_scope'],'project')
         self.assertNotEqual(first['scope_label'],second['scope_label'])
+
+    def test_same_event_fact_copy_is_history_only_while_the_matching_capture_remains(self):
+        value='本项目的自动编号按来源逐页核对。'
+        attr=dict(subject='课件',predicate='核对',value=value,limitations='仅内部')
+        src=self.save('40-Automatic/one.md',value,type='preference',scope='D:/shop',automatic_capture=True,
+                      source_event='one',**attr)
+        review(self.memory.db,parse_note(src,self.vault),'accepted','D:/shop','owner',{'current_spans':[value]})
+        for event in ('one','two'):
+            self.save('engineering/memory-facts/'+event+'.md',value,type='memory_fact',scope='D:/shop',
+                      memory_event=event,memory_payload={'claims':[dict(attr,kind='preference')]})
+        rows=self.read()
+        self.assertEqual([k for k,v in rows.items() if v.get('archived')],['engineering/memory-facts/one.md'])
+        src.unlink()
+        self.service.changed(src)
+        self.assertFalse(self.read()['engineering/memory-facts/one.md'].get('archived'))
 
     def test_automatic_repeat_is_archived_only_within_the_same_scope_and_qualifiers(self):
         for i,(root,limit) in enumerate([('D:/lab','只读'),('D:/lab','只读'),('D:/lab','可写'),('E:/lab','只读')]):

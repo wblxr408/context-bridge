@@ -4,7 +4,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
-from uuid import uuid4
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from admission import attach, canonical_scope, current_content
 from conclusions import has_revision_narrative
@@ -193,7 +193,8 @@ class ArchiveIndex:
         stamp=_stamp(path)
         with memory.lock:
             folder=memory.vault/'engineering'/'observations'
-            directory_stamp=_stamp(folder)
+            pages=memory.vault/'engineering'/'knowledge-pages'
+            directory_stamp=(_stamp(folder),_stamp(pages))
             revision=memory.db.execute('SELECT revision FROM memory_catalog_state WHERE singleton=1').fetchone()[0]
             if not reconcile and self.seen==(revision,stamp,directory_stamp):
                 return
@@ -211,8 +212,10 @@ class ArchiveIndex:
                        memory.db.execute('SELECT alias,identity FROM admission_scope_aliases') if _identity(v)}
                 rows=self._render(memory, data['entries'], records, roots)
                 _combine(rows,records,data.get('reviewed_merges'))
-                if directory_stamp is not None and folder.resolve()==folder:
+                if directory_stamp[0] is not None and folder.resolve()==folder:
                     self._observations(memory,folder,rows)
+                if directory_stamp[1] is not None and pages.resolve()==pages:
+                    self._pages(memory,pages,rows,roots)
         if rows!=data['entries']:
             raw=json.dumps(dict(data,entries=rows),ensure_ascii=False,separators=(',',':')).encode('utf8')
             if len(raw)>_LIMIT:
@@ -228,6 +231,64 @@ class ArchiveIndex:
                 temporary.unlink(missing_ok=True)
         self.records=records
         self.seen=(revision,stamp,directory_stamp)
+
+    def _pages(self,memory,folder,rows,roots):
+        # A cached search result can contain relevant and unrelated citations.
+        # Use the existing publication ledger, never re-emit its body as a lesson.
+        from memory_runtime import parse_note
+        db=memory.db
+        if not db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='memory_page_versions'").fetchone():
+            return
+        found=set()
+        for name,rev,current in db.execute('SELECT v.name,v.id,c.version FROM memory_page_versions v '
+                                           'LEFT JOIN memory_page_current c ON v.name=c.name'):
+            if not isinstance(rev,str) or not re.fullmatch('[0-9a-f]{32}',rev):
+                continue
+            stable=uuid5(NAMESPACE_URL,name).hex
+            files=[folder/stable/'versions'/(rev+'.md')]
+            if rev==current:
+                files.append(folder/(stable+'.md'))
+            for file in files:
+                key=file.relative_to(memory.vault).as_posix()
+                stamp=_stamp(file)
+                if not stamp:
+                    continue
+                found.add(key)
+                old=rows.get(key,{})
+                same=stamp[1:]==(old.get('mtime_ns'),old.get('size'))
+                if same and old.get('managed_page'):
+                    continue
+                if not same:
+                    rows[key]=dict(memory_scope='unknown',project_key='',scope_label='',
+                                   display_content='正文待核对，可打开原文查看。',mtime_ns=stamp[1],size=stamp[2])
+                if file.resolve()!=file or stamp[2]>_LIMIT:
+                    continue
+                note=parse_note(file,memory.vault)
+                meta=note['meta']
+                if (meta.get('type')!='knowledge_page' or meta.get('managed_by')!='engineering-memory'
+                        or meta.get('source_event')!='knowledge-page:'+stable or meta.get('version')!=rev):
+                    continue
+                value=json.loads(db.execute('SELECT payload FROM memory_page_versions WHERE name=? AND id=?',
+                                            (name,rev)).fetchone()[0])
+                expected=('# '+json.loads(name)[0]+'\n\n'+value['content']+'\n\n## 来源\n\n'
+                          +'\n'.join('- '+c for c in value['citations']))
+                if (value['citations']!=meta.get('citations') or expected.strip()!=note['content'].strip()
+                        or _stamp(file)!=stamp):
+                    continue
+                group=_identity(meta.get('scope'))
+                if same and old.get('memory_scope')=='project' and _identity(old.get('project_key')):
+                    project,label=old['project_key'],old['scope_label']
+                elif group and group[0]=='project':
+                    _,project,label=roots.get(group[1],group)
+                else:
+                    project,label='project:search-history','跨项目 · 检索历史'
+                kind='检索缓存' if file.parent==folder else '检索结果的历史版本'
+                text=f"{kind}，引用 {len(value['citations'])} 份资料。打开原文可追溯当时的检索结果。"
+                rows[key]=dict(memory_scope='project',project_key=project,scope_label=label,display_content=text,
+                               archived=True,archive_kind='snapshot',managed_page=True,mtime_ns=stamp[1],size=stamp[2])
+        for key in list(rows):
+            if rows[key].get('managed_page') and key not in found:
+                del rows[key]
 
     def _observations(self,memory,folder,rows):
         # These derived notes are intentionally outside recall's source
@@ -295,6 +356,8 @@ class ArchiveIndex:
                 {'knowledge-pages','observations'}.intersection(PurePosixPath(k).parts)}
         folders=defaultdict(dict)
         sessions=defaultdict(list)
+        captures=defaultdict(list)
+        facts=[]
         labels=defaultdict(set)
         manual_labels={}
         for path,((version,stamp,review),n) in records.items():
@@ -330,6 +393,14 @@ class ArchiveIndex:
             if project in manual_labels:
                 item['scope_label']=manual_labels[project]
             labels[item['scope_label'].casefold()].add(project)
+            if (meta.get('automatic_capture') is True and isinstance(meta.get('source_event'),str)
+                    and meta['source_event'] and n['_admission']['decision']=='accepted'):
+                captures[project,meta['source_event']].append((meta,n['content'],item))
+            elif meta.get('type')=='memory_fact' and isinstance(meta.get('memory_event'),str):
+                data=meta.get('memory_payload')
+                claims=data.get('claims') if isinstance(data,dict) else None
+                if isinstance(claims,list) and len(claims)==1 and isinstance(claims[0],dict):
+                    facts.append(((project,meta['memory_event']),claims[0],item))
             if meta.get('automatic_capture') is True and meta.get('value')==n['content'].strip() and n['date']:
                 # Identical publications can share a card, never evidence or permissions.
                 # Preserve distinct limits, overrides, decisions and unpublished claims.
@@ -355,4 +426,16 @@ class ArchiveIndex:
             for at,item in group:
                 if at<last and not item.get('archived'):
                     item.update(archived=True,archive_kind='snapshot',superseded_snapshot=True)
+        for event,claim,item in facts:
+            for meta,content,card in captures.get(event,()):
+                # Two storage representations of one event, not independent evidence.
+                # Legacy capture files keep limitations in a Markdown section.
+                limit=claim.get('limitations')
+                if (not item.get('archived') and not card.get('archived')
+                        and meta.get('type')==claim.get('kind')
+                        and all(claim.get(k) and claim[k]==meta.get(k) for k in ('subject','predicate','value'))
+                        and (meta.get('limitations')==limit or ('limitations' not in meta
+                             and isinstance(limit,str) and limit in content))):
+                    item.update(archived=True,archive_kind='snapshot',superseded_snapshot=True)
+                    break
         return result
