@@ -83,6 +83,173 @@ class Learning(unittest.TestCase):
         findings = self.run_owner("--detail")
         self.assertEqual([i["sources"][0]["path"] for i in findings["proposals"]], ["cash-1.md"])
 
+    def test_unsupported_verification_never_generates_candidates(self):
+        checks = ("Not verified.", "未实测。", "未通过。", "没测。", "N/A", "验证失败。",
+                  "No verification performed.", "未完成验收。", "Tests have not passed.")
+        for day, check in enumerate(checks, 1):
+            self.add(day, "按凭证流水号去重。", checks=check)
+        self.add(len(checks)+1, "finish")
+        found = self.run_owner("--detail")
+        self.assertEqual(found["snapshots"], len(checks))
+        self.assertEqual(found["proposals"], [])
+
+    def test_explanations_of_missing_checks_are_not_verification(self):
+        for day, check in enumerate(("未运行测试，仅做源码阅读。", "No tests run, as requested.",
+                                     "Tests skipped.", "未验。", "None."), 1):
+            self.add(day, "按凭证流水号去重。", checks=check)
+        self.add(6, "finish")
+        self.assertEqual(self.run_owner("--detail")["proposals"], [])
+
+    def test_manual_evidence_is_independent_of_unperformed_software_checks(self):
+        self.add(1, "按原始论文署名判断通讯作者。", checks="已实际核对 50 份原文。没有运行软件测试。")
+        self.add(2, "最终入账按一次业务效果判断。", checks="重放两次只入账一笔。最终部署复验未完成。")
+        self.add(3, "Measure distinct source rows.", checks="Manual source review confirmed 17 entries. No tests run.")
+        self.add(4, "finish")
+        found = self.run_owner("--detail")
+        self.assertEqual(sorted(s["path"] for p in found["proposals"] for s in p["sources"]),
+                         ["cash-1.md", "cash-2.md", "cash-3.md"])
+        self.assertTrue(all(p["sources"][0]["limited_lines"] for p in found["proposals"]))
+
+    def test_commentary_and_scheduled_checks_cannot_stand_in_for_an_observation(self):
+        for day, check in enumerate(("No tests run.\nSee deployment notes.", "Tests failed.",
+                                     "No tests. The expected filenames were listed.",
+                                     "明天再测。", "Verification will be confirmed later.",
+                                     "未运行测试。\n## Notes\n付款已经完成。"), 1):
+            self.add(day, "按凭证流水号去重。", checks=check)
+        self.add(7, "finish")
+        self.assertEqual(self.run_owner("--detail")["proposals"], [])
+
+    def test_expected_behavior_and_conjunctions_do_not_mark_work_as_untested(self):
+        self.add(1, "Compare original and normalized fields.", checks=(
+            "Record counts matched. The answer and reference controls opened as expected."))
+        self.add(2, "Check both sources and dates.", checks=(
+            "Dates matched. Export and deployment not verified."))
+        self.add(3, "Record duplicate origins once.", checks=(
+            "Observed the expected failure when the duplicate was not yet recorded, then passed after the fix."))
+        self.add(4, "按署名时的任职区间判断。", checks="确认身份队列当前 39 项及状态分布。未运行构建测试。")
+        self.add(5, "finish")
+        result = self.run_owner("--detail")
+        self.assertEqual(sorted(p["sources"][0]["path"] for p in result["proposals"]),
+                         [f"cash-{day}.md" for day in range(1, 5)])
+
+    def test_partial_verification_does_not_support_the_other_decision(self):
+        self.save("cash.md", 1, "## Observations\n- [decision] 付款回调按流水号去重。\n"
+                  "- [decision] 跨区退款按流水号去重。\n## Verification\n"
+                  "付款回调重放两次只扣一笔，跨区退款未实测。")
+        self.save("later.md", 2)
+        found = self.run_owner("--detail")
+        self.assertEqual([item["text"] for item in found["proposals"]], ["付款回调按流水号去重。"])
+        pointer = found["proposals"][0]["sources"][0]
+        self.assertEqual(pointer["verification_lines"], [5])
+        self.assertEqual(pointer["limited_lines"], [5])
+
+    def test_checked_work_does_not_validate_an_unrelated_pending_claim(self):
+        self.add(1, "批量退款按回执金额核对。", checks="登录验证通过。\n批量退款未实测。")
+        self.add(2, "Keep retries idempotent.", checks="Login passed. Retries not verified.")
+        self.add(3, "finish")
+        self.assertEqual(self.run_owner("--detail")["proposals"], [])
+
+    def test_lost_sources_and_disabled_models_cannot_reuse_a_retired_embedding(self):
+        from snapshot_learning import learn
+        cfg = dict(memory_models=True, memory_embedding_path="controlled")
+        first, second = "付款时按原始流水号核对金额。", "退款时按原始流水号核对金额。"
+        def restore():
+            self.add(1, first)
+            self.add(2, second)
+            self.add(3, "finish")
+            self.render()
+        for remove in (2, 1, 0):
+            with self.subTest(remove=remove):
+                restore()
+                cache = {}
+                with patch("memory_runtime.LocalModels.embed", side_effect=lambda ts: [[1., 0.]] * len(ts)):
+                    self.assertEqual(learn(self.memory, cfg, cache=cache)["matched_pairs"], 1)
+                    for day in range(1, remove+1):
+                        file = self.vault / f"cash-{day}.md"
+                        file.unlink()
+                        self.memory.catalog_changed(file)
+                    self.render()
+                    interim = learn(self.memory, dict(cfg, memory_models=bool(remove)), cache=cache, detail=True)
+                    self.assertEqual(interim["candidates"], 2-remove)
+                    if remove:
+                        self.assertNotIn(first, [p["text"] for p in interim["proposals"]])
+                    self.assertNotIn(first, str(cache))
+                restore()
+                with patch("memory_runtime.LocalModels.embed",
+                           side_effect=lambda ts: [[0., 1.] if t == first else [1., 0.] for t in ts]):
+                    self.assertEqual(learn(self.memory, cfg, cache=cache)["matched_pairs"], 0)
+
+    def test_compare_against_current_global_guides_without_publishing_or_reusing_other_projects(self):
+        from admission import review
+        from memory_runtime import parse_note
+        self.add(1, "重复通知按原始凭证号去重。")
+        self.add(2, "finish")
+        base = "engineering/cross-project-methods/"
+        def guide(name, body, scope="global", decision="accepted"):
+            self.save(base+name, 3, body, type="guide", status="accepted", scope=scope,
+                      cwd=scope, tags=["跨项目经验"])
+            note = parse_note(self.vault / (base+name), self.vault)
+            review(self.memory.db, note, decision, scope, "owner", {"current_spans": [body]})
+        guide("reuse.md", "回调去重采用原始流水号。")
+        guide("other.md", "他处付款采用临时流水号。", scope="D:/other")
+        guide("withdrawn.md", "废止的旧付款规则。", decision="rejected")
+        guide("amount.md", "按原凭证号最多核验 3 次。")
+        with patch("memory_runtime.LocalModels.embed", side_effect=lambda ts: [[1., 0.]] * len(ts)) as enc:
+            result = self.run_owner("--detail", embed=True)
+            self.assertEqual(result.get("guide_matches"), [
+                {"candidate": 0, "path": base+"reuse.md", "similarity": 1.0}])
+            self.assertNotIn("他处付款", str(enc.call_args_list))
+            self.assertNotIn("废止的旧", str(enc.call_args_list))
+            self.assertEqual(result["matches"], [])
+            brief = self.run_owner(embed=True)
+            self.assertEqual(brief["related_guides"], 1)
+            self.assertNotIn("reuse.md", str(brief))
+            guide("reuse.md", "回调去重采用原始流水号。", decision="rejected")
+            self.assertFalse(self.run_owner("--detail", embed=True)["guide_matches"])
+
+    def test_condensed_paraphrase_is_related_but_a_topical_overlap_is_not(self):
+        from admission import review
+        from memory_runtime import parse_note
+        self.add(1, "上传、读取、校对和发布进度分别记录。")
+        self.add(2, "发表统计按单篇记录核对。")
+        self.add(3, "finish")
+        path = "engineering/cross-project-methods/stages.md"
+        text = "统计采集进度时区分取得原件、读取和交付。"
+        self.save(path, 3, text, type="guide", status="accepted", scope="global", cwd="global")
+        guide = parse_note(self.vault/path, self.vault)
+        review(self.memory.db, guide, "accepted", "global", "owner", {"current_spans": [text]})
+        def encode(values):
+            import math
+            scores = [1. if t == text else .78 if "上传" in t else .68 for t in values]
+            return [[s, math.sqrt(1. - s*s)] for s in scores]
+        with patch("memory_runtime.LocalModels.embed", side_effect=encode):
+            results = self.run_owner("--detail", embed=True)
+        self.assertEqual(results["guide_matches"], [{"path": path, "candidate": 0, "similarity": .78}])
+        self.assertEqual(results["prior_use"], {})
+
+    def test_prior_use_is_bound_to_the_original_review_not_a_claim_of_whole_snapshot_coverage(self):
+        from admission import review, attach
+        from memory_runtime import parse_note
+        self.add(1, "独立核对多种付款途径的入账凭证。")
+        self.add(2, "finish")
+        self.render()
+        def original():
+            return attach(self.memory.db, [parse_note(self.vault/"cash-1.md", self.vault)])[0]
+        review(self.memory.db, original(), "history", "D:/cash", "original", {"reason":"source"})
+        prior = original()["_admission"]["review_id"]
+        path = "engineering/cross-project-methods/first.md"
+        text = "付款入账先核对凭证。"
+        self.save(path, 3, text, type="guide", status="accepted", scope="global", cwd="global")
+        guide = parse_note(self.vault/path, self.vault)
+        review(self.memory.db, guide, "accepted", "global", "owner",
+               {"review_method":"owner_conclusion_synthesis", "current_spans":[text], "source_reviews":[prior]})
+        result = self.run_owner("--detail")
+        self.assertEqual(result.get("prior_use"), {"cash-1.md": [path]})
+        self.assertEqual(result["candidates"], 1)
+        self.assertEqual(self.run_owner()["sources_used"], 1)
+        review(self.memory.db, original(), "history", "D:/cash", "reassessed", {"reason":"changed review"})
+        self.assertEqual(self.run_owner("--detail")["prior_use"], {})
+
     def test_repeated_maintenance_uses_only_changed_local_inputs(self):
         from snapshot_learning import learn
         self.add(1, "重放请求时按原始流水号核对账目。")

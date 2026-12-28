@@ -55,6 +55,24 @@ class Coverage(unittest.TestCase):
                          {"history/old.md": "history/current.md", "history/distinct.md": None})
         self.assertEqual(brief, report(self.memory))
 
+    def test_withdrawn_snapshot_cannot_supply_coverage_or_a_lesson(self):
+        from admission import review
+        from memory_runtime import parse_note
+        from snapshot_learning import learn
+        body = "## Observations\n- [decision] 按业务编号处理重复投递。\n## Verification\n实测只执行了一次。"
+        self.save("first.md", 1, body)
+        self.save("withdrawn.md", 2, body)
+        self.save("current.md", 3, "independent recovery point")
+        self.render()
+        note = parse_note(self.vault / "withdrawn.md", self.vault)
+        review(self.memory.db, note, "rejected", "D:/acme", "撤销错误来源", {"reviewer": "owner"})
+        self.render()
+        result = learn(self.memory, {}, detail=True)
+        self.assertEqual(result["inspected"], ["first.md"])
+        self.assertEqual([r["path"] for r in result["proposals"][0]["sources"]], ["first.md"])
+        first = next(r for r in report(self.memory, detail=True)["items"] if r["path"] == "first.md")
+        self.assertIsNone(first["covered_by"])
+
     def test_protected_dependencies_and_unrelated_sources(self):
         self.save("one.md", 1, pinned=True)
         self.save("two.md", 2)

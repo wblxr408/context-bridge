@@ -7,7 +7,8 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import sqlite3
 
-from admission import canonical_scope
+from admission import canonical_scope, document
+from conclusions import live_proof
 from archive_classification import ArchiveIndex, _LIMIT
 from checkpoint_lifecycle import Lifecycle, _dependencies, safe_path, timestamp
 
@@ -54,10 +55,13 @@ def _entries(memory):
 def _catalog(memory, entries):
     """Use a single SQLite snapshot. Never refresh the catalog or scan the vault."""
     records, sessions, links, dependencies = {}, defaultdict(list), set(), set()
-    sql = """SELECT path, note, version, stamp,
-             (SELECT max(id) FROM admission_reviews r WHERE r.path=c.path)
-             FROM memory_catalog_notes c"""
-    for path, raw, version, stamp, review in memory.db.execute(sql):
+    guides = {}
+    sql = """SELECT c.path, c.note, c.version, c.stamp, a.id, a.decision, a.document,
+                    CASE WHEN a.decision='accepted' AND a.scope='global'
+                         AND c.path LIKE 'engineering/cross-project-methods/%' THEN a.evidence END
+             FROM memory_catalog_notes c LEFT JOIN admission_reviews a
+             ON a.id=(SELECT max(id) FROM admission_reviews r WHERE r.path=c.path)"""
+    for path, raw, version, stamp, review, decision, reviewed, evidence in memory.db.execute(sql):
         n = json.loads(raw)
         dependencies.update(_dependencies(n))
         if n["permalink"] in links:
@@ -72,8 +76,20 @@ def _catalog(memory, entries):
             continue
         meta = n["meta"]
         kind = meta.get("type")
+        if (evidence and kind == "guide" and meta.get("scope") == "global"
+                and meta.get("status") == "accepted" and item.get("memory_scope") == "global"
+                and not item.get("archived") and not item.get("merged_into") and reviewed == document(n)):
+            proof = live_proof(json.loads(evidence), n["content"])
+            if isinstance(proof, dict) and proof.get("current_spans"):
+                guides[path] = proof
         if kind not in ("codex_session", "coding_session"):
             records[path] = "checkpoint_history" if kind == "checkpoint_history" else "snapshot_review"
+            continue
+        # A refreshed archive index may already point at a withdrawal. Neither
+        # that snapshot nor a rewritten version can be a donor or a lesson.
+        if review is not None and (decision not in ("history", "accepted", "reference")
+                                   or reviewed != document(n)):
+            records[path] = "catalog_unverified"
             continue
         agent, session = meta.get("agent"), meta.get("session_id")
         if not agent and meta.get("codex_session_id"):
@@ -105,7 +121,7 @@ def _catalog(memory, entries):
     for group in sessions.values():
         group.sort(key=lambda n: (n["stamp"], n["path"]), reverse=True)
         _compare(group, entries)
-    return records, sessions, protected
+    return records, sessions, protected, guides
 
 
 _HEADING = re.compile(r"^ {0,3}(#{1,6})[ \t]+(.+?)\s*$")
@@ -264,7 +280,7 @@ def report(memory, *, detail=False, on_inventory=None):
             kind = "unknown"
         project = item.get("project_key", "")
         folder = PurePosixPath(path).parent.as_posix()
-        reason, target = _reason(path, kind, entries, *catalog)
+        reason, target = _reason(path, kind, entries, *catalog[:3])
         note = catalog[0].get(path)
         review = note.get("review") if kind == "snapshot" and isinstance(note, dict) else None
         if review:
