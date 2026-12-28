@@ -27,10 +27,48 @@ def _native_path(value):
     return path
 
 
+def _empty_codex_tool_event():
+    """Fast exit for irrelevant tool calls already waiting in the Windows pipe.
+
+    Do not read from the pipe here. A slow writer, large response, incomplete
+    JSON or unfamiliar transport must still use the deadline-protected worker.
+    """
+    if os.name != 'nt':
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+        import msvcrt
+        handle = msvcrt.get_osfhandle(sys.stdin.fileno())
+        kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+        kernel.GetFileType.argtypes = [wintypes.HANDLE]
+        if kernel.GetFileType(handle) != 3:  # FILE_TYPE_PIPE
+            return False
+        peek = kernel.PeekNamedPipe
+        peek.argtypes = [wintypes.HANDLE, wintypes.LPVOID, wintypes.DWORD,
+                         ctypes.POINTER(wintypes.DWORD), ctypes.POINTER(wintypes.DWORD),
+                         ctypes.POINTER(wintypes.DWORD)]
+        data = ctypes.create_string_buffer(32768)
+        count, available = wintypes.DWORD(), wintypes.DWORD()
+        if not peek(handle, data, len(data), ctypes.byref(count), ctypes.byref(available), None):
+            return False
+        if not count.value or count.value != available.value or count.value == len(data):
+            return False
+        payload = json.loads(data.raw[:count.value].decode('utf-8'))
+        if not isinstance(payload, dict) or payload.get('hook_event_name') not in ('PreToolUse', 'PostToolUse'):
+            return False
+        from knowledge_events import request, TOOL_EVENTS
+        return payload['hook_event_name'] in TOOL_EVENTS and not request(payload)[0]
+    except (OSError, ValueError, TypeError, AttributeError, ImportError, OverflowError, RecursionError):
+        return False
+
+
 def _run_hook(home, deadline, kind='codex'):
     # The caller owns stdout and the acknowledgement. The preparation process
     # may block on stdin, SQLite, local inference, or an unavailable listener.
     empty={'output':{},'receipt':None}
+    if kind == 'codex' and _empty_codex_tool_event():
+        return empty
     command=[sys.executable,'-X','utf8',str(Path(__file__).resolve()),'hook','--home',str(home),
              '--prepare-until',str(deadline-.08),'--kind',kind]
     flags=getattr(subprocess,'CREATE_NO_WINDOW',0)
