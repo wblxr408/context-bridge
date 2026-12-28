@@ -384,6 +384,17 @@ class ArchiveIndex:
                                   mtime_ns=mtime,size=size,display_content=_body(n),
                                   automatic_group=True,catalog_version=version,review=review)
             item=result[path]
+            if (meta.get("type")=="checkpoint_history" and meta.get("historical") is True
+                    and meta.get("auto_inject") is False and meta.get("checkpoint_group")
+                    and path.startswith("engineering/checkpoint-history/")):
+                # Display assignment only. The scope/ACL remains the original working directory.
+                group=_identity(meta.get("archive_project_key"))
+                if group and group[0]=="project" and item.get("automatic_group"):
+                    label=meta.get("archive_project_label") or group[2]
+                    item.update(memory_scope="project", project_key=group[1],
+                                scope_label=label if isinstance(label,str) else group[2])
+                if item["memory_scope"]=="project":
+                    item.update(archived=True,archive_kind="snapshot")
             if item.pop('superseded_snapshot',False):
                 item.pop('archived',None)
                 item.pop('archive_kind',None)

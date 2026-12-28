@@ -264,6 +264,23 @@ class Lifecycle:
                     'scope':json.loads(group)[2],
                     'source_operation_id':op,'source_count':len(set(sources+[pid for pid,r in data['records'].items() if r['group']==group])),
                     'tokenizer':str(self.tokenizer or 'injected-test-counter'),'revision':1+(old['meta'].get('revision',0) if old else 0)}
+                # Carry over the reviewed viewer partition only when every
+                # original agrees. It never changes the scope used by recall.
+                archive = safe_path(self.home,'archive-classification.json')
+                if archive.exists() and archive.stat().st_size <= 16 * 1024 * 1024:
+                    index=json.loads(archive.read_text(encoding='utf-8-sig'))
+                    if index.get('vault') and Path(index['vault'])==self.vault and index.get('version')==1:
+                        bindings=[index['entries'].get(by_id[s]['path'],{}) for s in sources]
+                        if all(b.get('memory_scope')=='project' and b.get('project_key')
+                               and b.get('mtime_ns')==by_id[s]['version'][0]
+                               and b.get('size')==by_id[s]['version'][1] for b,s in zip(bindings,sources)):
+                            keys={b['project_key'] for b in bindings}
+                            if len(keys)>1:raise ValueError('Separate project summaries required')
+                            meta.update(archive_project_key=bindings[0]['project_key'],
+                                        archive_project_label=bindings[0].get('scope_label'))
+                title=draft.get('title')
+                if isinstance(title,str) and 0<len(title.strip())<=100 and len(title.splitlines())==1:
+                    meta['title']=title.strip()
                 text=markdown(meta,draft['body']);count=self.count(text)
                 if count>2000 or (count<1000 and not draft.get('short_history_reason')):
                     raise ValueError('Summary outside tokenizer budget; rewrite without padding')

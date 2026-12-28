@@ -80,12 +80,12 @@ def _project_cli(argv):
                  'project-reopen':projects.reopen_project}
     for name in (*transitions,'project-status','project-triage','project-archive','project-quarantine',
                  'project-reconcile','project-restore','project-purge','dedup-scan',
-                 'project-coverage','project-condense','project-revoke-evidence'):
+                 'project-coverage','project-learning','project-condense','project-revoke-evidence'):
         cmd=commands.add_parser(name)
         cmd.add_argument('--home',default=argparse.SUPPRESS)
-        if name not in ('project-reconcile','project-restore','project-purge','project-coverage'):
+        if name not in ('project-reconcile','project-restore','project-purge','project-coverage','project-learning'):
             cmd.add_argument('--scope',required=name not in ('project-status','dedup-scan'))
-        if name=='project-coverage':cmd.add_argument('--detail',action='store_true')
+        if name in ('project-coverage','project-learning'):cmd.add_argument('--detail',action='store_true')
         if name in ('project-condense','project-revoke-evidence'):
             cmd.add_argument('--review-id',type=int,required=True)
         if name=='project-condense':
@@ -101,7 +101,7 @@ def _project_cli(argv):
     args=parser.parse_args(argv)
     home=Path(args.home)
     config=json.loads((home/'config.json').read_text(encoding='utf8'))
-    if args.action=='project-coverage':
+    if args.action in ('project-coverage','project-learning'):
         from archive_coverage import report
         from contextlib import closing
         from types import SimpleNamespace
@@ -111,7 +111,12 @@ def _project_cli(argv):
             db.execute('BEGIN')
             owner=SimpleNamespace(db=db,state=state,vault=Path(config['vault']).resolve(),
                                   lock=threading.RLock(),session_scope=None)
-            print(json.dumps(report(owner,detail=args.detail),ensure_ascii=False))
+            if args.action=='project-learning':
+                from snapshot_learning import learn
+                result=learn(owner, config, detail=args.detail)
+            else:
+                result=report(owner,detail=args.detail)
+            print(json.dumps(result,ensure_ascii=False))
         return
     memory=MemoryRuntime(config['vault'],home/'state.sqlite',use_models=False)
     try:

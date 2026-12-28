@@ -523,6 +523,7 @@ class Service:
         self.catalog=None;self.catalog_gap=False
         from archive_classification import ArchiveIndex
         self.archive_index=ArchiveIndex(self.home)
+        self._archive_vectors={}
         self.catalog_notification_limit=max(1,min(4096,int(config.get('catalog_notification_limit',4096))))
         self._pending_streams=OrderedDict()
         self._last_idle_precompute=0.0
@@ -1120,7 +1121,8 @@ class Service:
                     try:
                         import project_lifecycle
                         # Broker mode keeps the local SQLite owner on self.catalog.
-                        result=project_lifecycle.reconcile_projects(self.catalog)
+                        result=project_lifecycle.reconcile_projects(self.catalog,learning_config=self.config,
+                            learning_cache=self._archive_vectors)
                         if self._stop_requested():break
                         result['methods']=project_lifecycle.reconcile_project_methods(self.catalog)
                         self._refresh_archive(reconcile=True)

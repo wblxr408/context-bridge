@@ -1168,7 +1168,8 @@ def revoke_compact(memory, project_id, review_id, *, now=None):
 
 
 def reconcile_projects(
-    memory, *, now=None, limit=32, probe_fn=None, min_missing_observations=3, missing_days=7
+    memory, *, now=None, limit=32, probe_fn=None, min_missing_observations=3, missing_days=7,
+    learning_config=None, learning_cache=None
 ):
     db, stamp = memory.db, _now(now)
     ensure_schema(db)
@@ -1263,5 +1264,14 @@ def reconcile_projects(
         purge = purge_expired(memory, now=stamp)
         report.update({k: len(v) for k, v in purge.items()})
         from archive_coverage import report as coverage
-        report["coverage"] = coverage(memory)
-        return report
+    # Never hold the catalog writer or owner lock during local inference.
+    def learn(entries, catalog):
+        from snapshot_learning import analyze
+        try:
+            report["learning"] = analyze(entries, catalog, learning_config or {}, cache=learning_cache, limit=32)
+        except Exception:
+            import logging
+            logging.exception("Snapshot comparison deferred; sources retained")
+            report["learning"] = {"mode": "deferred"}
+    report["coverage"] = coverage(memory, on_inventory=learn)
+    return report

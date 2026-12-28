@@ -236,7 +236,7 @@ def _reason(path, kind, entries, records, sessions, protected):
     return ("reader_review_required" if covered_by else "not_covered"), covered_by
 
 
-def report(memory, *, detail=False):
+def report(memory, *, detail=False, on_inventory=None):
     """Count reasons without exposing project identifiers in maintenance output.
 
     'covered' counts contiguous whole bodies. 'metrics' compares non-template
@@ -281,6 +281,8 @@ def report(memory, *, detail=False):
                               reason=reason, covered_by=target, review=review))
     result = dict(available=True, reason="ok", total=sum(kinds.values()), kinds=dict(kinds),
                   reasons=dict(reasons), groups=len(groups), covered=covered, metrics=metrics)
+    if on_inventory is not None:
+        on_inventory(entries, catalog)
     if detail:
         result["items"] = items
         result["folders"] = [

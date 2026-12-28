@@ -225,6 +225,8 @@ $Scope = (Get-Location).Path
 
 同一监听器在例行维护中更新 `project-lifecycle.json` 的 `coverage` 和 `condensed`。前者统计归档覆盖情况，后者统计本轮进入可恢复隔离的项目原件。用 `project-coverage --detail` 只读查看项目、文件夹、归档类型、保留原因和待复核段落。按同一项目、目录、代理和会话核对较新版本，比较同名章节中按顺序保留的段落，行号从正文起算。改写和拆散保存的内容可能匹配不到。逐段或整篇相同均不授予清除权限。
 
+本机负责人可用 `project-learning --detail` 只读查看历史快照中的候选经验、原文行号和验证段落行号。只有同一项目中角色相同（如均为决策）、数字和限定词相容的语句才会参与语义比较。本地模型只列出相近候选。复核时需逐条确认验证结果能支持相应结论，相似度本身不能授权合并、注入上下文或删除原文。
+
 **项目方法如何精简**
 
 1. 仅处理已结项或退役项目中由系统管理的 `procedure`。审阅必须绑定当前原文版本，有实际验证结果，且项目复盘和跨项目参考已发布并回读。普通笔记、检查点、未知字段、被固定或依赖的来源都不走这条流程。
@@ -236,10 +238,24 @@ $Scope = (Get-Location).Path
 
 ```powershell
 & $MemoryPython $MemoryCli project-coverage --detail
+& $MemoryPython $MemoryCli project-learning --detail
 & $MemoryPython $MemoryCli project-condense --scope '<project>' --review-id 17 --discard-paragraphs 5 6
 ```
 
 **会话快照** 沿用上面的独立摘要审核和恢复流程。检查显式依赖时覆盖各类型笔记。旧版计划缺少原文版本凭据时需重新生成，旧隔离记录缺少原文或摘要凭据时暂停清除。
+
+### 归档与提炼参考来源
+
+| 用途 | 来源 | 在本项目中的作用 |
+|---|---|---|
+| 本机语义检索 | [多语 MiniLM 模型卡](https://huggingface.co/sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2) · [Sentence Transformers 相似句检索](https://www.sbert.net/examples/sentence_transformer/applications/paraphrase-mining/README.html) | 用多语句向量和余弦相似度筛选待复核的语句对。 |
+| 经验提炼 | [Agent Workflow Memory](https://arxiv.org/pdf/2409.07429) | 借鉴从成功操作归纳流程的做法，分离实例参数，保留适用条件。 |
+| 保留策略调研 | [MemoryBank](https://arxiv.org/pdf/2305.10250) · [Selective Forgetting](https://arxiv.org/html/2608.28978v1) | 仅对照时间衰减、访问频率和重要性排序，未套用实验阈值或按低频删除。 |
+| 恢复机制调研 | [AWS AgentCore Memory](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/memory-create-a-memory-store.html) · [Google Memory Bank](https://docs.cloud.google.com/gemini/platform/scale/memory-bank/revisions?hl=en) | 对照原件与长期经验的独立保留策略、历史版本的恢复期限。 |
+| 来源撤销 | [LEDGER](https://arxiv.org/html/2611.20927v1) · [Zep](https://help.getzep.com/v4/deleting-data-from-the-graph) | 参考旧版本重放的防护方式，检查共享摘要中是否仍有被撤销的内容。 |
+| 依赖复核 | [Hindsight #5957](https://github.com/hindsightai/hindsight/pull/5957) · [Hindsight #7608](https://github.com/hindsightai/hindsight/pull/7608) | 参考用剩余证据重建结论及写入前重查新增依赖的做法。 |
+| 遗忘评测对照 | [AfterDeleteBench](https://arxiv.org/html/2610.31366v1) · [MemCut](https://arxiv.org/html/2610.21405v1) | 对照从未接触过原文的情形，分别检查检索可见性和残留信息能否被恢复。 |
+| 迁移评测对照 | [LongMemEval](https://arxiv.org/pdf/2410.10813) · [MemoryArena](https://arxiv.org/pdf/2602.16313) | 关注新结论能否取代旧结论，以及经验能否改善后续决策。两类评测仅供设计参考，本项目未报告这些基准的跑分。 |
 
 ## 验证与已知边界
 
