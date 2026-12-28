@@ -79,11 +79,18 @@ def _project_cli(argv):
     transitions={'project-complete':projects.complete_project,'project-retire':projects.retire_project,
                  'project-reopen':projects.reopen_project}
     for name in (*transitions,'project-status','project-triage','project-archive','project-quarantine',
-                 'project-reconcile','project-restore','project-purge','dedup-scan'):
+                 'project-reconcile','project-restore','project-purge','dedup-scan',
+                 'project-coverage','project-condense','project-revoke-evidence'):
         cmd=commands.add_parser(name)
         cmd.add_argument('--home',default=argparse.SUPPRESS)
-        if name not in ('project-reconcile','project-restore','project-purge'):
+        if name not in ('project-reconcile','project-restore','project-purge','project-coverage'):
             cmd.add_argument('--scope',required=name not in ('project-status','dedup-scan'))
+        if name=='project-coverage':cmd.add_argument('--detail',action='store_true')
+        if name in ('project-condense','project-revoke-evidence'):
+            cmd.add_argument('--review-id',type=int,required=True)
+        if name=='project-condense':
+            cmd.add_argument('--discard-paragraphs',type=int,nargs='+',required=True)
+            cmd.add_argument('--apply',action='store_true')
         if name in transitions or name=='project-quarantine':
             cmd.add_argument('--expected-revision',type=int)
         if name in transitions:cmd.add_argument('--reason',required=True)
@@ -94,6 +101,18 @@ def _project_cli(argv):
     args=parser.parse_args(argv)
     home=Path(args.home)
     config=json.loads((home/'config.json').read_text(encoding='utf8'))
+    if args.action=='project-coverage':
+        from archive_coverage import report
+        from contextlib import closing
+        from types import SimpleNamespace
+        import sqlite3, threading
+        state=(home/'state.sqlite').resolve()
+        with closing(sqlite3.connect(state.as_uri()+'?mode=ro',uri=True)) as db:
+            db.execute('BEGIN')
+            owner=SimpleNamespace(db=db,state=state,vault=Path(config['vault']).resolve(),
+                                  lock=threading.RLock(),session_scope=None)
+            print(json.dumps(report(owner,detail=args.detail),ensure_ascii=False))
+        return
     memory=MemoryRuntime(config['vault'],home/'state.sqlite',use_models=False)
     try:
         action=args.action
@@ -115,6 +134,11 @@ def _project_cli(argv):
         elif action=='project-quarantine':
             result=projects.quarantine_eligible(memory,scope,grace_days=args.grace_days,
                 dry_run=args.dry_run,expected_revision=args.expected_revision)
+        elif action=='project-condense':
+            result=projects.quarantine_eligible(memory,scope,compact=True,selected_review=args.review_id,
+                discard_numbers=args.discard_paragraphs,dry_run=not args.apply)
+        elif action=='project-revoke-evidence':
+            result=projects.revoke_compact(memory,scope,args.review_id)
         elif action=='project-restore':result=projects.restore_quarantined(memory,args.identifier)
         elif action=='project-purge':result=projects.purge_expired(memory)
         else:result=scan_duplicates(memory,scope=scope)

@@ -27,10 +27,11 @@ class HistoryIsolation(unittest.TestCase):
                 current.write_text(markdown({'title':'当前要求','scope':'global',
                     'permalink':'main/current'},'今天的要求'),encoding='utf-8')
                 admit_note(memory,current)
-                adapter=Adapter(memory,{'vault':str(vault)},home)
+                adapter=Adapter(memory,{'vault':str(vault)},home,session_scope=str(vault))
                 request={'id':7,'method':'tools/call','params':{'name':'build_context',
                     'arguments':{'project':'main','url':'memory://main/*'}}}
-                adapter.request(request)
+                # An unbound client is denied locally and cannot have a native reply.
+                self.assertIsNone(adapter.request(request))
                 response=adapter.response({'id':7,'result':{'structuredContent':{'result':{'results':[
                     {'primary_result':{'permalink':'main/history','content':'已经完成的旧工作'},'observations':[{'content':'旧秘密'}]},
                     {'primary_result':{'permalink':'main/current','content':'今天的要求'}},
@@ -72,6 +73,7 @@ class LifecycleBehavior(unittest.TestCase):
     def setUp(self):
         from checkpoint_lifecycle import Lifecycle
         self.temp=tempfile.TemporaryDirectory(dir=ROOT)
+        self.addCleanup(self.temp.cleanup)
         self.root=Path(self.temp.name); self.vault=self.root/'vault'; self.vault.mkdir()
         self.clock=[2000000000.0]
         self.engine=Lifecycle(self.vault,self.root/'service',counter=lambda text:len(text.split()),
@@ -93,8 +95,6 @@ class LifecycleBehavior(unittest.TestCase):
         return {g:{'body':body,'reviewed':True,'short_history_reason':'短任务事实有限',
             'sources':[r['permalink'] for r in plan['candidates'] if r['group']==g]}
             for g in {r['group'] for r in plan['candidates']}}
-
-    def tearDown(self):self.temp.cleanup()
 
     def test_quarantine_hides_originals_restore_pins_and_expiry_returns_tombstone(self):
         plan=self.engine.plan(review=self.review(),lane='fast')
@@ -151,6 +151,126 @@ class LifecycleBehavior(unittest.TestCase):
         with self.assertRaises(ValueError):self.engine.restore('main/n0')
         self.assertEqual((self.vault/'n0.md').read_text(),'new independent note')
         self.assertEqual(self.engine.read('main/n0')['state'],'quarantined')
+
+    def test_other_note_types_protect_originals_without_counting_as_checkpoints(self):
+        self.note('reader',6,type='decision',depends_on=['memory://main/n0','n1.md'])
+        (self.vault/'policy.md').write_text(
+            markdown({'type':'policy'},'- depends_on: [[main/n2|会话]]\n继续阅读 [[main/n3]]'),encoding='utf-8')
+        plan=self.engine.plan(review=self.review())
+        self.assertEqual(plan['total'],5)
+        self.assertEqual([c['permalink'] for c in plan['candidates']],['main/n3'])
+
+    def test_dependency_added_after_review_vetoes_apply(self):
+        plan=self.engine.plan(review=self.review())
+        self.note('reader',6,type='decision',depends_on='main/n1')
+        with self.assertRaises(ValueError):
+            self.engine.apply(plan,self.draft(plan))
+        self.assertIn('退款失败',(self.vault/'n1.md').read_text(encoding='utf-8'))
+        self.assertIsNone(self.engine.read('main/n0'))
+
+    def test_new_readers_or_recreated_identity_preserve_quarantined_original(self):
+        plan=self.engine.plan(review=self.review())
+        self.engine.apply(plan,self.draft(plan))
+        self.note('reader',6,type='decision',depends_on='[[main/n0|来源]]')
+        (self.vault/'n1.md').write_text('replacement',encoding='utf-8')
+        self.note('another',7,type='decision',permalink='main/n2')
+        self.clock[0]+=72*3600
+        result=self.engine.purge()
+        self.assertEqual(result['purged'],1)
+        self.assertEqual(set(result['blocked']),{'main/n0','main/n1','main/n2'})
+        self.assertEqual(self.engine.read('main/n3')['state'],'purged')
+        self.assertEqual((self.vault/'n1.md').read_text(encoding='utf-8'),'replacement')
+        for pid in result['blocked']:
+            self.assertIn('退款失败',self.engine.read(pid)['content'])
+
+    def test_purge_erases_only_review_snapshots_of_the_exact_retired_document(self):
+        import admission,review_work
+        from listener import Store
+        from memory_runtime import parse_note
+        home=self.root/'service'
+        home.mkdir()
+        store=Store(home)
+        self.addCleanup(store.db.close)
+        memory=MemoryRuntime(self.vault,home/'state.sqlite',use_models=False)
+        self.addCleanup(memory.close)
+        source=self.vault/'n0.md'
+        current=source.read_text(encoding='utf-8')
+        source.write_text(current.replace('退款失败','系统超时'),encoding='utf-8')
+        review_work.enroll(memory,store)
+        review_work.step(memory,store)
+        source.write_text(current,encoding='utf-8')
+        memory.catalog_changed(source)
+        review_work.enroll(memory,store)
+        review_work.step(memory,store)
+        wanted=admission.document(parse_note(source,self.vault))
+        def snapshots(table,column,path):
+            return [r[0] for r in memory.db.execute(f'SELECT {column} FROM {table} WHERE path=?',(path,))]
+        ledgers=[('admission_reviews','document'),('memory_review_work','source_document')]
+        before={table:snapshots(table,column,'n4.md') for table,column in ledgers}
+        plan=self.engine.plan(review=self.review())
+        self.engine.apply(plan,self.draft(plan))
+        for table,column in ledgers:
+            self.assertIn(wanted,snapshots(table,column,'n0.md'))
+        self.clock[0]+=72*3600
+        self.assertEqual(self.engine.purge()['purged'],4)
+        for table,column in ledgers:
+            with self.subTest(table=table):
+                rows=snapshots(table,column,'n0.md')
+                self.assertTrue(any('系统超时' in item for item in rows))
+                self.assertFalse(any('退款失败' in item for item in rows))
+                self.assertEqual(snapshots(table,column,'n4.md'),before[table])
+        self.assertEqual(self.engine.purge()['purged'],0)
+
+    def edit_same_size(self,path):
+        stamp=path.stat()
+        path.write_bytes(path.read_bytes().replace('退款'.encode(),'转账'.encode()))
+        os.utime(path,ns=(stamp.st_atime_ns,stamp.st_mtime_ns))
+
+    def test_new_text_cannot_reuse_approval_of_the_same_size_original(self):
+        plan=self.engine.plan(review=self.review())
+        self.edit_same_size(self.vault/'n0.md')
+        with self.assertRaises(ValueError):
+            self.engine.apply(plan,self.draft(plan))
+        self.assertIn('转账失败',(self.vault/'n0.md').read_text(encoding='utf-8'))
+
+    def test_unavailable_review_retirement_leaves_an_original_recoverable(self):
+        import sqlite3,admission
+        from contextlib import closing
+        from memory_runtime import parse_note
+        self.engine.home.mkdir()
+        with closing(sqlite3.connect(self.engine.home/'state.sqlite')) as db:
+            db.executescript(admission.SCHEMA)
+            original=parse_note(self.vault/'n0.md',self.vault)
+            admission.review(db,original,'history','D:/a','snapshot',{'checked':True})
+            db.executescript("""CREATE TRIGGER deny_update BEFORE UPDATE ON admission_reviews
+                                 BEGIN SELECT RAISE(ABORT,'retirement interrupted'); END;""")
+            plan=self.engine.plan(review=self.review(),fraction=.2)
+            self.engine.apply(plan,self.draft(plan))
+            self.clock[0]+=72*3600
+            result=self.engine.purge()
+            self.assertEqual(self.engine.read('main/n0')['state'],'quarantined')
+            self.assertIn('main/n0',result['blocked'])
+            self.assertEqual(db.execute('SELECT document FROM admission_reviews').fetchone()[0],
+                             admission.document(original))
+            self.engine.restore('main/n0')
+            self.assertIn('退款失败',(self.vault/'n0.md').read_text(encoding='utf-8'))
+
+    def test_edited_summary_of_the_same_size_blocks_expiry(self):
+        plan=self.engine.plan(review=self.review())
+        self.engine.apply(plan,self.draft(plan))
+        self.edit_same_size(self.vault/self.engine.read('main/n0')['summary_path'])
+        self.clock[0]+=72*3600
+        self.assertEqual(self.engine.purge()['purged'],0)
+        self.assertIn('退款失败',self.engine.read('main/n0')['content'])
+
+    def test_edits_preserving_size_and_modification_time_do_not_gain_deletion_authority(self):
+        plan=self.engine.plan(review=self.review())
+        self.engine.apply(plan,self.draft(plan))
+        record=self.engine.load()['records']['main/n0']
+        self.edit_same_size(self.engine.quarantine/record['quarantine'])
+        self.clock[0]+=72*3600
+        self.assertEqual(self.engine.purge()['purged'],3)
+        self.assertIn('转账失败',self.engine.read('main/n0')['content'])
 
     def test_ordinary_waits_72_hours_and_fails_closed_if_summary_changed(self):
         plan=self.engine.plan(review=self.review(),lane='ordinary')

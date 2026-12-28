@@ -85,6 +85,8 @@ def _desired(memory, notes, closed, archived, result):
                  and n["_admission"]["evidence"].get("review_method") == "scoped_consumer_evidence"]
         if paths and memory.catalog.synchronize(paths, verify=True):
             notes = memory._source_view(reviewed_only=True)
+    from archive_methods import with_retained
+    notes = with_retained(memory, notes)
     by_path = {n["path"]: n for n in notes}
     originals = [json.loads(row[0]) for row in memory.db.execute(
         """SELECT note FROM memory_catalog_notes WHERE path GLOB ? OR path IN (

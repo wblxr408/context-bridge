@@ -1,6 +1,7 @@
 """Derived owner-only method index. Never inject another workspace's text."""
 from collections import defaultdict
 from itertools import combinations
+from hashlib import sha256
 import sqlite3
 import posixpath
 import re
@@ -142,7 +143,8 @@ def _candidate(memory,note):
     key=method_key(method,conditions),verification_limits(method)
     return key,dict(scope=scope,review=review["review_id"],source=note["permalink"],
                     portable=portable,standalone=_self_contained(proof,method),
-                    rule=method,conditions=conditions,tests={t.strip().casefold() for t in tests})
+                    rule=method,conditions=conditions,tests=set(tests) if note.get("_compacted") else
+                    {sha256(t.strip().casefold().encode()).hexdigest() for t in tests})
 
 
 def _independent(x,y):
@@ -171,22 +173,32 @@ def reviewed_methods(memory,notes,*,project_states=None):
 
 
 def shared(memory,notes):
+    from archive_methods import with_retained
+    notes=with_retained(memory,notes)
     grouped=defaultdict(list)
     by_path={n["path"]:n for n in notes}
     contexts=defaultdict(set)
-    for path,key,item in reviewed_methods(memory,notes):
+    # A closed project no longer supplies working context. The owner's library
+    # can still use its reviewed portable procedures before and after reduction.
+    states = {canonical_scope(n["scope"]): "active" for n in notes
+              if n.get("_project_state") in ("completed", "retired")} if memory.session_scope is None else {}
+    for path,key,item in reviewed_methods(memory,notes,project_states=states):
         if not bound_to_scope(memory,by_path[path],item):
             continue
         grouped[key].append(item)
         contexts[method_key({"when":item["rule"]["when"]},item["conditions"])].add(key)
+    eligible_by_key={key:portable_sources(group) for key,group in grouped.items()}
+    pairs={key:independent_evidence(group) for key,group in eligible_by_key.items()}
+    singles={key:single_source(group) for key,group in eligible_by_key.items()}
     for key,candidates in grouped.items():
-        eligible=portable_sources(candidates)
-        selected=independent_evidence(eligible)
-        if not selected:
-            first=candidates[0]
-            context=method_key({"when":first["rule"]["when"]},first["conditions"])
-            if len(contexts[context])==1:
-                selected=single_source(eligible)
+        first=candidates[0]
+        context=method_key({"when":first["rule"]["when"]},first["conditions"])
+        alternatives=contexts[context]-{key}
+        # An incomplete, uncorroborated checklist cannot invalidate a supported
+        # pair in the private library. A competing verified result can.
+        if alternatives and (not pairs[key] or any(pairs[k] or singles[k] for k in alternatives)):
+            continue
+        selected=pairs[key] or singles[key]
         if selected:
             yield "method:"+".".join(str(x["review"]) for x in selected),selected
 

@@ -6,6 +6,7 @@ Only explicit apply moves data. The listener only finishes already approved work
 from collections import defaultdict
 from contextlib import contextmanager,closing
 from datetime import datetime, timezone
+from hashlib import sha256
 import json
 import math
 import os
@@ -41,6 +42,24 @@ def safe_path(root, relative):
 def version(path):
     s=path.stat()
     return [s.st_mtime_ns,s.st_size,s.st_ino]
+
+
+def _digest(path):
+    return sha256(path.read_bytes()).hexdigest()
+
+
+def _dependencies(note):
+    """Only declared reader relationships count, not ordinary wiki links."""
+    raw=note['meta'].get('depends_on',[])
+    values=list(raw) if isinstance(raw,list) else [raw]
+    values.extend(re.findall(r'(?im)^\s*[-*]?\s*depends_on\s*:?\s*\[\[([^\]|]+)',note['content']))
+    return {value.strip('[] ').split('|')[0].removeprefix('memory://').strip('/')
+            for value in values if isinstance(value,str)}
+
+
+def _referenced(note,dependencies):
+    return bool(dependencies.intersection((note['permalink'],note['title'],note['path'],
+                                           note['path'].removesuffix('.md'))))
 
 
 def timestamp(note):
@@ -98,12 +117,17 @@ class Lifecycle:
         data['revision']+=1
         atomic_text(safe_path(self.home,'checkpoint-lifecycle.json'),json.dumps(data,ensure_ascii=False,indent=2))
 
-    def inventory(self):
-        notes=[]
+    def inventory(self,*,dependencies=None,live=None):
+        notes=[];links=set()
         for path in self.vault.rglob('*.md'):
             if any(x.startswith('.') for x in path.relative_to(self.vault).parts):continue
             safe_path(self.vault,path.relative_to(self.vault))
             note=parse_note(path,self.vault)
+            if dependencies is not None:
+                dependencies.update(_dependencies(note))
+                if note['permalink'] in links:dependencies.add(note['permalink'])
+                links.add(note['permalink'])
+            if live is not None:live.add(note['permalink'])
             if note['meta'].get('type') not in {'codex_session','coding_session'}:continue
             meta=note['meta'];agent=meta.get('agent');session=meta.get('session_id')
             if not agent and meta.get('codex_session_id'):agent,session='codex',meta['codex_session_id']
@@ -131,16 +155,16 @@ class Lifecycle:
             self.save(data)
             return {'session':session,'remaining':len(leases)}
 
-    def protections(self,notes,data,active=()):
-        result={};groups=defaultdict(list);dependencies=set()
+    def protections(self,notes,data,active=(),*,dependencies=None):
+        result={};groups=defaultdict(list)
+        if dependencies is None:
+            dependencies={d for n in notes for d in _dependencies(n)}
         active=set(active)|set(data.get('active_sessions',[]))
         # Expiry allows a fresh review only. It never authorizes deletion.
         active.update(session for session, leases in data.get('session_leases', {}).items()
                       if any(lease['expires'] > self.clock() for lease in leases.values()))
         for n in notes:
             groups[n['group']].append(n)
-            dep=n['meta'].get('depends_on',[])
-            dependencies.update(dep if isinstance(dep,list) else [dep])
         for members in groups.values():
             latest=max(members,key=lambda n:(n['stamp'] or float('inf'),n['path']))
             result[latest['permalink']]='latest recovery point'
@@ -151,15 +175,16 @@ class Lifecycle:
             elif m.get('pinned') or m.get('in_use') or pid in data['pinned']:
                 result[pid]='pinned or in use'
             elif n['session'] in active:result[pid]='active session protected'
-            elif pid in dependencies or n['title'] in dependencies:result[pid]='explicit original dependency'
+            elif _referenced(n,dependencies):result[pid]='explicit original dependency'
             elif pid in data['records'] and data['records'][pid]['state']!='restored':
                 result[pid]='retired identity recreated; explicit reconciliation required'
         return result
 
     def plan(self,*,review=None,fraction=.8,lane='ordinary',active_sessions=()):
         if lane not in {'ordinary','fast','count'} or not 0<=fraction<=1:raise ValueError('Invalid cleanup policy')
-        review=review or {};data=self.load();notes=self.inventory()
-        protected=self.protections(notes,data,active_sessions);candidates=[]
+        review=review or {};data=self.load();dependencies=set()
+        notes=self.inventory(dependencies=dependencies)
+        protected=self.protections(notes,data,active_sessions,dependencies=dependencies);candidates=[]
         counts=defaultdict(int);folders=defaultdict(int);removed=defaultdict(int);folder_removed=defaultdict(int)
         for n in notes:
             counts[n['group']]+=1;folders[scope_key(n['scope'])]+=1
@@ -177,6 +202,7 @@ class Lifecycle:
             if review[pid].get('no_readers_confirmed') is not True or not review[pid].get('reader_evidence'):
                 protected[pid]='reader ownership not reconciled';continue
             candidates.append({k:n[k] for k in ('permalink','title','path','group','agent','session','stamp','version')})
+            candidates[-1]['raw_digest']=_digest(safe_path(self.vault,n['path']))
             candidates[-1]['coverage']=review[pid]['coverage']
             candidates[-1]['no_readers_confirmed']=True
             candidates[-1]['reader_evidence']=review[pid]['reader_evidence']
@@ -203,15 +229,17 @@ class Lifecycle:
             if op in data['operations']:
                 self.recover(data)
                 return self.report(data,op)
-            notes=self.inventory();by_id={n['permalink']:n for n in notes}
+            dependencies=set()
+            notes=self.inventory(dependencies=dependencies);by_id={n['permalink']:n for n in notes}
             if str(self.vault)!=plan['vault'] or data['revision']!=plan['revision'] or \
                     {n['path']:n['version'] for n in notes}!=plan['inventory']:
                 raise ValueError('Stale plan; inventory or protection changed')
-            protection=self.protections(notes,data,plan['active_sessions']);prepared={}
+            protection=self.protections(notes,data,plan['active_sessions'],dependencies=dependencies);prepared={}
             if len({c['permalink'] for c in plan['candidates']})!=len(plan['candidates']):
                 raise ValueError('Duplicate source identities in plan')
             for c in plan['candidates']:
-                safe_path(self.vault,c['path'])
+                source=safe_path(self.vault,c['path'])
+                if c.get('raw_digest')!=_digest(source):raise ValueError('Original changed since review')
                 if c['permalink'] in protection:raise ValueError('Candidate is now protected')
                 n=by_id[c['permalink']]
                 if any(c[k]!=n[k] for k in ('path','group','version','session','agent')) or not c.get('coverage') or \
@@ -261,7 +289,6 @@ class Lifecycle:
                 data.setdefault('summary_updates',{})[group]=summary
                 self.save(data)
                 self.publish_summaries(data)
-                summary['version']=version(target)
             for session in plan['active_sessions']:
                 data.setdefault('session_leases', {}).setdefault(session, {})[op] = {
                     'created':self.clock(), 'expires':self.clock()+86400}
@@ -279,12 +306,14 @@ class Lifecycle:
             self.save(data)
             for c in plan['candidates']:
                 source=safe_path(self.vault,c['path'])
-                if version(source)!=c['version']:raise ValueError('Source changed during apply')
+                if version(source)!=c['version'] or _digest(source)!=c['raw_digest']:
+                    raise ValueError('Source changed during apply')
                 summary=prepared[c['group']];qid=uuid5(NAMESPACE_URL,c['permalink']).hex+'.md'
                 dest=safe_path(self.quarantine,qid);dest.parent.mkdir(parents=True,exist_ok=True)
                 if dest.exists():raise ValueError('Quarantine destination occupied')
                 record={**c,'operation_id':op,'state':'moving','quarantine':qid,'summary':summary['permalink'],
                     'summary_path':summary['path'],'summary_version':summary['version'],'summary_tokens':summary['tokens'],
+                    'summary_digest':summary['digest'],
                     'quarantined_at':self.clock(),'purge_after':self.clock()+(72*3600 if plan['lane']=='ordinary' else self.fast_minutes*60),
                     'native_synced':False}
                 data['records'][c['permalink']]=record;self.save(data)
@@ -305,9 +334,12 @@ class Lifecycle:
                 atomic_text(target,summary['text'])
                 if target.read_text(encoding='utf-8')!=summary['text']:raise ValueError('Summary read-back failed')
             current_version=version(target)
+            current_digest=_digest(target)
+            summary.update(version=current_version,digest=current_digest)
             for record in data['records'].values():
                 if record['group']==group:
                     record['summary_version']=current_version
+                    record['summary_digest']=current_digest
                     record['summary_tokens']=summary['tokens']
             del data['summary_updates'][group]
             self.save(data)
@@ -443,33 +475,63 @@ class Lifecycle:
             self.recover(data)
             return self.read(identifier)
 
+    def _retire_review_copies(self,record,dest):
+        """Forget exactly the retired revision. A reused path can have unrelated history."""
+        from admission import document
+        state=safe_path(self.home,'state.sqlite')
+        if not state.exists():return
+        marker=json.dumps({'purged':True,'operation_id':record['operation_id'],'meta':{}})
+        with closing(sqlite3.connect(state,timeout=30)) as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            # Acquiring the writer can block. Re-bind to the reviewed bytes afterwards.
+            if safe_path(self.vault,record['path']).exists() or _digest(dest)!=record.get('raw_digest'):
+                raise ValueError('Original changed while acquiring review lock')
+            original=document(parse_note(dest,self.quarantine))
+            args=(marker,record['path'],original)
+            tables={r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if 'admission_reviews' in tables:
+                db.execute("UPDATE admission_reviews SET document=?,evidence='{}' WHERE path=? AND document=?",args)
+            if 'memory_review_work' in tables:
+                columns={r[1] for r in db.execute('PRAGMA table_info(memory_review_work)')}
+                clear=',dependency=NULL' if 'dependency' in columns else ''
+                db.execute('UPDATE memory_review_work SET source_document=?'+clear+
+                           ' WHERE path=? AND source_document=?',args)
+
     def purge(self):
         with gate(self.home):
             data=self.load();self.recover(data);purged=0;blocked={}
             due=any(r['state'] in {'quarantined','purging'} and self.clock()>=r['purge_after']
                     for r in data['records'].values())
-            notes=self.inventory() if due else []
-            dependencies={d for n in notes for d in
-                (n['meta'].get('depends_on',[]) if isinstance(n['meta'].get('depends_on',[]),list) else [n['meta']['depends_on']])}
+            dependencies=set();live=set()
+            if due:self.inventory(dependencies=dependencies,live=live)
             for pid,r in data['records'].items():
                 if r['state'] not in {'quarantined','purging'} or self.clock()<r['purge_after']:continue
                 summary=safe_path(self.vault,r['summary_path']);dest=safe_path(self.quarantine,r['quarantine'])
                 if (pid in data['pinned'] or r['session'] in data['active_sessions'] or
-                        data.get('session_leases',{}).get(r['session']) or pid in dependencies or r['title'] in dependencies):
+                        data.get('session_leases',{}).get(r['session']) or _referenced(r,dependencies)):
                     blocked[pid]='protected';continue
-                if not r['native_synced'] or not summary.exists() or version(summary)!=r['summary_version']:
+                if pid in live or safe_path(self.vault,r['path']).exists():
+                    blocked[pid]='original path or identity reused';continue
+                if (not r['native_synced'] or not summary.exists() or version(summary)!=r['summary_version']
+                        or _digest(summary)!=r.get('summary_digest')):
                     blocked[pid]='summary or native retirement requires review';continue
-                if version(dest)!=r['version']:
+                if version(dest)!=r['version'] or _digest(dest)!=r.get('raw_digest'):
                     blocked[pid]='quarantine original changed';continue
-                # No recursive deletion: one prevalidated registered file only.
-                r['state']='purging';self.save(data);dest.unlink()
+                # Keep restore available if the ledger cannot commit. Exact-version
+                # redaction is idempotent on retries, including after a crash.
+                try:self._retire_review_copies(r,dest)
+                except (sqlite3.Error,ValueError,OSError):
+                    blocked[pid]='review retirement requires reconciliation';continue
+                r['state']='purging';self.save(data)
+                dest.unlink()
                 r['state']='purged';r['purged_at']=self.clock();self.save(data);purged+=1
             purged_summaries=0
             for path,backup in data.get('summary_backups',{}).items():
                 if backup['state'] not in {'retained','purging'} or self.clock()<backup['purge_after']:continue
                 target=safe_path(self.home,path);summary=safe_path(self.vault,backup['summary_path'])
                 members=[r for r in data['records'].values() if r['group']==backup['group']]
-                if not summary.exists() or any(r['summary_version']!=version(summary) for r in members):
+                if not summary.exists() or any(r['summary_version']!=version(summary)
+                        or r.get('summary_digest')!=_digest(summary) for r in members):
                     blocked[path]='current summary requires review';continue
                 if version(target)!=backup['version']:
                     blocked[path]='previous summary changed';continue

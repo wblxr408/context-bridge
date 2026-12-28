@@ -13,6 +13,7 @@ import time
 from uuid import uuid4
 
 import admission
+import archive_methods
 from admission import canonical_scope
 from checkpoint_lifecycle import safe_path, gate
 from knowledge_dedup import _json, ensure_schema as _ensure_schema, invalidate_dependents, remove_evidence, tables, transaction
@@ -22,6 +23,7 @@ COLD = {"completed", "retired"}
 SNAPSHOTS = {"codex_session", "coding_session", "checkpoint", "session_checkpoint"}
 MACHINE = SNAPSHOTS | {"task_record", "worklog", "progress", "todo"}
 SCHEMA = (
+    archive_methods.SCHEMA,
     """CREATE TABLE IF NOT EXISTS project_lifecycle_registry(
         project_id TEXT PRIMARY KEY, state TEXT NOT NULL, lifecycle_revision INTEGER NOT NULL DEFAULT 1,
         missing_observations INTEGER NOT NULL DEFAULT 0, first_missing_at REAL, last_confirmed_present_at REAL,
@@ -373,7 +375,7 @@ def _scopes(memory, note):
 def _readers(memory, notes, now):
     refs = set()
     for n in notes:
-        if n.get("_project_state") in COLD or n.get("_retention_state"):
+        if n.get("_retention_state"):
             continue
         deps = n["meta"].get("depends_on", [])
         deps = deps if isinstance(deps, list) else [deps]
@@ -629,6 +631,11 @@ def _review_methods(memory, project, notes, report):
     from knowledge_transfer import reviewed_methods
 
     candidates = {x["path"]: x["sanitized_method"] for x in report["reusable_candidates"]}
+    notes = archive_methods.with_retained(memory, notes, project)
+    for n in notes:
+        if n.get("_compacted"):
+            from knowledge_facts import rule
+            candidates[n["path"]] = rule(n["content"], note=n)
     if not candidates:
         return []
     groups = {}
@@ -663,7 +670,9 @@ def archive_project_history(memory, project_id, *, now=None):
         notes = {n["path"]: n for n in memory.notes()}
         methods = _review_methods(memory, project, notes.values(), report)
         result = dict(counts=report["counts"], methods=methods, path=None, permalink=None, summary_revision=0)
-        if not methods and not report["archive_candidates"]:
+        empty = not methods and not report["archive_candidates"]
+        if empty and not memory.db.execute("""SELECT 1 FROM knowledge_compact_methods
+                JOIN knowledge_quarantine_records USING(operation_id) WHERE project_id=?""", (project,)).fetchone():
             return result
         path = safe_path(memory.vault, relative)
         previous = None
@@ -680,6 +689,12 @@ def archive_project_history(memory, project_id, *, now=None):
                 or record["evidence"].get("review_method") != "project_retrospective"
             ):
                 raise FileExistsError(path)
+        if empty:
+            if previous and previous.get("method_bindings") and not previous.get("source_bindings"):
+                invalidate_dependents(memory.db, [relative, prior["permalink"]])
+                path.unlink()
+                memory.catalog_changed(path)
+            return result
         title = "项目复盘 · " + project
         bindings, body = [], ["# " + title]
         for candidate in sorted(report["archive_candidates"], key=lambda x: x["path"]):
@@ -787,6 +802,7 @@ def _verified_copy(memory, record):
         "lifecycle_revision",
         "document_hash",
         "purge_after",
+        "reason",
     ):
         if info.get(field) != record[field]:
             raise ValueError("manifest mismatch")
@@ -810,6 +826,7 @@ def _finish_staging(memory, record):
         status = project_status(db, record["project_id"])
         _check(status, record["lifecycle_revision"])
         original = _verified_copy(memory, record)
+        archive_methods.validate(memory, record, original)
         readers = _readers(memory, memory.notes(), record["quarantined_at"])
         if _protections(memory, original, record["project_id"], readers):
             raise ValueError("protection changed while staging")
@@ -861,10 +878,15 @@ def _recover(memory):
 
 
 def quarantine_eligible(
-    memory, project_id, *, grace_days=30, dry_run=False, expected_revision=None, now=None
+    memory, project_id, *, grace_days=30, dry_run=False, expected_revision=None, now=None,
+    compact=False, selected_review=None, discard_numbers=None
 ):
     from memory_runtime import atomic_text, parse_note
 
+    if memory.session_scope is not None:
+        raise PermissionError("Owner maintenance only")
+    if discard_numbers is not None and (not compact or type(selected_review) is not int):
+        raise ValueError("review-specific disposal requires a bound source")
     db, project, stamp = memory.db, _id(memory.resolve_scope(project_id, refresh=True)), _now(now)
     if not math.isfinite(grace_days) or grace_days < 0 or not math.isfinite(stamp + grace_days * 86400):
         raise ValueError("invalid grace window")
@@ -877,11 +899,12 @@ def quarantine_eligible(
         _check(status, expected_revision)
         if status["state"] not in COLD:
             raise ValueError("explicit completion or retirement required")
+        decision = "reusable_candidate" if compact else "quarantine_candidate"
         rows = _rows(
             db.execute(
                 """SELECT * FROM knowledge_triage_records
-            WHERE project_id=? AND decision='quarantine_candidate' ORDER BY path""",
-                (project,),
+            WHERE project_id=? AND decision=? ORDER BY path""",
+                (project, decision),
             )
         )
         if not rows:
@@ -905,12 +928,14 @@ def quarantine_eligible(
                 current = scores.get(name)
                 binding = json.loads(row["reasons_json"])
                 review = binding["review_id"]
+                if selected_review is not None and selected_review != review:
+                    continue
                 if (
                     not current
-                    or current["decision"] != "quarantine_candidate"
+                    or current["decision"] != decision
                     or current["document_hash"] != row["document_hash"]
                     or current["reasons"]["review_id"] != review
-                    or current["reasons"]["raw_digest"] != binding.get("raw_digest")
+                    or (not compact and current["reasons"]["raw_digest"] != binding.get("raw_digest"))
                     or row["lifecycle_revision"] != status["lifecycle_revision"]
                 ):
                     result["blocked"].append(name)
@@ -924,6 +949,7 @@ def quarantine_eligible(
                     review_id=review,
                     lifecycle_revision=row["lifecycle_revision"],
                     state="staging",
+                    reason="reviewed_method" if compact else None,
                     quarantined_at=stamp,
                     purge_after=stamp + grace_days * 86400,
                     summary_permalink=summary["permalink"] if summary else None,
@@ -932,6 +958,19 @@ def quarantine_eligible(
                 source, target, manifest = _paths(memory, rec)
                 with memory.catalog.transaction():
                     _check(project_status(db, project), rec["lifecycle_revision"])
+                    if compact:
+                        note = next(n for n in notes if n["path"] == name)
+                        if (current["protections"] or not review or db.execute(
+                                "SELECT 1 FROM knowledge_quarantine_records WHERE path=? AND review_id=?",
+                                (name, review)).fetchone()):
+                            result["blocked"].append(name)
+                            continue
+                        reduced = archive_methods.covered(memory, note, summary, notes, project,
+                                                          rec["lifecycle_revision"], discard_numbers)
+                        if not reduced:
+                            result["blocked"].append(name)
+                            continue
+                        binding["raw_digest"] = sha256(source.read_bytes()).hexdigest()
                     if (
                         _latest(db, name) != review
                         or document_hash(parse_note(source, memory.vault)) != row["document_hash"]
@@ -958,11 +997,14 @@ def quarantine_eligible(
                     db.execute(
                         """INSERT INTO knowledge_quarantine_records(operation_id,path,permalink,project_id,
                         document_hash,review_id,lifecycle_revision,state,quarantine_path,quarantined_at,purge_after,
-                        summary_permalink,summary_revision) VALUES(:operation_id,:path,:permalink,:project_id,
+                        summary_permalink,summary_revision,reason) VALUES(:operation_id,:path,:permalink,:project_id,
                         :document_hash,:review_id,:lifecycle_revision,:state,:quarantine_path,:quarantined_at,
-                        :purge_after,:summary_permalink,:summary_revision)""",
+                        :purge_after,:summary_permalink,:summary_revision,:reason)""",
                         rec,
                     )
+                    if compact:
+                        db.execute("INSERT INTO knowledge_compact_methods(operation_id,retained) VALUES(?,?)",
+                                   (rec["operation_id"], _json(reduced)))
                 _finish_staging(memory, rec)
                 result["quarantined"].append(rec)
     return result
@@ -1042,6 +1084,7 @@ def purge_expired(memory, *, now=None):
                     ):
                         raise ValueError("authorization changed")
                     original = _verified_copy(memory, rec)
+                    archive_methods.validate(memory, rec, original)
                     source, target, _ = _paths(memory, rec)
                     readers = _readers(memory, memory.notes(), stamp)
                     if (
@@ -1052,11 +1095,16 @@ def purge_expired(memory, *, now=None):
                         raise ValueError("protected original")
                     _clean(memory, rec)
                     remove_evidence(db, rec["permalink"], rec["document_hash"])
+                    marker = _json(dict(purged=True, operation_id=op))
+                    if "memory_review_work" in tables(db):
+                        db.execute("""UPDATE memory_review_work SET source_document=?,dependency=NULL
+                            WHERE path=? AND source_document=?""",
+                            (_json(dict(purged=True, operation_id=op, meta={})), rec["path"], admission.document(original)))
                     db.execute(
                         """UPDATE admission_reviews SET document=?,evidence='{}'
                         WHERE path=? AND document=?""",
                         (
-                            _json(dict(purged=True, operation_id=op)),
+                            marker,
                             rec["path"],
                             admission.document(original),
                         ),
@@ -1083,6 +1131,40 @@ def purge_expired(memory, *, now=None):
             except (OSError, ValueError):
                 result["blocked"].append(op)
     return result
+
+
+def revoke_compact(memory, project_id, review_id, *, now=None):
+    """Withdraw a reviewed basis without promoting or restoring its original."""
+    if memory.session_scope is not None:
+        raise PermissionError("Owner maintenance only")
+    project = _id(memory.resolve_scope(project_id, refresh=True))
+    ensure_schema(memory.db)
+    with memory.lock, gate(memory.state.parent), memory.catalog.transaction():
+        rows = _rows(memory.db.execute("""SELECT q.*,c.revoked_at FROM knowledge_quarantine_records q
+            JOIN knowledge_compact_methods c USING(operation_id)
+            WHERE q.project_id=? AND q.review_id=? AND q.state IN ('quarantined','purged')""",
+            (project, review_id)))
+        if len(rows) != 1:
+            raise ValueError("unknown compact evidence for this project")
+        row = rows[0]
+        if row["revoked_at"] is None:
+            if row["state"] == "quarantined" and _latest(memory.db, row["path"]) == review_id:
+                # Revoke the admitted version even if its quarantine copy was lost.
+                original = json.loads(memory.db.execute(
+                    "SELECT document FROM admission_reviews WHERE id=?", (review_id,)).fetchone()[0])
+                original["path"] = row["path"]
+                admission.review(memory.db, original, "rejected", project, "Owner revoked retained evidence",
+                                 {"source_review": review_id})
+            memory.db.execute("""UPDATE knowledge_compact_methods SET revoked_at=?,retained=NULL
+                WHERE operation_id=?""", (_now(now), row["operation_id"]))
+            _changed(memory.db)
+        result = dict(project_id=project, review=review_id, revoked=True)
+        try:
+            archive_project_history(memory, project)
+        except FileExistsError:
+            result["blocked_retrospective"] = True
+        result["methods"] = reconcile_project_methods(memory)
+        return result
 
 
 def reconcile_projects(
@@ -1153,7 +1235,7 @@ def reconcile_projects(
                         n["path"]: (document_hash(n), row["lifecycle_revision"], n["_admission"]["review_id"])
                         for n in _sources(memory, notes, project)
                     }
-                    if current == saved:
+                    if current == saved and not archive_methods.changed(memory, project, notes):
                         continue
                     if row["state"] not in COLD:
                         report["triaged"][project] = triage_project(memory, project, now=stamp)["counts"]
@@ -1168,6 +1250,18 @@ def reconcile_projects(
                         report["retrospectives"][project] = {
                             "summary_revision": summary["summary_revision"], "methods": len(summary["methods"])
                         }
+        compact = [r[0] for r in db.execute("""SELECT DISTINCT t.project_id FROM knowledge_triage_records t
+            JOIN project_lifecycle_registry p USING(project_id)
+            JOIN admission_reviews a ON a.path=t.path AND a.id=json_extract(t.reasons_json,'$.review_id')
+            WHERE p.state IN ('completed','retired') AND t.decision='reusable_candidate'
+              AND json_type(a.evidence,'$.archive_discard_spans')='array'""")]
+        report["condensed"] = 0
+        for project in compact:
+            if project not in report["blocked_retrospectives"]:
+                result = quarantine_eligible(memory, project, compact=True, now=stamp)
+                report["condensed"] += len(result["quarantined"])
         purge = purge_expired(memory, now=stamp)
         report.update({k: len(v) for k, v in purge.items()})
+        from archive_coverage import report as coverage
+        report["coverage"] = coverage(memory)
         return report
