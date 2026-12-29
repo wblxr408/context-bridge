@@ -1,5 +1,7 @@
 # Context Bridge
 
+[原生客户端与 Hook 对照实测](docs/native-comparison-20261229.md)涵盖 Claude Code 资料送达、进程树开销与热检索。新版降低了 Windows 空工具事件的成本，完整任务仍慢于使用原生项目文件的对照组。
+
 组织工作台可从完整任务轨迹生成记忆、追溯原文、演进维护程序并使用记忆图检索。[WikiTrace、MemEvolve 与 CoEvo-Mem 操作说明](docs/PAPER_MEMORY.md)
 
 组织管理工作台的最新功能见[实现清单](docs/ORGANIZATION_TODO.md)。[规则提案与依据](docs/KNOWLEDGE.md)、[跨部门权限和外部身份](docs/PROJECT_ACCESS.md)、[协作编辑与跨系统作业](docs/WORKFLOW.md)均附运行入口。

@@ -1,0 +1,18 @@
+{
+  "corpus_notes": 1004,
+  "samples_per_case": 20,
+  "quality_cases": 4,
+  "quality_failures": 0,
+  "warm_recall": {
+    "p50_ms": 4.995,
+    "p95_ms": 5.9104
+  },
+  "warm_revision": {
+    "p50_ms": 0.0129,
+    "p95_ms": 0.0159
+  },
+  "revision_response_bytes": 197,
+  "catalog_events": true,
+  "provider_tokens": null,
+  "scope": "Synthetic local text retrieval, no end-to-end model quality claim"
+}

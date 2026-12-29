@@ -1,0 +1,2065 @@
+{
+  "baseline": "6c8a468",
+  "rounds": 20,
+  "statistics": [
+    "median",
+    "p95",
+    "max"
+  ],
+  "summary": {
+    "codex_pre_empty": {
+      "worktree": {
+        "wall_ms": [
+          171.956,
+          232.044,
+          233.97
+        ],
+        "cpu_ms": [
+          85.938,
+          140.625,
+          171.875
+        ],
+        "peak_commit_mib": [
+          13.531,
+          13.629,
+          13.641
+        ],
+        "processes": [
+          3.0,
+          3,
+          3
+        ],
+        "output_bytes": [
+          4.0,
+          4,
+          4
+        ]
+      },
+      "baseline": {
+        "wall_ms": [
+          176.816,
+          210.97,
+          225.967
+        ],
+        "cpu_ms": [
+          93.75,
+          125.0,
+          125.0
+        ],
+        "peak_commit_mib": [
+          13.764,
+          13.809,
+          13.848
+        ],
+        "processes": [
+          3.0,
+          3,
+          3
+        ],
+        "output_bytes": [
+          4.0,
+          4,
+          4
+        ]
+      }
+    },
+    "claude_pre_empty": {
+      "worktree": {
+        "wall_ms": [
+          164.509,
+          202.581,
+          206.756
+        ],
+        "cpu_ms": [
+          93.75,
+          156.25,
+          171.875
+        ],
+        "peak_commit_mib": [
+          13.523,
+          13.598,
+          13.645
+        ],
+        "processes": [
+          3.0,
+          3,
+          3
+        ],
+        "output_bytes": [
+          4.0,
+          4,
+          4
+        ]
+      },
+      "baseline": {
+        "wall_ms": [
+          338.804,
+          401.365,
+          451.357
+        ],
+        "cpu_ms": [
+          234.375,
+          296.875,
+          296.875
+        ],
+        "peak_commit_mib": [
+          27.617,
+          27.707,
+          27.719
+        ],
+        "processes": [
+          6.0,
+          6,
+          6
+        ],
+        "output_bytes": [
+          4.0,
+          4,
+          4
+        ]
+      }
+    },
+    "codex_post_empty": {
+      "worktree": {
+        "wall_ms": [
+          164.86,
+          191.468,
+          193.859
+        ],
+        "cpu_ms": [
+          93.75,
+          109.375,
+          125.0
+        ],
+        "peak_commit_mib": [
+          13.496,
+          13.617,
+          13.664
+        ],
+        "processes": [
+          3.0,
+          3,
+          3
+        ],
+        "output_bytes": [
+          4.0,
+          4,
+          4
+        ]
+      },
+      "baseline": {
+        "wall_ms": [
+          170.527,
+          184.188,
+          276.747
+        ],
+        "cpu_ms": [
+          93.75,
+          125.0,
+          125.0
+        ],
+        "peak_commit_mib": [
+          13.719,
+          13.809,
+          14.008
+        ],
+        "processes": [
+          3.0,
+          3,
+          3
+        ],
+        "output_bytes": [
+          4.0,
+          4,
+          4
+        ]
+      }
+    },
+    "claude_post_empty": {
+      "worktree": {
+        "wall_ms": [
+          163.033,
+          181.229,
+          357.786
+        ],
+        "cpu_ms": [
+          93.75,
+          140.625,
+          156.25
+        ],
+        "peak_commit_mib": [
+          13.49,
+          13.645,
+          13.668
+        ],
+        "processes": [
+          3.0,
+          3,
+          3
+        ],
+        "output_bytes": [
+          4.0,
+          4,
+          4
+        ]
+      },
+      "baseline": {
+        "wall_ms": [
+          335.704,
+          366.52,
+          380.028
+        ],
+        "cpu_ms": [
+          242.188,
+          281.25,
+          281.25
+        ],
+        "peak_commit_mib": [
+          27.635,
+          27.688,
+          27.707
+        ],
+        "processes": [
+          6.0,
+          6,
+          6
+        ],
+        "output_bytes": [
+          4.0,
+          4,
+          4
+        ]
+      }
+    },
+    "codex_pre_hit": {
+      "worktree": {
+        "wall_ms": [
+          536.318,
+          595.895,
+          661.215
+        ],
+        "cpu_ms": [
+          375.0,
+          453.125,
+          468.75
+        ],
+        "peak_commit_mib": [
+          35.539,
+          35.668,
+          35.785
+        ],
+        "processes": [
+          6.0,
+          6,
+          6
+        ],
+        "output_bytes": [
+          403.0,
+          403,
+          403
+        ]
+      },
+      "baseline": {
+        "wall_ms": [
+          524.741,
+          604.013,
+          618.79
+        ],
+        "cpu_ms": [
+          382.812,
+          453.125,
+          468.75
+        ],
+        "peak_commit_mib": [
+          35.639,
+          36.637,
+          36.68
+        ],
+        "processes": [
+          6.0,
+          6,
+          6
+        ],
+        "output_bytes": [
+          403.0,
+          403,
+          403
+        ]
+      }
+    },
+    "claude_post_hit": {
+      "worktree": {
+        "wall_ms": [
+          528.746,
+          630.131,
+          762.803
+        ],
+        "cpu_ms": [
+          390.625,
+          484.375,
+          593.75
+        ],
+        "peak_commit_mib": [
+          35.582,
+          35.773,
+          35.891
+        ],
+        "processes": [
+          6.0,
+          6,
+          6
+        ],
+        "output_bytes": [
+          401.0,
+          401,
+          401
+        ]
+      },
+      "baseline": {
+        "wall_ms": [
+          526.093,
+          650.276,
+          706.13
+        ],
+        "cpu_ms": [
+          375.0,
+          546.875,
+          546.875
+        ],
+        "peak_commit_mib": [
+          36.264,
+          36.637,
+          36.656
+        ],
+        "processes": [
+          6.0,
+          6,
+          6
+        ],
+        "output_bytes": [
+          401.0,
+          401,
+          401
+        ]
+      }
+    }
+  },
+  "samples": {
+    "codex_pre_empty": {
+      "worktree": [
+        {
+          "wall_ms": 150.669,
+          "cpu_ms": 62.5,
+          "peak_commit_mib": 13.390625,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 162.977,
+          "cpu_ms": 109.375,
+          "peak_commit_mib": 13.34375,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 180.4052,
+          "cpu_ms": 109.375,
+          "peak_commit_mib": 13.421875,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 160.0428,
+          "cpu_ms": 46.875,
+          "peak_commit_mib": 13.46875,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 150.8527,
+          "cpu_ms": 93.75,
+          "peak_commit_mib": 13.515625,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 153.0988,
+          "cpu_ms": 93.75,
+          "peak_commit_mib": 13.46484375,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 148.9774,
+          "cpu_ms": 78.125,
+          "peak_commit_mib": 13.62890625,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 164.5131,
+          "cpu_ms": 78.125,
+          "peak_commit_mib": 13.50390625,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 203.0769,
+          "cpu_ms": 125.0,
+          "peak_commit_mib": 13.578125,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 160.423,
+          "cpu_ms": 62.5,
+          "peak_commit_mib": 13.58203125,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 232.0439,
+          "cpu_ms": 140.625,
+          "peak_commit_mib": 13.5625,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 233.9699,
+          "cpu_ms": 171.875,
+          "peak_commit_mib": 13.578125,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 180.3799,
+          "cpu_ms": 109.375,
+          "peak_commit_mib": 13.640625,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 161.6104,
+          "cpu_ms": 78.125,
+          "peak_commit_mib": 13.546875,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 211.382,
+          "cpu_ms": 125.0,
+          "peak_commit_mib": 13.55078125,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 189.1908,
+          "cpu_ms": 78.125,
+          "peak_commit_mib": 13.48828125,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 179.2075,
+          "cpu_ms": 109.375,
+          "peak_commit_mib": 13.359375,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 179.5493,
+          "cpu_ms": 78.125,
+          "peak_commit_mib": 13.5703125,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 174.8415,
+          "cpu_ms": 62.5,
+          "peak_commit_mib": 13.55859375,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 169.0705,
+          "cpu_ms": 78.125,
+          "peak_commit_mib": 13.49609375,
+          "processes": 3,
+          "output_bytes": 4
+        }
+      ],
+      "baseline": [
+        {
+          "wall_ms": 161.8276,
+          "cpu_ms": 78.125,
+          "peak_commit_mib": 13.59375,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 181.0723,
+          "cpu_ms": 78.125,
+          "peak_commit_mib": 13.5234375,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 201.8439,
+          "cpu_ms": 125.0,
+          "peak_commit_mib": 13.77734375,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 161.3358,
+          "cpu_ms": 93.75,
+          "peak_commit_mib": 13.796875,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 168.9919,
+          "cpu_ms": 78.125,
+          "peak_commit_mib": 13.6875,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 165.3907,
+          "cpu_ms": 125.0,
+          "peak_commit_mib": 13.8046875,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 176.4001,
+          "cpu_ms": 109.375,
+          "peak_commit_mib": 13.76171875,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 165.5506,
+          "cpu_ms": 93.75,
+          "peak_commit_mib": 13.578125,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 203.7405,
+          "cpu_ms": 93.75,
+          "peak_commit_mib": 13.78515625,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 163.8493,
+          "cpu_ms": 78.125,
+          "peak_commit_mib": 13.7578125,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 225.9673,
+          "cpu_ms": 109.375,
+          "peak_commit_mib": 13.7578125,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 177.2323,
+          "cpu_ms": 78.125,
+          "peak_commit_mib": 13.8046875,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 187.3832,
+          "cpu_ms": 109.375,
+          "peak_commit_mib": 13.765625,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 162.8866,
+          "cpu_ms": 78.125,
+          "peak_commit_mib": 13.7421875,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 210.9698,
+          "cpu_ms": 93.75,
+          "peak_commit_mib": 13.79296875,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 178.4282,
+          "cpu_ms": 78.125,
+          "peak_commit_mib": 13.54296875,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 156.8151,
+          "cpu_ms": 93.75,
+          "peak_commit_mib": 13.84765625,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 197.6812,
+          "cpu_ms": 93.75,
+          "peak_commit_mib": 13.80859375,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 184.0805,
+          "cpu_ms": 78.125,
+          "peak_commit_mib": 13.7734375,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 164.9355,
+          "cpu_ms": 78.125,
+          "peak_commit_mib": 13.76171875,
+          "processes": 3,
+          "output_bytes": 4
+        }
+      ]
+    },
+    "claude_pre_empty": {
+      "worktree": [
+        {
+          "wall_ms": 153.1537,
+          "cpu_ms": 78.125,
+          "peak_commit_mib": 13.64453125,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 162.4204,
+          "cpu_ms": 78.125,
+          "peak_commit_mib": 13.36328125,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 163.1737,
+          "cpu_ms": 78.125,
+          "peak_commit_mib": 13.484375,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 145.0955,
+          "cpu_ms": 78.125,
+          "peak_commit_mib": 13.4765625,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 148.8652,
+          "cpu_ms": 62.5,
+          "peak_commit_mib": 13.58203125,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 158.4477,
+          "cpu_ms": 78.125,
+          "peak_commit_mib": 13.5703125,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 176.1297,
+          "cpu_ms": 109.375,
+          "peak_commit_mib": 13.52734375,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 194.3683,
+          "cpu_ms": 125.0,
+          "peak_commit_mib": 13.59765625,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 202.5806,
+          "cpu_ms": 156.25,
+          "peak_commit_mib": 13.546875,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 159.6777,
+          "cpu_ms": 93.75,
+          "peak_commit_mib": 13.50390625,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 183.2214,
+          "cpu_ms": 109.375,
+          "peak_commit_mib": 13.53125,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 165.8451,
+          "cpu_ms": 93.75,
+          "peak_commit_mib": 13.3984375,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 175.155,
+          "cpu_ms": 78.125,
+          "peak_commit_mib": 13.4140625,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 161.1189,
+          "cpu_ms": 78.125,
+          "peak_commit_mib": 13.58984375,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 206.7555,
+          "cpu_ms": 125.0,
+          "peak_commit_mib": 13.5703125,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 180.9566,
+          "cpu_ms": 109.375,
+          "peak_commit_mib": 13.50390625,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 141.2553,
+          "cpu_ms": 93.75,
+          "peak_commit_mib": 13.3984375,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 171.2264,
+          "cpu_ms": 93.75,
+          "peak_commit_mib": 13.51953125,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 167.6122,
+          "cpu_ms": 171.875,
+          "peak_commit_mib": 13.38671875,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 154.534,
+          "cpu_ms": 78.125,
+          "peak_commit_mib": 13.5625,
+          "processes": 3,
+          "output_bytes": 4
+        }
+      ],
+      "baseline": [
+        {
+          "wall_ms": 334.8435,
+          "cpu_ms": 296.875,
+          "peak_commit_mib": 27.55859375,
+          "processes": 6,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 314.5704,
+          "cpu_ms": 203.125,
+          "peak_commit_mib": 27.64453125,
+          "processes": 6,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 337.3176,
+          "cpu_ms": 234.375,
+          "peak_commit_mib": 27.67578125,
+          "processes": 6,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 319.851,
+          "cpu_ms": 203.125,
+          "peak_commit_mib": 27.56640625,
+          "processes": 6,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 348.545,
+          "cpu_ms": 234.375,
+          "peak_commit_mib": 27.60546875,
+          "processes": 6,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 309.454,
+          "cpu_ms": 203.125,
+          "peak_commit_mib": 27.71875,
+          "processes": 6,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 312.3066,
+          "cpu_ms": 218.75,
+          "peak_commit_mib": 27.65234375,
+          "processes": 6,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 337.4127,
+          "cpu_ms": 265.625,
+          "peak_commit_mib": 27.4140625,
+          "processes": 6,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 451.3573,
+          "cpu_ms": 296.875,
+          "peak_commit_mib": 27.66796875,
+          "processes": 6,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 340.1946,
+          "cpu_ms": 203.125,
+          "peak_commit_mib": 27.67578125,
+          "processes": 6,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 368.5976,
+          "cpu_ms": 218.75,
+          "peak_commit_mib": 27.703125,
+          "processes": 6,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 379.5314,
+          "cpu_ms": 296.875,
+          "peak_commit_mib": 27.6171875,
+          "processes": 6,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 355.3527,
+          "cpu_ms": 203.125,
+          "peak_commit_mib": 27.70703125,
+          "processes": 6,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 345.6509,
+          "cpu_ms": 234.375,
+          "peak_commit_mib": 27.68359375,
+          "processes": 6,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 401.365,
+          "cpu_ms": 234.375,
+          "peak_commit_mib": 27.43359375,
+          "processes": 6,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 346.0053,
+          "cpu_ms": 171.875,
+          "peak_commit_mib": 27.44140625,
+          "processes": 6,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 321.7259,
+          "cpu_ms": 203.125,
+          "peak_commit_mib": 27.6171875,
+          "processes": 6,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 334.8068,
+          "cpu_ms": 234.375,
+          "peak_commit_mib": 27.49609375,
+          "processes": 6,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 341.4778,
+          "cpu_ms": 250.0,
+          "peak_commit_mib": 27.59375,
+          "processes": 6,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 330.5877,
+          "cpu_ms": 234.375,
+          "peak_commit_mib": 27.37890625,
+          "processes": 6,
+          "output_bytes": 4
+        }
+      ]
+    },
+    "codex_post_empty": {
+      "worktree": [
+        {
+          "wall_ms": 168.9033,
+          "cpu_ms": 109.375,
+          "peak_commit_mib": 13.4296875,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 158.1838,
+          "cpu_ms": 109.375,
+          "peak_commit_mib": 13.53515625,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 157.3559,
+          "cpu_ms": 78.125,
+          "peak_commit_mib": 13.515625,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 155.5933,
+          "cpu_ms": 78.125,
+          "peak_commit_mib": 13.5703125,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 170.8607,
+          "cpu_ms": 46.875,
+          "peak_commit_mib": 13.51171875,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 167.1114,
+          "cpu_ms": 93.75,
+          "peak_commit_mib": 13.421875,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 163.0253,
+          "cpu_ms": 46.875,
+          "peak_commit_mib": 13.49609375,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 166.6954,
+          "cpu_ms": 78.125,
+          "peak_commit_mib": 13.6171875,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 181.6312,
+          "cpu_ms": 93.75,
+          "peak_commit_mib": 13.5390625,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 157.5523,
+          "cpu_ms": 93.75,
+          "peak_commit_mib": 13.49609375,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 191.4677,
+          "cpu_ms": 78.125,
+          "peak_commit_mib": 13.48828125,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 160.5684,
+          "cpu_ms": 62.5,
+          "peak_commit_mib": 13.3671875,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 159.8442,
+          "cpu_ms": 109.375,
+          "peak_commit_mib": 13.5859375,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 193.8588,
+          "cpu_ms": 109.375,
+          "peak_commit_mib": 13.38671875,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 177.5894,
+          "cpu_ms": 125.0,
+          "peak_commit_mib": 13.38671875,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 166.8204,
+          "cpu_ms": 93.75,
+          "peak_commit_mib": 13.46875,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 181.4751,
+          "cpu_ms": 93.75,
+          "peak_commit_mib": 13.53515625,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 162.2169,
+          "cpu_ms": 109.375,
+          "peak_commit_mib": 13.41015625,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 149.9387,
+          "cpu_ms": 93.75,
+          "peak_commit_mib": 13.6640625,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 151.7098,
+          "cpu_ms": 109.375,
+          "peak_commit_mib": 13.3984375,
+          "processes": 3,
+          "output_bytes": 4
+        }
+      ],
+      "baseline": [
+        {
+          "wall_ms": 169.4979,
+          "cpu_ms": 62.5,
+          "peak_commit_mib": 13.53125,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 167.3888,
+          "cpu_ms": 62.5,
+          "peak_commit_mib": 13.73046875,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 160.7677,
+          "cpu_ms": 93.75,
+          "peak_commit_mib": 13.76953125,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 157.9247,
+          "cpu_ms": 109.375,
+          "peak_commit_mib": 13.65234375,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 170.7486,
+          "cpu_ms": 109.375,
+          "peak_commit_mib": 13.64453125,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 169.3818,
+          "cpu_ms": 109.375,
+          "peak_commit_mib": 13.734375,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 158.8572,
+          "cpu_ms": 78.125,
+          "peak_commit_mib": 13.70703125,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 175.6663,
+          "cpu_ms": 78.125,
+          "peak_commit_mib": 13.8046875,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 172.9159,
+          "cpu_ms": 125.0,
+          "peak_commit_mib": 13.5625,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 159.8281,
+          "cpu_ms": 78.125,
+          "peak_commit_mib": 13.56640625,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 173.6313,
+          "cpu_ms": 125.0,
+          "peak_commit_mib": 13.77734375,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 170.3055,
+          "cpu_ms": 109.375,
+          "peak_commit_mib": 13.6875,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 167.3608,
+          "cpu_ms": 46.875,
+          "peak_commit_mib": 13.73046875,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 184.1881,
+          "cpu_ms": 93.75,
+          "peak_commit_mib": 14.0078125,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 177.5401,
+          "cpu_ms": 109.375,
+          "peak_commit_mib": 13.52734375,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 183.9266,
+          "cpu_ms": 109.375,
+          "peak_commit_mib": 13.80859375,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 184.0647,
+          "cpu_ms": 93.75,
+          "peak_commit_mib": 13.66015625,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 171.9787,
+          "cpu_ms": 93.75,
+          "peak_commit_mib": 13.56640625,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 159.4307,
+          "cpu_ms": 109.375,
+          "peak_commit_mib": 13.79296875,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 276.7469,
+          "cpu_ms": 78.125,
+          "peak_commit_mib": 13.78515625,
+          "processes": 3,
+          "output_bytes": 4
+        }
+      ]
+    },
+    "claude_post_empty": {
+      "worktree": [
+        {
+          "wall_ms": 160.2659,
+          "cpu_ms": 78.125,
+          "peak_commit_mib": 13.59765625,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 154.2923,
+          "cpu_ms": 78.125,
+          "peak_commit_mib": 13.64453125,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 152.0007,
+          "cpu_ms": 62.5,
+          "peak_commit_mib": 13.4375,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 180.902,
+          "cpu_ms": 78.125,
+          "peak_commit_mib": 13.4921875,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 181.2286,
+          "cpu_ms": 109.375,
+          "peak_commit_mib": 13.37890625,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 162.3274,
+          "cpu_ms": 109.375,
+          "peak_commit_mib": 13.3984375,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 155.7738,
+          "cpu_ms": 78.125,
+          "peak_commit_mib": 13.45703125,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 173.1616,
+          "cpu_ms": 93.75,
+          "peak_commit_mib": 13.54296875,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 165.5213,
+          "cpu_ms": 78.125,
+          "peak_commit_mib": 13.37109375,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 168.5183,
+          "cpu_ms": 109.375,
+          "peak_commit_mib": 13.5078125,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 169.2431,
+          "cpu_ms": 62.5,
+          "peak_commit_mib": 13.55078125,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 357.7865,
+          "cpu_ms": 109.375,
+          "peak_commit_mib": 13.4375,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 162.113,
+          "cpu_ms": 156.25,
+          "peak_commit_mib": 13.48828125,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 163.7387,
+          "cpu_ms": 140.625,
+          "peak_commit_mib": 13.57421875,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 157.0071,
+          "cpu_ms": 93.75,
+          "peak_commit_mib": 13.546875,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 169.9935,
+          "cpu_ms": 109.375,
+          "peak_commit_mib": 13.37890625,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 171.8452,
+          "cpu_ms": 125.0,
+          "peak_commit_mib": 13.33203125,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 154.1562,
+          "cpu_ms": 93.75,
+          "peak_commit_mib": 13.66796875,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 158.2594,
+          "cpu_ms": 62.5,
+          "peak_commit_mib": 13.546875,
+          "processes": 3,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 147.0603,
+          "cpu_ms": 62.5,
+          "peak_commit_mib": 13.46875,
+          "processes": 3,
+          "output_bytes": 4
+        }
+      ],
+      "baseline": [
+        {
+          "wall_ms": 348.6672,
+          "cpu_ms": 234.375,
+          "peak_commit_mib": 27.625,
+          "processes": 6,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 337.2082,
+          "cpu_ms": 265.625,
+          "peak_commit_mib": 27.56640625,
+          "processes": 6,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 330.5863,
+          "cpu_ms": 265.625,
+          "peak_commit_mib": 27.70703125,
+          "processes": 6,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 336.6279,
+          "cpu_ms": 234.375,
+          "peak_commit_mib": 27.68359375,
+          "processes": 6,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 337.1154,
+          "cpu_ms": 250.0,
+          "peak_commit_mib": 27.6875,
+          "processes": 6,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 314.5882,
+          "cpu_ms": 234.375,
+          "peak_commit_mib": 27.640625,
+          "processes": 6,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 360.2075,
+          "cpu_ms": 250.0,
+          "peak_commit_mib": 27.625,
+          "processes": 6,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 380.0281,
+          "cpu_ms": 234.375,
+          "peak_commit_mib": 27.57421875,
+          "processes": 6,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 334.7808,
+          "cpu_ms": 234.375,
+          "peak_commit_mib": 27.625,
+          "processes": 6,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 340.9502,
+          "cpu_ms": 203.125,
+          "peak_commit_mib": 27.6875,
+          "processes": 6,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 329.1226,
+          "cpu_ms": 218.75,
+          "peak_commit_mib": 27.6875,
+          "processes": 6,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 303.0933,
+          "cpu_ms": 250.0,
+          "peak_commit_mib": 27.671875,
+          "processes": 6,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 341.9023,
+          "cpu_ms": 281.25,
+          "peak_commit_mib": 27.64453125,
+          "processes": 6,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 366.5202,
+          "cpu_ms": 218.75,
+          "peak_commit_mib": 27.62890625,
+          "processes": 6,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 333.6743,
+          "cpu_ms": 281.25,
+          "peak_commit_mib": 27.6171875,
+          "processes": 6,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 317.1793,
+          "cpu_ms": 187.5,
+          "peak_commit_mib": 27.609375,
+          "processes": 6,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 316.6613,
+          "cpu_ms": 234.375,
+          "peak_commit_mib": 27.5,
+          "processes": 6,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 344.3998,
+          "cpu_ms": 250.0,
+          "peak_commit_mib": 27.46484375,
+          "processes": 6,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 328.6711,
+          "cpu_ms": 250.0,
+          "peak_commit_mib": 27.65625,
+          "processes": 6,
+          "output_bytes": 4
+        },
+        {
+          "wall_ms": 313.7691,
+          "cpu_ms": 250.0,
+          "peak_commit_mib": 27.66015625,
+          "processes": 6,
+          "output_bytes": 4
+        }
+      ]
+    },
+    "codex_pre_hit": {
+      "worktree": [
+        {
+          "wall_ms": 595.8952,
+          "cpu_ms": 390.625,
+          "peak_commit_mib": 35.4921875,
+          "processes": 6,
+          "output_bytes": 403
+        },
+        {
+          "wall_ms": 493.5288,
+          "cpu_ms": 343.75,
+          "peak_commit_mib": 35.29296875,
+          "processes": 6,
+          "output_bytes": 403
+        },
+        {
+          "wall_ms": 479.4271,
+          "cpu_ms": 296.875,
+          "peak_commit_mib": 35.66796875,
+          "processes": 6,
+          "output_bytes": 403
+        },
+        {
+          "wall_ms": 491.2605,
+          "cpu_ms": 265.625,
+          "peak_commit_mib": 35.5859375,
+          "processes": 6,
+          "output_bytes": 403
+        },
+        {
+          "wall_ms": 534.9557,
+          "cpu_ms": 375.0,
+          "peak_commit_mib": 35.49609375,
+          "processes": 6,
+          "output_bytes": 403
+        },
+        {
+          "wall_ms": 520.8112,
+          "cpu_ms": 375.0,
+          "peak_commit_mib": 35.60546875,
+          "processes": 6,
+          "output_bytes": 403
+        },
+        {
+          "wall_ms": 548.9132,
+          "cpu_ms": 390.625,
+          "peak_commit_mib": 35.33984375,
+          "processes": 6,
+          "output_bytes": 403
+        },
+        {
+          "wall_ms": 537.6811,
+          "cpu_ms": 312.5,
+          "peak_commit_mib": 35.5,
+          "processes": 6,
+          "output_bytes": 403
+        },
+        {
+          "wall_ms": 552.7219,
+          "cpu_ms": 390.625,
+          "peak_commit_mib": 35.55078125,
+          "processes": 6,
+          "output_bytes": 403
+        },
+        {
+          "wall_ms": 540.0802,
+          "cpu_ms": 343.75,
+          "peak_commit_mib": 35.578125,
+          "processes": 6,
+          "output_bytes": 403
+        },
+        {
+          "wall_ms": 520.6816,
+          "cpu_ms": 375.0,
+          "peak_commit_mib": 35.53125,
+          "processes": 6,
+          "output_bytes": 403
+        },
+        {
+          "wall_ms": 661.2151,
+          "cpu_ms": 453.125,
+          "peak_commit_mib": 35.58203125,
+          "processes": 6,
+          "output_bytes": 403
+        },
+        {
+          "wall_ms": 532.8381,
+          "cpu_ms": 468.75,
+          "peak_commit_mib": 35.4375,
+          "processes": 6,
+          "output_bytes": 403
+        },
+        {
+          "wall_ms": 569.6063,
+          "cpu_ms": 421.875,
+          "peak_commit_mib": 35.5078125,
+          "processes": 6,
+          "output_bytes": 403
+        },
+        {
+          "wall_ms": 540.1608,
+          "cpu_ms": 390.625,
+          "peak_commit_mib": 35.546875,
+          "processes": 6,
+          "output_bytes": 403
+        },
+        {
+          "wall_ms": 526.9628,
+          "cpu_ms": 375.0,
+          "peak_commit_mib": 35.78515625,
+          "processes": 6,
+          "output_bytes": 403
+        },
+        {
+          "wall_ms": 476.2435,
+          "cpu_ms": 375.0,
+          "peak_commit_mib": 35.6015625,
+          "processes": 6,
+          "output_bytes": 403
+        },
+        {
+          "wall_ms": 585.9551,
+          "cpu_ms": 390.625,
+          "peak_commit_mib": 35.36328125,
+          "processes": 6,
+          "output_bytes": 403
+        },
+        {
+          "wall_ms": 563.6472,
+          "cpu_ms": 421.875,
+          "peak_commit_mib": 35.578125,
+          "processes": 6,
+          "output_bytes": 403
+        },
+        {
+          "wall_ms": 485.2118,
+          "cpu_ms": 328.125,
+          "peak_commit_mib": 35.5078125,
+          "processes": 6,
+          "output_bytes": 403
+        }
+      ],
+      "baseline": [
+        {
+          "wall_ms": 599.6759,
+          "cpu_ms": 328.125,
+          "peak_commit_mib": 35.328125,
+          "processes": 6,
+          "output_bytes": 403
+        },
+        {
+          "wall_ms": 490.7176,
+          "cpu_ms": 421.875,
+          "peak_commit_mib": 35.37109375,
+          "processes": 6,
+          "output_bytes": 403
+        },
+        {
+          "wall_ms": 505.259,
+          "cpu_ms": 437.5,
+          "peak_commit_mib": 35.66796875,
+          "processes": 6,
+          "output_bytes": 403
+        },
+        {
+          "wall_ms": 618.7903,
+          "cpu_ms": 359.375,
+          "peak_commit_mib": 36.53125,
+          "processes": 6,
+          "output_bytes": 403
+        },
+        {
+          "wall_ms": 506.0209,
+          "cpu_ms": 328.125,
+          "peak_commit_mib": 35.42578125,
+          "processes": 6,
+          "output_bytes": 403
+        },
+        {
+          "wall_ms": 503.6753,
+          "cpu_ms": 421.875,
+          "peak_commit_mib": 36.55078125,
+          "processes": 6,
+          "output_bytes": 403
+        },
+        {
+          "wall_ms": 485.8268,
+          "cpu_ms": 390.625,
+          "peak_commit_mib": 36.62109375,
+          "processes": 6,
+          "output_bytes": 403
+        },
+        {
+          "wall_ms": 560.6166,
+          "cpu_ms": 375.0,
+          "peak_commit_mib": 35.40625,
+          "processes": 6,
+          "output_bytes": 403
+        },
+        {
+          "wall_ms": 514.7281,
+          "cpu_ms": 375.0,
+          "peak_commit_mib": 35.5546875,
+          "processes": 6,
+          "output_bytes": 403
+        },
+        {
+          "wall_ms": 518.1753,
+          "cpu_ms": 328.125,
+          "peak_commit_mib": 35.26953125,
+          "processes": 6,
+          "output_bytes": 403
+        },
+        {
+          "wall_ms": 513.656,
+          "cpu_ms": 359.375,
+          "peak_commit_mib": 36.26171875,
+          "processes": 6,
+          "output_bytes": 403
+        },
+        {
+          "wall_ms": 521.4156,
+          "cpu_ms": 359.375,
+          "peak_commit_mib": 35.609375,
+          "processes": 6,
+          "output_bytes": 403
+        },
+        {
+          "wall_ms": 549.3527,
+          "cpu_ms": 421.875,
+          "peak_commit_mib": 36.57421875,
+          "processes": 6,
+          "output_bytes": 403
+        },
+        {
+          "wall_ms": 604.0134,
+          "cpu_ms": 468.75,
+          "peak_commit_mib": 35.5390625,
+          "processes": 6,
+          "output_bytes": 403
+        },
+        {
+          "wall_ms": 544.2502,
+          "cpu_ms": 375.0,
+          "peak_commit_mib": 36.59765625,
+          "processes": 6,
+          "output_bytes": 403
+        },
+        {
+          "wall_ms": 546.9224,
+          "cpu_ms": 437.5,
+          "peak_commit_mib": 35.80859375,
+          "processes": 6,
+          "output_bytes": 403
+        },
+        {
+          "wall_ms": 540.4432,
+          "cpu_ms": 390.625,
+          "peak_commit_mib": 36.6796875,
+          "processes": 6,
+          "output_bytes": 403
+        },
+        {
+          "wall_ms": 528.0661,
+          "cpu_ms": 390.625,
+          "peak_commit_mib": 35.59375,
+          "processes": 6,
+          "output_bytes": 403
+        },
+        {
+          "wall_ms": 578.1018,
+          "cpu_ms": 453.125,
+          "peak_commit_mib": 35.34765625,
+          "processes": 6,
+          "output_bytes": 403
+        },
+        {
+          "wall_ms": 506.1386,
+          "cpu_ms": 312.5,
+          "peak_commit_mib": 36.63671875,
+          "processes": 6,
+          "output_bytes": 403
+        }
+      ]
+    },
+    "claude_post_hit": {
+      "worktree": [
+        {
+          "wall_ms": 530.1722,
+          "cpu_ms": 390.625,
+          "peak_commit_mib": 35.5234375,
+          "processes": 6,
+          "output_bytes": 401
+        },
+        {
+          "wall_ms": 511.0036,
+          "cpu_ms": 359.375,
+          "peak_commit_mib": 35.6328125,
+          "processes": 6,
+          "output_bytes": 401
+        },
+        {
+          "wall_ms": 506.9075,
+          "cpu_ms": 390.625,
+          "peak_commit_mib": 35.71875,
+          "processes": 6,
+          "output_bytes": 401
+        },
+        {
+          "wall_ms": 497.4438,
+          "cpu_ms": 390.625,
+          "peak_commit_mib": 35.48828125,
+          "processes": 6,
+          "output_bytes": 401
+        },
+        {
+          "wall_ms": 541.5331,
+          "cpu_ms": 390.625,
+          "peak_commit_mib": 35.23046875,
+          "processes": 6,
+          "output_bytes": 401
+        },
+        {
+          "wall_ms": 469.5486,
+          "cpu_ms": 312.5,
+          "peak_commit_mib": 35.546875,
+          "processes": 6,
+          "output_bytes": 401
+        },
+        {
+          "wall_ms": 527.3195,
+          "cpu_ms": 421.875,
+          "peak_commit_mib": 35.53515625,
+          "processes": 6,
+          "output_bytes": 401
+        },
+        {
+          "wall_ms": 762.8027,
+          "cpu_ms": 593.75,
+          "peak_commit_mib": 35.890625,
+          "processes": 6,
+          "output_bytes": 401
+        },
+        {
+          "wall_ms": 490.8973,
+          "cpu_ms": 312.5,
+          "peak_commit_mib": 35.6171875,
+          "processes": 6,
+          "output_bytes": 401
+        },
+        {
+          "wall_ms": 630.1311,
+          "cpu_ms": 406.25,
+          "peak_commit_mib": 35.453125,
+          "processes": 6,
+          "output_bytes": 401
+        },
+        {
+          "wall_ms": 521.732,
+          "cpu_ms": 421.875,
+          "peak_commit_mib": 35.66796875,
+          "processes": 6,
+          "output_bytes": 401
+        },
+        {
+          "wall_ms": 596.8931,
+          "cpu_ms": 421.875,
+          "peak_commit_mib": 35.50390625,
+          "processes": 6,
+          "output_bytes": 401
+        },
+        {
+          "wall_ms": 526.5709,
+          "cpu_ms": 375.0,
+          "peak_commit_mib": 35.50390625,
+          "processes": 6,
+          "output_bytes": 401
+        },
+        {
+          "wall_ms": 593.1271,
+          "cpu_ms": 359.375,
+          "peak_commit_mib": 35.7734375,
+          "processes": 6,
+          "output_bytes": 401
+        },
+        {
+          "wall_ms": 590.0806,
+          "cpu_ms": 484.375,
+          "peak_commit_mib": 35.27734375,
+          "processes": 6,
+          "output_bytes": 401
+        },
+        {
+          "wall_ms": 564.928,
+          "cpu_ms": 406.25,
+          "peak_commit_mib": 35.67578125,
+          "processes": 6,
+          "output_bytes": 401
+        },
+        {
+          "wall_ms": 481.7234,
+          "cpu_ms": 328.125,
+          "peak_commit_mib": 35.453125,
+          "processes": 6,
+          "output_bytes": 401
+        },
+        {
+          "wall_ms": 624.1423,
+          "cpu_ms": 375.0,
+          "peak_commit_mib": 35.69921875,
+          "processes": 6,
+          "output_bytes": 401
+        },
+        {
+          "wall_ms": 512.2369,
+          "cpu_ms": 375.0,
+          "peak_commit_mib": 35.68359375,
+          "processes": 6,
+          "output_bytes": 401
+        },
+        {
+          "wall_ms": 584.3195,
+          "cpu_ms": 375.0,
+          "peak_commit_mib": 35.671875,
+          "processes": 6,
+          "output_bytes": 401
+        }
+      ],
+      "baseline": [
+        {
+          "wall_ms": 520.0209,
+          "cpu_ms": 343.75,
+          "peak_commit_mib": 36.37890625,
+          "processes": 6,
+          "output_bytes": 401
+        },
+        {
+          "wall_ms": 489.9763,
+          "cpu_ms": 343.75,
+          "peak_commit_mib": 36.4921875,
+          "processes": 6,
+          "output_bytes": 401
+        },
+        {
+          "wall_ms": 511.9733,
+          "cpu_ms": 375.0,
+          "peak_commit_mib": 36.5546875,
+          "processes": 6,
+          "output_bytes": 401
+        },
+        {
+          "wall_ms": 545.837,
+          "cpu_ms": 390.625,
+          "peak_commit_mib": 36.5703125,
+          "processes": 6,
+          "output_bytes": 401
+        },
+        {
+          "wall_ms": 498.1104,
+          "cpu_ms": 328.125,
+          "peak_commit_mib": 35.5625,
+          "processes": 6,
+          "output_bytes": 401
+        },
+        {
+          "wall_ms": 478.3278,
+          "cpu_ms": 375.0,
+          "peak_commit_mib": 36.26171875,
+          "processes": 6,
+          "output_bytes": 401
+        },
+        {
+          "wall_ms": 515.2104,
+          "cpu_ms": 328.125,
+          "peak_commit_mib": 36.4296875,
+          "processes": 6,
+          "output_bytes": 401
+        },
+        {
+          "wall_ms": 617.7769,
+          "cpu_ms": 515.625,
+          "peak_commit_mib": 35.31640625,
+          "processes": 6,
+          "output_bytes": 401
+        },
+        {
+          "wall_ms": 512.7094,
+          "cpu_ms": 375.0,
+          "peak_commit_mib": 36.61328125,
+          "processes": 6,
+          "output_bytes": 401
+        },
+        {
+          "wall_ms": 706.1305,
+          "cpu_ms": 546.875,
+          "peak_commit_mib": 35.609375,
+          "processes": 6,
+          "output_bytes": 401
+        },
+        {
+          "wall_ms": 539.3738,
+          "cpu_ms": 406.25,
+          "peak_commit_mib": 36.63671875,
+          "processes": 6,
+          "output_bytes": 401
+        },
+        {
+          "wall_ms": 598.5586,
+          "cpu_ms": 437.5,
+          "peak_commit_mib": 35.35546875,
+          "processes": 6,
+          "output_bytes": 401
+        },
+        {
+          "wall_ms": 519.019,
+          "cpu_ms": 406.25,
+          "peak_commit_mib": 36.265625,
+          "processes": 6,
+          "output_bytes": 401
+        },
+        {
+          "wall_ms": 650.276,
+          "cpu_ms": 546.875,
+          "peak_commit_mib": 35.5390625,
+          "processes": 6,
+          "output_bytes": 401
+        },
+        {
+          "wall_ms": 545.8497,
+          "cpu_ms": 375.0,
+          "peak_commit_mib": 35.4375,
+          "processes": 6,
+          "output_bytes": 401
+        },
+        {
+          "wall_ms": 598.6379,
+          "cpu_ms": 421.875,
+          "peak_commit_mib": 36.59375,
+          "processes": 6,
+          "output_bytes": 401
+        },
+        {
+          "wall_ms": 507.0066,
+          "cpu_ms": 296.875,
+          "peak_commit_mib": 35.6484375,
+          "processes": 6,
+          "output_bytes": 401
+        },
+        {
+          "wall_ms": 584.3396,
+          "cpu_ms": 390.625,
+          "peak_commit_mib": 35.41796875,
+          "processes": 6,
+          "output_bytes": 401
+        },
+        {
+          "wall_ms": 510.2009,
+          "cpu_ms": 375.0,
+          "peak_commit_mib": 35.58984375,
+          "processes": 6,
+          "output_bytes": 401
+        },
+        {
+          "wall_ms": 532.165,
+          "cpu_ms": 296.875,
+          "peak_commit_mib": 36.65625,
+          "processes": 6,
+          "output_bytes": 401
+        }
+      ]
+    }
+  }
+}
