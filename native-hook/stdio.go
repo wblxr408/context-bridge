@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"io"
@@ -15,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -83,6 +85,11 @@ func (opt options) compatibility(bridge, python string, in io.Reader) int {
 	args := []string{"-u", bridge, "--bind-project-cwd", "--codex-hook-binding", opt.binding, "--"}
 	cmd := exec.Command(python, append(args, opt.fallback...)...)
 	cmd.Env = append(os.Environ(), "ENGINEERING_MEMORY_HOME="+opt.home)
+	path, pin := "", ""
+	if catalog := opt.loadCatalog(python); catalog != nil {
+		path, pin = catalog.path, opt.catalogPin
+	}
+	cmd.Env = append(cmd.Env, "ENGINEERING_CODEX_CATALOG="+path, "ENGINEERING_CODEX_CATALOG_SHA256="+pin)
 	cmd.Stdout = os.Stdout
 	pipe, err := cmd.StdinPipe()
 	if err != nil || cmd.Start() != nil {
@@ -149,7 +156,90 @@ type host struct {
 	ready                atomic.Bool
 	active               sync.Map
 	output               sync.Mutex
-	link                 lease // exclusively held by the private lane
+	link                 lease          // exclusively held by the private lane
+	catalog              *publicCatalog // only read or changed by the public lane
+}
+
+// The installer pins declarations from a real, complete discovery. This file
+// contains no endpoint, grants, call results, request IDs or session data.
+type publicCatalog struct {
+	path        string
+	results     map[string]json.RawMessage
+	provisional bool
+	pendingInit bool
+	reload      bool // a different initialize result cannot be accepted mid-session
+	liveList    bool
+	disabled    bool
+	stale       bool
+	verified    endpoint
+}
+
+func (opt options) loadCatalog(python string) *publicCatalog {
+	if len(opt.catalogPin) != sha256.Size*2 {
+		return nil
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return nil
+	}
+	path := filepath.Join(filepath.Dir(exe), "codex-tools.json")
+	f, err := os.Open(path)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	const max = 256 << 10
+	data, err := io.ReadAll(io.LimitReader(f, max+1))
+	sum := sha256.Sum256(data)
+	if err != nil || len(data) > max || hex.EncodeToString(sum[:]) != opt.catalogPin || !utf8.Valid(data) {
+		return nil
+	}
+	var record, init, page, caps, server, capability object
+	var tools []object
+	if json.Unmarshal(data, &record) != nil || len(record) != 5 || string(record["format"]) != "1" ||
+		field(record, "home") != filepath.ToSlash(filepath.Clean(opt.home)) ||
+		field(record, "python") != filepath.ToSlash(filepath.Clean(python)) ||
+		json.Unmarshal(record["initialize"], &init) != nil || field(init, "protocolVersion") != "2024-11-05" ||
+		json.Unmarshal(init["capabilities"], &caps) != nil || json.Unmarshal(caps["tools"], &capability) != nil || capability == nil ||
+		json.Unmarshal(init["serverInfo"], &server) != nil || field(server, "name") == "" || field(server, "version") == "" ||
+		json.Unmarshal(record["list"], &page) != nil || len(page) != 1 || json.Unmarshal(page["tools"], &tools) != nil {
+		return nil
+	}
+	allowed := map[string]bool{}
+	for _, name := range strings.Fields("bm_context bm_delete bm_edit bm_find bm_list bm_man bm_move bm_project bm_read " +
+		"bm_schema bm_search bm_write memory_governance memory_knowledge_page memory_recall memory_reflect memory_write_status") {
+		allowed[name] = true
+	}
+	for _, tool := range tools {
+		name := field(tool, "name")
+		var schema object
+		if !allowed[name] || json.Unmarshal(tool["inputSchema"], &schema) != nil || field(schema, "type") != "object" {
+			return nil
+		}
+		delete(allowed, name)
+	}
+	if len(allowed) != 0 {
+		return nil
+	}
+	return &publicCatalog{path: path, results: map[string]json.RawMessage{
+		"initialize": record["initialize"], "tools/list": record["list"]}}
+}
+
+func sameDeclaration(a, b json.RawMessage) bool {
+	var x, y any
+	return json.Unmarshal(a, &x) == nil && json.Unmarshal(b, &y) == nil && reflect.DeepEqual(x, y)
+}
+
+func (s *host) declare(p *packet) {
+	s.catalog.provisional = true
+	s.catalog.verified = endpoint{}
+	if p.method == "initialize" {
+		s.catalog.pendingInit = true
+		s.ready.Store(true)
+	} else {
+		s.catalog.liveList = false
+	}
+	s.reply(p, s.catalog.results[p.method], 0)
 }
 
 func (s *host) write(p *packet, data []byte) bool {
@@ -191,14 +281,104 @@ func (s *host) offline(p *packet) {
 	}
 }
 
+// Routing, authentication and the actual business request always stay live.
+// A probe can expire early, but only a complete response can authorize use.
+func (s *host) exchange(p *packet, ep endpoint, conn net.Conn, deadline time.Time) (json.RawMessage, object) {
+	defer conn.Close()
+	stop := context.AfterFunc(p.ctx, func() { conn.Close() })
+	defer stop()
+	if conn.SetDeadline(deadline) != nil {
+		return nil, nil
+	}
+	scope := filepath.ToSlash(s.cwd)
+	// Let the owner perform the canonical Unicode case folding itself.
+	if len(scope) == utf8.RuneCountInString(scope) {
+		scope = strings.ToLower(scope)
+	}
+	session := map[string]string{"session_id": s.session, "scope": scope}
+	var data bytes.Buffer
+	enc := json.NewEncoder(&data)
+	enc.SetEscapeHTML(false)
+	if enc.Encode(map[string]any{"token": ep.Token, "message": p.msg, "session": session}) != nil || data.Len() > maxRequest {
+		return json.RawMessage{}, nil
+	}
+	if p.ctx.Err() != nil || !send(conn, data.Bytes()) {
+		return nil, nil
+	}
+	raw, ok := readFrame(conn, maxResponse)
+	if !ok {
+		return raw, nil
+	}
+	var response object
+	if json.Unmarshal(raw, &response) != nil || response["broker_error"] != nil || response["id"] == nil || idKey(response["id"]) != idKey(p.id) ||
+		field(response, "jsonrpc") != "2.0" || (response["error"] == nil) == (response["result"] == nil) {
+		return raw, nil
+	}
+	return raw, response
+}
+
+// Never hold an idle business socket while waiting for discovery. The
+// listener may take several seconds to start, longer than its frame timeout.
+func (s *host) verify(ctx context.Context, ep endpoint) bool {
+	c := s.catalog
+	if c == nil {
+		return true
+	}
+	if c.stale || c.reload {
+		return false
+	}
+	if !c.provisional || c.verified == ep {
+		return true
+	}
+	deadline, _ := ctx.Deadline()
+	for _, method := range []string{"initialize", "tools/list"} {
+		if method == "tools/list" && c.liveList {
+			continue
+		}
+		id, _ := json.Marshal(uniqueID())
+		msg := object{"jsonrpc": json.RawMessage("\"2.0\""), "id": id}
+		msg["method"], _ = json.Marshal(method)
+		if method == "initialize" {
+			msg["params"] = json.RawMessage("{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"Codex local bridge\",\"version\":\"1\"}}")
+		}
+		conn, err := dialOwner(ctx, ep)
+		if err != nil {
+			return false
+		}
+		_, response := s.exchange(&packet{ctx: ctx, id: id, msg: msg}, ep, conn, deadline)
+		if response["result"] == nil || response["error"] != nil {
+			return false
+		}
+		if !sameDeclaration(response["result"], c.results[method]) {
+			c.stale = true
+			c.reload = method == "initialize"
+			return false
+		}
+	}
+	if current, ok := s.opt.owner(); !ok || current != ep {
+		return false
+	}
+	c.pendingInit = false
+	c.verified = ep
+	return true
+}
+
 func (s *host) public(p *packet) {
 	delete(p.msg, "_engineering_session")
 	delete(p.msg, "_engineering_write_probe")
+	delete(p.msg, "_engineering_discovery_if_ready")
 	key, _ := json.Marshal(s.session + ":" + uniqueID())
 	p.msg["_engineering_request_key"] = key
 	discovery := p.method == "initialize" || p.method == "tools/list"
+	firstPage := p.method == "initialize" || p.params["cursor"] == nil || string(p.params["cursor"]) == "null"
+	c := s.catalog
+	probe := discovery && firstPage && c != nil && !c.stale && !c.disabled && !c.reload
 	wait := 25 * time.Second
-	if discovery {
+	deadline, _ := p.ctx.Deadline()
+	if probe {
+		p.msg["_engineering_discovery_if_ready"] = json.RawMessage("true")
+		deadline = time.Now().Add(120 * time.Millisecond)
+	} else if discovery {
 		wait = 350 * time.Millisecond
 	}
 	until := time.Now().Add(wait)
@@ -210,10 +390,19 @@ func (s *host) public(p *packet) {
 		}
 		var ok bool
 		if ep, ok = s.opt.owner(); ok {
-			conn, _ = dialOwner(p.ctx, ep)
+			if p.method == "tools/call" && !s.verify(p.ctx, ep) {
+				return
+			}
+			ctx, cancel := context.WithDeadline(p.ctx, deadline)
+			conn, _ = dialOwner(ctx, ep)
+			cancel()
 			if conn != nil {
 				break
 			}
+		}
+		if probe {
+			s.declare(p)
+			return
 		}
 		if !time.Now().Before(until) {
 			s.offline(p)
@@ -225,44 +414,50 @@ func (s *host) public(p *packet) {
 		case <-time.After(50 * time.Millisecond):
 		}
 	}
-	defer conn.Close()
-	deadline, _ := p.ctx.Deadline()
-	if conn.SetDeadline(deadline) != nil {
+	raw, response := s.exchange(p, ep, conn, deadline)
+	if response == nil {
+		if probe && raw == nil && p.ctx.Err() == nil {
+			s.declare(p)
+		} else if probe && raw != nil {
+			c.stale = true
+		}
 		return
 	}
-	scope := filepath.ToSlash(s.cwd)
-	// Let the owner perform the canonical Unicode case folding itself.
-	if len(scope) == utf8.RuneCountInString(scope) {
-		scope = strings.ToLower(scope)
+	if probe && response["result"] == nil {
+		var reason object
+		if json.Unmarshal(response["error"], &reason) == nil && len(reason) == 2 &&
+			string(reason["code"]) == "-32049" && field(reason, "message") == "Native discovery pending" {
+			s.declare(p)
+			return
+		}
 	}
-	session := map[string]string{"session_id": s.session, "scope": scope}
-	var data bytes.Buffer
-	enc := json.NewEncoder(&data)
-	enc.SetEscapeHTML(false)
-	if enc.Encode(map[string]any{"token": ep.Token, "message": p.msg, "session": session}) != nil ||
-		data.Len() > maxRequest || p.ctx.Err() != nil || !send(conn, data.Bytes()) {
-		return
-	}
-	var raw json.RawMessage
-	if !receive(conn, maxResponse, &raw) {
-		return
-	}
-	var response object
-	if json.Unmarshal(raw, &response) != nil || response["broker_error"] != nil || idKey(response["id"]) != idKey(p.id) {
-		return
+	if discovery && firstPage && c != nil && response["error"] != nil {
+		c.stale = true
 	}
 	if p.method == "initialize" && response["result"] != nil {
+		if c != nil && !sameDeclaration(response["result"], c.results[p.method]) {
+			s.catalog = nil // negotiated a different live contract
+		}
 		s.ready.Store(true)
 	}
 	if p.method == "tools/list" && response["result"] != nil {
 		var catalog struct{ Tools []struct{ Name string } }
-		if json.Unmarshal(response["result"], &catalog) != nil {
+		if json.Unmarshal(response["result"], &catalog) != nil || catalog.Tools == nil {
 			return
 		}
 		for _, tool := range catalog.Tools {
 			if tool.Name == "memory_event" || tool.Name == "rail_event" {
 				return
 			}
+		}
+		if firstPage && c != nil {
+			// A live page supersedes provisional tools, but cannot confirm
+			// server identity for an initialize received during a restart.
+			c.disabled = c.disabled || c.stale || !sameDeclaration(response["result"], c.results[p.method])
+			c.stale = false
+			c.provisional = c.pendingInit
+			c.liveList = true
+			c.verified = endpoint{}
 		}
 	}
 	// Forward real response fields, pagination, receipts and errors unchanged.
@@ -449,7 +644,7 @@ func (opt options) shared(bridge, python string) int {
 	}
 	root, stop := context.WithCancel(context.Background())
 	defer stop()
-	s := &host{opt: opt, root: root, stop: stop, cwd: cwd, python: python, session: uniqueID()}
+	s := &host{opt: opt, root: root, stop: stop, cwd: cwd, python: python, session: uniqueID(), catalog: opt.loadCatalog(python)}
 	commands := make(chan *packet, 8)
 	hooks := make(chan *packet, 8)
 	done := make(chan struct{})

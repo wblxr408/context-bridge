@@ -11,6 +11,7 @@ import time
 import uuid
 
 from hook_mcp import handler, TOOLS
+from codex_catalog import load as load_catalog
 from resource_client import MAX_REQUEST, MAX_RESPONSE, OwnerOffline, receive, rpc, send
 from session_scope import scope_within
 
@@ -150,6 +151,7 @@ def serve(home, workspace, client_id, write, binding, remaining):
     pending = {}
     guard = threading.Lock()
     initialized = False
+    catalog = load_catalog(home)
 
     def emit(reply, deadline=None, cancelled=None):
         wait = 5 if deadline is None else max(0, deadline-time.monotonic())
@@ -193,7 +195,10 @@ def serve(home, workspace, client_id, write, binding, remaining):
                 session=dict(session_id=client_id,scope=scope)
                 if message['method'] in ('initialize','tools/list'):
                     try:
-                        reply=rpc(home,message,session=session,connect_wait=.35)
+                        if catalog is not None:
+                            reply=catalog.discover(home,message,session)
+                        else:
+                            reply=rpc(home,message,session=session,connect_wait=.35)
                     except OwnerOffline:
                         # No owner connection. Keep the local fallback reachable
                         # without claiming any public tools on its behalf.
@@ -203,7 +208,12 @@ def serve(home, workspace, client_id, write, binding, remaining):
                             'capabilities':{'tools':{}}}
                         reply=dict(jsonrpc='2.0',id=identity,result=result)
                 else:
-                    reply=rpc(home,message,session=session)
+                    expected_owner=None
+                    if catalog is not None and message['method']=='tools/call':
+                        expected_owner=catalog.confirm(home,session)
+                        if closing.is_set() or cancelled.is_set() or workspace.scope != scope:
+                            raise ValueError('Session changed before dispatch')
+                    reply=rpc(home,message,session=session,expected_owner=expected_owner)
                 if message['method']=='tools/list':
                     tools=reply.get('result',{}).get('tools',[])
                     if any(t.get('name') in TOOLS.values() for t in tools):
@@ -276,6 +286,7 @@ def serve(home, workspace, client_id, write, binding, remaining):
             if not initialized:
                 raise ValueError('Initialize first')
             msg.pop('_engineering_session',None)
+            msg.pop('_engineering_discovery_if_ready',None)
             if workspace.observe(msg,emit) or 'id' not in msg or method is None:
                 continue
             if type(identity) not in (str,int):

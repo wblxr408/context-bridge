@@ -489,6 +489,14 @@ class ResourceBroker:
                 'scope': canonicalize_scope(session.get('scope'), strict=True),
             }
         if self.stopping.is_set():raise RuntimeError('Memory listener is stopping')
+        # Codex has a short first-turn catalog window. A release-pinned
+        # client may probe readiness without reserving discovery/worker
+        # capacity. Never forward this hint to a native tool or a write.
+        probe = message.pop('_engineering_discovery_if_ready', None)
+        if (probe is True and session is not None and self.discovery is None
+                and message['method'] in {'initialize', 'tools/list'}):
+            return {'jsonrpc':'2.0', 'id':message.get('id'),
+                    'error':{'code':-32049, 'message':'Native discovery pending'}}
         if message['method'] in {'initialize','tools/list','ping'}:return self._discover(message)
         if (self.session_scope is None and not (session or {}).get('scope')
                 and self.config.get('allow_unscoped_admin') is not True):

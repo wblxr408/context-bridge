@@ -78,12 +78,16 @@ def send(sock,value,limit):
     if len(data)>limit:raise ValueError('Memory message exceeds configured size budget')
     sock.sendall(struct.pack('!I',len(data))+data)
 
-def rpc(home,message,timeout=145,*,session=None,connect_wait=None):
+def rpc(home,message,timeout=145,*,session=None,connect_wait=None,expected_owner=None):
     deadline=time.monotonic()+timeout
     connect_deadline=min(deadline,time.monotonic()+(25 if connect_wait is None else connect_wait))
+    endpoint_path=Path(home)/'resource-endpoint.json'
     while True:
         try:
-            endpoint=json.loads((Path(home)/'resource-endpoint.json').read_text(encoding='utf-8'))
+            raw=endpoint_path.read_bytes()
+            if expected_owner is not None and raw!=expected_owner:
+                raise RuntimeError('Owner changed before connect; business request not sent')
+            endpoint=json.loads(raw.decode('utf-8'))
             if message.get('method')=='engineering/prepare_hook' and endpoint.get('hook_deadline_version')!=1:
                 raise RuntimeError('Existing memory owner does not enforce optional Hook deadlines')
             sock=socket.create_connection(('127.0.0.1',endpoint['port']),timeout=min(3,max(.01,connect_deadline-time.monotonic())))
@@ -95,10 +99,16 @@ def rpc(home,message,timeout=145,*,session=None,connect_wait=None):
                     raise OwnerOffline('No listener before dispatch') from exc
                 raise RuntimeError('Existing EngineeringMemoryListener unavailable after bounded connection wait; business request not sent') from exc
             time.sleep(min(.2,remaining))
+        except TimeoutError as exc:
+            if connect_wait is not None:
+                raise OwnerOffline('Listener connection timed out before dispatch') from exc
+            raise RuntimeError('Existing EngineeringMemoryListener resource service is unavailable; business request not sent') from exc
         except (OSError,ValueError) as exc:
             raise RuntimeError('Existing EngineeringMemoryListener resource service is unavailable; business request not sent') from exc
     # Connection retries end before send. A disconnect after this point is never replayed.
     with sock:
+        if expected_owner is not None and endpoint_path.read_bytes()!=expected_owner:
+            raise RuntimeError('Owner changed while connecting; business request not sent')
         sock.settimeout(max(.01,deadline-time.monotonic()))
         envelope = {'token':endpoint['token'],'message':message}
         if session is not None:

@@ -26,6 +26,7 @@ const (
 
 type options struct {
 	home, client, binding string
+	catalogPin            string
 	railOnly              bool
 	fallback              []string
 	mcpReply              func([]byte) bool
@@ -54,6 +55,7 @@ func main() {
 	flags.SetOutput(io.Discard)
 	flags.BoolVar(&relay, "mcp", false, "host-owned stdio hook relay")
 	flags.StringVar(&bridge, "codex-stdio", "", "shared Codex stdio with fixed Python compatibility entry")
+	flags.StringVar(&opt.catalogPin, "codex-catalog", "", "SHA-256 of the installed Codex public tool declarations")
 	flags.StringVar(&memoryPython, "memory-python", "", "installed memory fallback interpreter")
 	flags.StringVar(&opt.home, "home", "", "listener home")
 	flags.StringVar(&opt.client, "client", "", "codex or claude")
@@ -69,6 +71,9 @@ func main() {
 		os.Exit(2)
 	}
 
+	if opt.catalogPin != "" && bridge == "" {
+		os.Exit(2)
+	}
 	if bridge != "" {
 		if relay || opt.client != "codex" || opt.railOnly || !filepath.IsAbs(bridge) || !filepath.IsAbs(memoryPython) || len(opt.fallback) == 0 || !validBinding(opt.binding) {
 			os.Exit(2)
@@ -223,13 +228,26 @@ func send(conn net.Conn, message []byte) bool {
 	return err == nil
 }
 
-func receive(conn net.Conn, limit uint32, dst any) bool {
+// A closed connection may be a listener restart. A malformed frame is
+// always a protocol error, never an invitation to use offline discovery.
+func readFrame(conn net.Conn, limit uint32) ([]byte, bool) {
 	var size uint32
-	if binary.Read(conn, binary.BigEndian, &size) != nil || size == 0 || size > limit {
-		return false
+	if binary.Read(conn, binary.BigEndian, &size) != nil {
+		return nil, false
+	}
+	if size == 0 || size > limit {
+		return []byte{}, false
 	}
 	body := make([]byte, size)
-	if _, err := io.ReadFull(conn, body); err != nil || !utf8.Valid(body) || !json.Valid(body) {
+	if _, err := io.ReadFull(conn, body); err != nil {
+		return nil, false
+	}
+	return body, utf8.Valid(body) && json.Valid(body)
+}
+
+func receive(conn net.Conn, limit uint32, dst any) bool {
+	body, ok := readFrame(conn, limit)
+	if !ok {
 		return false
 	}
 	decoder := json.NewDecoder(bytes.NewReader(body))
