@@ -81,6 +81,20 @@ def save_hook_windows(db,records):
             WHERE ? IN ('compact','clear','fork') AND opened<=excluded.opened""",records)
 
 
+def _compaction_source(db, workspace, client, session):
+    # Codex's partial index needs a literal client predicate. The generic
+    # session index otherwise reads every event back to the last compaction.
+    # Standalone readers can still encounter an unmigrated event store.
+    if client == 'codex' and db.execute("""SELECT 1 FROM pragma_index_list('normalized_events')
+            WHERE name='normalized_codex_compactions'""").fetchone():
+        return ("""FROM normalized_events INDEXED BY normalized_codex_compactions
+                   WHERE workspace=? AND client='codex' AND native_session=?
+                     AND event_type='context.compacted'""", (workspace, session))
+    return ("""FROM normalized_events
+               WHERE workspace=? AND client=? AND native_session=?
+                 AND event_type='context.compacted'""", (workspace, client, session))
+
+
 def _live_window(db, client, cwd, session, transcript_path, workspace, pending=None):
     if transcript_path is not None and not isinstance(transcript_path,str):
         return None
@@ -104,11 +118,10 @@ def _live_window(db, client, cwd, session, transcript_path, workspace, pending=N
     # An indexed compaction can recover a missed SessionStart. Prefer its
     # occurrence time: catching up with an older record is not a new window.
     try:
-        events=db.execute("""SELECT event_id,json_extract(metadata,'$.occurred_at'),
+        source,args=_compaction_source(db,workspace,client,session)
+        events=db.execute(f"""SELECT event_id,json_extract(metadata,'$.occurred_at'),
             json_extract(metadata,'$.observed_at'),json_extract(metadata,'$.source.path')
-            FROM normalized_events
-            WHERE workspace=? AND client=? AND native_session=? AND event_type='context.compacted'
-            ORDER BY sequence DESC""",(workspace,client,session))
+            {source} ORDER BY sequence DESC""",args)
         expected=workspace_key(transcript_path)
         compact=next((event for event in events if workspace_key(event[3])==expected),None)
     except sqlite3.OperationalError as exc:
@@ -135,14 +148,14 @@ def hook_generation(db, client, cwd, session, transcript_path=None, *, pending=N
     if live is not None:
         return live
     try:
-        row=db.execute("""SELECT src.path, c.offset, json_extract(c.context,'$._file'),
-            (SELECT event_id FROM normalized_events WHERE workspace=? AND client=?
-             AND native_session=? AND event_type='context.compacted' ORDER BY sequence DESC LIMIT 1)
+        source,args=_compaction_source(db,workspace,client,session)
+        row=db.execute(f"""SELECT src.path, c.offset, json_extract(c.context,'$._file'),
+            (SELECT event_id {source} ORDER BY sequence DESC LIMIT 1)
             FROM (SELECT json_extract(metadata,'$.source.path') AS path FROM normalized_events
                   WHERE workspace=? AND client=? AND native_session=?
                   ORDER BY sequence DESC LIMIT 1) src JOIN cursors c ON c.path=src.path
             WHERE json_extract(c.context,'$._stream.session')=?""",
-            (workspace,client,session,workspace,client,session,session)).fetchone()
+            (*args,workspace,client,session,session)).fetchone()
     except sqlite3.OperationalError as error:
         if 'no such table:' not in str(error):raise
         return None  # Standalone runtimes can have no transcript owner.
