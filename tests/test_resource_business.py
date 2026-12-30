@@ -32,6 +32,7 @@ class ResourceBusiness(unittest.TestCase):
             'default_project': 'main', 'semantic_search_enabled': False, 'reranker_enabled': False,
             'sync_changes': True, 'logfire_enabled': False, 'logfire_send_to_logfire': False}), encoding='utf-8')
         environment = patch.dict(os.environ, {'ENGINEERING_MEMORY_HOME': str(self.home),
+            'BRIDGE_SESSION_SCOPE': '', 'BRIDGE_BIND_PWD': '0',
             'BASIC_MEMORY_CONFIG_DIR': str(native), 'BASIC_MEMORY_HOME': str(self.vault),
             'BASIC_MEMORY_AUTO_UPDATE': 'false', 'HF_HUB_OFFLINE': '1', 'TRANSFORMERS_OFFLINE': '1'})
         environment.start();self.addCleanup(environment.stop)
@@ -43,32 +44,51 @@ class ResourceBusiness(unittest.TestCase):
         return {'jsonrpc': '2.0', 'id': 'consumer', 'method': 'tools/call',
                 'params': {'name': name, 'arguments': arguments}, '_engineering_request_key': key}
 
+    def execute(self, message):
+        # The connection owns the binding. The tool's scope argument cannot
+        # authorize access on its own, including after the worker restarts.
+        return self.owner.execute(message, session={'session_id': 'refund-client', 'scope': 'D:/refund'})
+
+    def test_unbound_connection_cannot_read_or_recall_by_supplying_tool_arguments(self):
+        for name, arguments in (
+            ('bm_read', {'identifier': 'acceptance/refund', 'project': 'main', 'output_format': 'json'}),
+            ('memory_recall', {'query': 'ORBIT', 'scope': 'D:/refund', 'mode': 'text'}),
+        ):
+            with self.subTest(tool=name):
+                response = self.owner.execute(self.request(name, arguments),
+                                              session={'session_id': 'unbound-client', 'scope': None})
+                with self.assertRaises(RuntimeError) as denied:
+                    result_value(response)
+                error = json.loads(str(denied.exception))
+                self.assertEqual(error['error_code'], 'scope_unbound')
+                self.assertEqual(error['results'], [])
+
     def write(self, body='ORBIT has one business effect.'):
         message = self.request('bm_write', {'title': 'Refund', 'directory': 'acceptance', 'content': body,
             'metadata': {'scope': 'D:/refund'}, 'project': 'main', 'output_format': 'json'})
-        return message, result_value(self.owner.execute(message))
+        return message, result_value(self.execute(message))
 
     def read(self):
-        return result_value(self.owner.execute(self.request('bm_read', {
+        return result_value(self.execute(self.request('bm_read', {
             'identifier': 'acceptance/refund', 'project': 'main', 'output_format': 'json'})))
 
     def test_unwatched_owner_does_not_inherit_another_owners_event_mode(self):
         with patch.dict(os.environ, {'ENGINEERING_MEMORY_CATALOG_EVENTS': '1'}):
-            first = result_value(self.owner.execute(self.request('memory_recall', {
+            first = result_value(self.execute(self.request('memory_recall', {
                 'query': 'ORBIT', 'scope': 'D:/refund', 'mode': 'text'})))
         self.assertEqual(first['results'], [])
         path = self.vault / 'external.md'
         path.write_text(markdown({'scope': 'D:/refund', 'permalink': 'main/external'},
                                  'ORBIT external updates remain visible without a watcher.'), encoding='utf-8')
         admit_note(self.memory, path)
-        found = result_value(self.owner.execute(self.request('memory_recall', {
+        found = result_value(self.execute(self.request('memory_recall', {
             'query': 'ORBIT', 'scope': 'D:/refund', 'mode': 'text'})))
         self.assertEqual([r['permalink'] for r in found['results']], ['main/external'])
 
     def test_queued_save_is_not_current_until_review_and_duplicate_transport_has_one_effect(self):
         message, receipt = self.write()
         self.assertEqual(receipt['state'], 'queued');self.assertFalse(receipt['saved'])
-        replay = result_value(self.owner.execute(message))
+        replay = result_value(self.execute(message))
         self.assertEqual(replay['write_id'], receipt['write_id'])
         self.assertTrue(self.owner.drain_write())
         saved = self.owner.writes.status(receipt['write_id'])
@@ -76,11 +96,11 @@ class ResourceBusiness(unittest.TestCase):
         original = self.read();self.assertIn('one business effect', original['content'])
         self.assertFalse(original['governance']['usable_as_current'])
         admit_note(self.memory, self.vault / original['file_path'].removeprefix('main/'))
-        found = result_value(self.owner.execute(self.request('memory_recall', {
+        found = result_value(self.execute(self.request('memory_recall', {
             'query': 'ORBIT', 'scope': 'D:/refund', 'mode': 'text'})))
         self.assertEqual(len(found['results']), 1)
         self.assertIn('one business effect', found['results'][0]['excerpt'])
-        replay = result_value(self.owner.execute(message))
+        replay = result_value(self.execute(message))
         self.assertEqual(replay['write_id'], receipt['write_id']);self.assertTrue(replay['saved'])
         self.assertFalse(self.owner.drain_write())
         self.assertEqual(self.read()['content'], original['content'])
@@ -94,16 +114,16 @@ class ResourceBusiness(unittest.TestCase):
 
         first = append('Refund', 'First approval.', 'first-approval')
         second = append('acceptance/refund', 'Second approval.', 'second-approval')
-        first_id = result_value(self.owner.execute(first))['write_id']
+        first_id = result_value(self.execute(first))['write_id']
         self.owner.writes.update(first_id, available=time.time()+60)
-        second_id = result_value(self.owner.execute(second))['write_id']
+        second_id = result_value(self.execute(second))['write_id']
         self.assertFalse(self.owner.drain_write(), 'A permalink edit overtook an earlier title edit.')
         self.owner.writes.update(first_id, available=0)
         self.assertTrue(self.owner.drain_write())
         self.assertTrue(self.owner.drain_write())
         self.assertTrue(self.owner.writes.status(first_id)['saved'])
         self.assertTrue(self.owner.writes.status(second_id)['saved'])
-        self.assertTrue(result_value(self.owner.execute(second))['saved'])
+        self.assertTrue(result_value(self.execute(second))['saved'])
         self.assertFalse(self.owner.drain_write())
         content = self.read()['content']
         self.assertEqual(content.count('First approval.'), 1)
@@ -154,11 +174,11 @@ class ResourceBusiness(unittest.TestCase):
             source.write_text(markdown({'title': name, 'scope': scope, 'permalink': 'main/' + name}, body), encoding='utf-8')
             admit_note(self.memory, source)
         query = 'How do we stop duplicate refunds when the provider retries a callback?'
-        literal = result_value(self.owner.execute(self.request('memory_recall', {
+        literal = result_value(self.execute(self.request('memory_recall', {
             'query': 'idempotency', 'scope': 'D:/refund', 'mode': 'adaptive', 'limit': 2})))
         self.assertEqual(literal['results'][0]['permalink'], 'main/refund')
         self.assertFalse(literal['routing']['model_attempted'])
-        paraphrase = result_value(self.owner.execute(self.request('memory_recall', {
+        paraphrase = result_value(self.execute(self.request('memory_recall', {
             'query': '支付平台重复发送退款通知时，如何防止多次退钱？',
             'scope': 'D:/refund', 'mode': 'adaptive', 'limit': 2})))
         self.assertEqual(paraphrase['results'][0]['permalink'], 'main/refund')
@@ -166,12 +186,12 @@ class ResourceBusiness(unittest.TestCase):
         self.assertGreater(paraphrase['routing']['new_visible'], 0)
         self.assertIn('idempotency key', paraphrase['results'][0]['excerpt'])
         self.assertNotIn('main/foreign', [r['permalink'] for r in paraphrase['results']])
-        enhanced = result_value(self.owner.execute(self.request('memory_recall', {
+        enhanced = result_value(self.execute(self.request('memory_recall', {
             'query': query, 'scope': 'D:/refund', 'mode': 'hybrid', 'limit': 2})))
         self.assertEqual(enhanced['results'][0]['permalink'], 'main/refund')
         self.assertIn('idempotency key', enhanced['results'][0]['excerpt'])
         self.assertNotIn('main/foreign', [r['permalink'] for r in enhanced['results']])
-        native_result = result_value(self.owner.execute(self.request('bm_search', {
+        native_result = result_value(self.execute(self.request('bm_search', {
             'query': query, 'project': 'main', 'scope': 'D:/refund', 'mode': 'hybrid',
             'page_size': 2, 'output_format': 'json'})))
         self.assertEqual(native_result['results'][0]['permalink'], 'main/refund')

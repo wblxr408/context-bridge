@@ -461,6 +461,20 @@ def main():
     adapter.send_client=emit
     def handle(message):
         try:
+            # Private parent pipe only. The broker rejects this method from
+            # connected clients and it is never exposed as an MCP tool.
+            if (env.get('ENGINEERING_MEMORY_WORKER')=='1'
+                    and message.get('method')=='engineering/archive_embeddings'):
+                params=message['params']
+                texts=params['texts']
+                if (not memory.models or not memory.models.embedding_path
+                        or memory.models.embedding_path!=params['path']
+                        or memory.models.embedding_name!=params['name']
+                        or not isinstance(texts,list) or not 1<=len(texts)<=8
+                        or any(not isinstance(text,str) or not 1<=len(text)<=420 for text in texts)):
+                    raise ValueError('Invalid snapshot batch or mismatched local model')
+                emit({'jsonrpc':'2.0','id':message['id'],'result':memory.models.embed(texts)})
+                return
             if env.get('MEMORY_PROXY_TRACE')=='true':
                 print('MCP request started: '+str(message.get('id'))+' '+str(message.get('params',{}).get('name') or message.get('method')),file=sys.stderr,flush=True)
             response=adapter.request(message)

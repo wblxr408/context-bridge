@@ -283,6 +283,54 @@ class Learning(unittest.TestCase):
         self.assertEqual(result.get("learning", {}).get("candidates"), 1)
         self.assertNotIn("退款", str(result["learning"]))
 
+    def test_maintenance_yields_to_foreground_then_reuses_worker_results(self):
+        from project_lifecycle import reconcile_projects
+        from resource_broker import ResourceBroker
+
+        self.add(1, "付款回调重发时依据交易凭据排除重复扣款。")
+        self.add(2, "重复接收付款通知时用交易编号避免多次扣款。")
+        self.add(3, "finish")
+        self.render()
+        cfg = dict(memory_models=True, memory_embedding_path="controlled")
+        broker = ResourceBroker(self.home, cfg)
+        self.addCleanup(broker.close)
+        cache = {}
+
+        def reconcile():
+            return reconcile_projects(self.memory, learning_config=cfg, learning_cache=cache,
+                                      learning_embed=broker.snapshot_embed)["learning"]
+
+        # The owner must never wait behind the shared model or start its own.
+        with patch("memory_runtime.LocalModels.embed", return_value=[[1., 0.], [1., 0.]]) as local:
+            with broker.execution:
+                self.assertEqual(reconcile()["pending"], 2)
+            self.assertFalse(cache)
+            with patch.object(broker, "_start_worker"), patch.object(
+                broker, "_exchange", return_value={"result": [[1., 0.], [1., 0.]]}
+            ) as dispatch:
+                self.assertEqual(reconcile()["matched_pairs"], 1)
+                self.assertEqual(reconcile()["matched_pairs"], 1)
+                self.assertEqual(dispatch.call_count, 1)
+                # A client cannot use the private maintenance channel.
+                with self.assertRaises(ValueError):
+                    broker.execute(dispatch.call_args.args[0])
+                self.assertEqual(dispatch.call_count, 1)
+            self.assertTrue(broker.discovery_ready.is_set())
+            self.assertNotIn("付款", str(reconcile()))
+            local.assert_not_called()
+
+    def test_snapshot_timeout_releases_worker_for_the_next_request(self):
+        from resource_broker import ResourceBroker
+        broker = ResourceBroker(self.home, {"resource_manager": {"queue_seconds": 1}})
+        self.addCleanup(broker.close)
+        with patch.object(broker, "_start_worker"), patch.object(
+            broker, "_exchange", side_effect=[TimeoutError("inference"), {"result": [[1., 0.]]}]
+        ) as dispatch:
+            with self.assertRaises(TimeoutError):
+                broker.snapshot_embed(["first input"], "path", "name")
+            self.assertLessEqual(dispatch.call_args.args[1] - broker.active_started, .5)
+            self.assertEqual(broker.snapshot_embed(["next input"], "path", "name"), [[1., 0.]])
+
     def test_mixed_verification_keeps_the_observed_clause_and_flags_its_limits(self):
         self.add(1, "核对每笔支付的已入账金额。", checks="重放两次只入账一笔，实测通过。尚未运行跨区验证。")
         self.add(2, "finish")

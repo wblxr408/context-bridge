@@ -26,6 +26,20 @@ class PacketBudget(unittest.TestCase):
             self.assertEqual(estimate("🌊测", path), 7)
 
     @unittest.skipUnless(os.getenv("BRIDGE_TEST_TOKENIZER"), "requires the deployed multilingual tokenizer")
+    def test_exact_fit_after_multilingual_working_set_turnover(self):
+        import random
+        path = os.environ["BRIDGE_TEST_TOKENIZER"]
+        model = Tokenizer.from_file(path)
+        model.no_truncation()
+        model.no_padding()
+        # Revisit old words after many distinct scripts and word prefixes.
+        ids = random.Random(1701).sample(range(5, model.get_vocab_size()), 900)
+        batches = [model.decode(ids[i:i+24]) for i in range(0, len(ids), 24)]
+        for text in batches + batches[:4]:
+            expected = len(model.encode(text, add_special_tokens=False).ids)
+            self.assertEqual(estimate(text, path), expected)
+
+    @unittest.skipUnless(os.getenv("BRIDGE_TEST_TOKENIZER"), "requires the deployed multilingual tokenizer")
     def test_hook_envelope_matches_full_multilingual_model(self):
         path = os.environ["BRIDGE_TEST_TOKENIZER"]
         model = Tokenizer.from_file(path)

@@ -202,6 +202,7 @@ def _render(db, lane, rows, bindings, max_chars, max_bytes, anchors=(), *,
         pending=groups.setdefault(key,(meta,[]))[1]
         for start,body in islice(_unseen(db,lane,key,row.get("excerpt_start",0),row["excerpt"]),4):
             pending.append((row,start,body))
+    fallbacks=[]
     for key,(meta,items) in groups.items():
         if not items or len(spans)>=4:
             continue
@@ -223,6 +224,20 @@ def _render(db, lane, rows, bindings, max_chars, max_bytes, anchors=(), *,
                 claims.append((row,detail,start,len(body)))
             continue
         row,start,body=items[0]
+        if "rule" in meta:meta={k:v for k,v in meta.items() if k!="rule"}
+        # Reserve references for independent sources before filling spare
+        # space with an oversized passage. A failed offer leaves its old block
+        # intact, so only the final successful allocation enters the receipt.
+        reserved=frame.offer(key,meta,[])
+        fallbacks.append((key,meta,row,start,body,reserved))
+    for key,meta,row,start,body,reserved in fallbacks:
+        if row.get("qualified_excerpt"):
+            offset,exact=row["qualified_excerpt"]
+            if (start<=offset and body.startswith(exact,offset-start)
+                    and frame.offer(key,meta,[(row,offset,exact)],partial=True)):
+                spans.append((key,offset,exact))
+                claims.append((row,"excerpt",offset,len(exact)))
+                continue
         if not row.get("requires_whole"):
             # Keep an exact passage around a deep hit for unstructured evidence.
             lo,hi=1,min(max_chars,max_bytes,len(body))
@@ -239,8 +254,7 @@ def _render(db, lane, rows, bindings, max_chars, max_bytes, anchors=(), *,
                 spans.append((key,*best))
                 claims.append((row,"excerpt",best[0],len(best[1])))
                 continue
-        if "rule" in meta:meta={k:v for k,v in meta.items() if k!="rule"}
-        if frame.offer(key,meta,[]):
+        if reserved:
             claims.append((row,"pointer",start,0))
     return frame.text(),spans,claims,frame.cost()
 

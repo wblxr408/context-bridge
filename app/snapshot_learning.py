@@ -112,13 +112,14 @@ def _guide_clauses(guides, groups):
                     yield dict(path=path, text=value)
 
 
-def _neighbors(groups, guides, config, cache, limit):
+def _neighbors(groups, guides, config, cache, limit, embed=None):
     """Match within a project and, separately, against accepted global guides."""
     path = config.get("memory_embedding_path")
     clauses = list(_guide_clauses(guides, groups)) if groups else []
     if not path or not config.get("memory_models", True) or len(groups) + len(clauses) < 2:
         cache.clear()
         return [], [], "rules", 0
+    from array import array
     from memory_runtime import LocalModels
     import numpy as np
 
@@ -130,11 +131,20 @@ def _neighbors(groups, guides, config, cache, limit):
     for k in set(cache).difference(keys):
         del cache[k]
     pending = missing if limit is None else missing[:limit]
-    if pending:
-        for i in range(0, len(pending), 32):
-            batch = pending[i:i+32]
-            vectors = model.embed([key[2] for key in batch])
-            cache.update(zip(batch, vectors, strict=True))
+    completed = 0
+    # Re-check the foreground queue between short batches. Both sizes align
+    # with LocalModels' two-text inference batch and preserve vector results.
+    step = 8 if embed else 32
+    for i in range(0, len(pending), step):
+        batch = pending[i:i+step]
+        texts = [key[2] for key in batch]
+        vectors = (embed(texts, path, model.embedding_name) if embed else model.embed(texts))
+        if vectors is None:  # Busy managed worker. Retry these inputs on the next pass.
+            break
+        # The matcher already consumes float32. Avoid retaining a Python object
+        # for every scalar and publish each batch only after validating its size.
+        cache.update({key: array('f', vector) for key, vector in zip(batch, vectors, strict=True)})
+        completed += len(batch)
     partitions = defaultdict(list)
     for i, (group, key) in enumerate(zip(groups, keys)):
         if key in cache:
@@ -179,7 +189,7 @@ def _neighbors(groups, guides, config, cache, limit):
                     best[guide] = max(best.get(guide, 0), float(scores[k]))
                 for guide in sorted(best, key=best.get, reverse=True)[:3]:
                     related.append(dict(candidate=candidate, path=guide, similarity=round(best[guide], 4)))
-    return pairs, related, "local", len(missing) - len(pending)
+    return pairs, related, "local", len(missing) - completed
 
 
 def learn(memory, config, *, detail=False, cache=None, limit=None):
@@ -192,7 +202,7 @@ def learn(memory, config, *, detail=False, cache=None, limit=None):
     return analyze(entries, catalog, config, detail=detail, cache=cache, limit=limit)
 
 
-def analyze(entries, catalog, config, *, detail=False, cache=None, limit=None):
+def analyze(entries, catalog, config, *, detail=False, cache=None, limit=None, embed=None):
     records, _, protected, guides = catalog
     groups, inspected, empty = {}, [], []
     for path in sorted(records):
@@ -213,7 +223,7 @@ def analyze(entries, catalog, config, *, detail=False, cache=None, limit=None):
     proposals = list(groups.values())
     if cache is None:
         cache = {}
-    matches, related, mode, pending = _neighbors(proposals, guides, config, cache, limit)
+    matches, related, mode, pending = _neighbors(proposals, guides, config, cache, limit, embed)
     # A method can use a source without covering its other decisions or open tasks.
     reviews = {entries[path]["review"]: path for path in inspected if entries[path].get("review")}
     prior_use = defaultdict(list)

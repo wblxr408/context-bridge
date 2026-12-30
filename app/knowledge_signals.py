@@ -235,6 +235,11 @@ def _rail_api():
 
 
 def _rail(registry, payload):
+    # Only the resident adapter can report an already rejected task binding.
+    # Older or standalone installations always perform the ordinary selection.
+    unbound = getattr(sys.modules.get("contextrail.resident"), "unbound_personal_turn", None)
+    if unbound is not None and unbound(registry, payload):
+        return {}
     # Bind to the registered reader, workspace, native session and task. The
     # regular Store constructor may migrate files, which an optional read must not do.
     Store,Scope,Lease,selected,preload=_rail_api()

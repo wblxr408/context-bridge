@@ -107,7 +107,27 @@ class Quality(unittest.TestCase):
                                compact=False, **mixed)
                 rows = [dict(main, project='main'), other] if mixed else [main]
                 data = fixtures.result(self.f.response(results=rows, has_more=False))
-                self.assertEqual(data['results'], [other] if mixed else [])
+                # A workspace-bound request cannot import an unaudited body
+                # from a different project even when the native search is mixed.
+                self.assertEqual(data['results'], [])
+                self.assertEqual(data['scope_filtered'], len(rows))
+                self.assertNotIn(self.draft, json.dumps(data))
+
+    def test_explicit_unscoped_admin_keeps_foreign_hit_but_governs_unknown_main_id(self):
+        from mcp_proxy import Adapter
+        self.f.source('local', self.draft, approved=False)
+        self.f.adapter = Adapter(self.m, {**self.f.config, 'allow_unscoped_admin': True},
+                                 self.f.root, session_scope=None)
+        self.f.adapter.send_native = self.f.sent.append
+        main = {'permalink': 'main/local', 'file_path': 'main/local.md', 'type': 'entity',
+                'project_external_id': 'new-main-id', 'content': self.draft, 'project': 'main'}
+        other = dict(main, project='external', project_external_id='external-id', content='External result')
+        for mode in ('all_projects', 'search_all_projects'):
+            with self.subTest(mode=mode):
+                self.f.request(query='ORBIT', project=None, compact=False, **{mode: True})
+                data = fixtures.result(self.f.response(results=[main, other], has_more=False))
+                self.assertEqual(data['results'], [other])
+                self.assertNotIn(self.draft, json.dumps(data))
 
     def hook_reference(self, packet):
         text = packet['output']['hookSpecificOutput']['additionalContext']
@@ -183,11 +203,45 @@ class Quality(unittest.TestCase):
         packet = prepare(self.m, dict(self.prompt, prompt='HTTP429'), max_bytes=512)
         ref = self.hook_reference(packet)
         self.assertEqual(self.readback(ref), body)
+        self.assertIn(condition, packet['output']['hookSpecificOutput']['additionalContext'])
         start, chunk = self.m.db.execute('SELECT start,body FROM memory_hook_spans WHERE receipt=?',
                                          (packet['receipt'],)).fetchone()
         self.assertLessEqual(start, len(before))
         self.assertGreaterEqual(start + len(chunk), len(before) + len(condition))
         self.assertEqual(body[start:start + len(chunk)], chunk)
+
+    def test_an_anchored_exception_cannot_hide_another_limit(self):
+        body = '中' * 840 + ' HTTP429 except at night. ' + '后' * 300 + ' Unless it is Sunday.'
+        self.f.source('local', body)
+        packet = prepare(self.m, dict(self.prompt, prompt='HTTP429'), max_bytes=512)
+        ref = self.hook_reference(packet)
+        self.assertTrue(ref['read_only_pointer'])
+        self.assertNotIn('HTTP429', packet['output']['hookSpecificOutput']['additionalContext'])
+        self.assertEqual(self.readback(ref), body)
+
+    def test_complete_exception_crossing_a_search_chunk_is_delivered_once(self):
+        before = '中' * 1180 + ' '
+        condition = 'HTTP429 unless the retry window has expired.'
+        body = before + condition + ' ' + '后' * 1200
+        self.f.source('local', body)
+        prompt = dict(self.prompt, prompt='HTTP429')
+        packet = prepare(self.m, prompt, max_bytes=512)
+        self.assertEqual(self.readback(self.hook_reference(packet)), body)
+        self.assertIn(condition, packet['output']['hookSpecificOutput']['additionalContext'])
+        spans = self.m.db.execute('SELECT start,body FROM memory_hook_spans WHERE receipt=?',
+                                  (packet['receipt'],)).fetchall()
+        self.assertEqual([tuple(r) for r in spans], [(len(before), condition)])
+        acknowledge(self.m, packet['receipt'])
+        self.assertEqual(prepare(self.m, prompt, max_bytes=512)['output'], {})
+
+    def test_the_exception_itself_cannot_be_cut_to_fit_the_wire_budget(self):
+        body = '中' * 840 + ' HTTP429 except during ' + 'maintenance ' * 24 + 'hours. ' + '后' * 300
+        self.f.source('local', body)
+        packet = prepare(self.m, dict(self.prompt, prompt='HTTP429'), max_bytes=512)
+        ref = self.hook_reference(packet)
+        self.assertTrue(ref['read_only_pointer'])
+        self.assertNotIn('HTTP429', packet['output']['hookSpecificOutput']['additionalContext'])
+        self.assertEqual(self.readback(ref), body)
 
     def test_long_titles_cannot_displace_a_complete_source_reference(self):
         body = 'ORBIT one credit per receipt.'

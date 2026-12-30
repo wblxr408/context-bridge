@@ -42,14 +42,16 @@ def handler(client, event, role, timeout, limit=None):
 
 def owns_event(client, event, entries, matcher):
     """Recognize an existing user-level handler only at its reviewed scope."""
+    servers = (SERVER, 'basic-memory') if client == 'codex' else (SERVER,)
     candidates = [(group, hook) for group in entries for hook in group.get('hooks', [])
-                  if hook.get('server') == SERVER and hook.get('tool') in TOOLS.values()]
+                  if hook.get('server') in servers and hook.get('tool') in TOOLS.values()]
     if not candidates:
         return False
     joint = event in ('SessionStart', 'UserPromptSubmit')
     expected = handler(client, event, 'rail' if joint else 'memory', 30 if joint else 3,
                        10000 if joint and client == 'codex' else None)
     group, hook = candidates[0]
+    expected['server'] = hook['server']
     if (len(candidates) != 1 or hook != expected or
             {k: v for k, v in group.items() if k != 'hooks'} != matcher or
             (client == 'claude' and event == 'SessionStart')):

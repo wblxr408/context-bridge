@@ -32,33 +32,50 @@ class GovernedStdio(unittest.TestCase):
             environment.update(ENGINEERING_MEMORY_HOME=str(home), BASIC_MEMORY_CONFIG_DIR=str(native),
                 BASIC_MEMORY_HOME=str(vault), BASIC_MEMORY_AUTO_UPDATE='false', PYTHONUTF8='1',
                 PYTHONIOENCODING='utf-8', HF_HUB_OFFLINE='1', TRANSFORMERS_OFFLINE='1')
-            client = StdioClient([sys.executable, '-X', 'utf8', str(ROOT / 'app/mcp_proxy.py')], environment, home / 'stderr.log')
+            # A native read requires a trusted binding at startup. A scope in
+            # tool arguments cannot select or widen the caller's workspace.
+            clients = {}
             memory = MemoryRuntime(vault, home / 'state.sqlite', use_models=False)
-            def call(method, params):
+            def call(method, params, *, workspace='D:/refund'):
+                client = clients[workspace]
                 response = client.receive(client.send(method, params), timeout=45)
                 self.assertNotIn('error', response, response)
                 return response['result']
-            def tool(name, arguments):
-                return value(call('tools/call', {'name': name, 'arguments': arguments}))
+            def tool(name, arguments, *, workspace='D:/refund'):
+                return value(call('tools/call', {'name': name, 'arguments': arguments}, workspace=workspace))
             try:
-                call('initialize', {'protocolVersion': '2025-11-25', 'capabilities': {},
-                     'clientInfo': {'name': 'governed-memory-consumer', 'version': '1'}})
-                client.send('notifications/initialized', notification=True)
+                for workspace, label in [('D:/refund', 'refund'), ('D:/other', 'other')]:
+                    clients[workspace] = StdioClient(
+                        [sys.executable, '-X', 'utf8', str(ROOT / 'app/mcp_proxy.py'),
+                         '--session-scope', workspace, '--session-id', 'governed-' + label],
+                        environment, home / (label + '.log'))
+                    call('initialize', {'protocolVersion': '2025-11-25', 'capabilities': {},
+                         'clientInfo': {'name': 'governed-memory-consumer', 'version': '1'}}, workspace=workspace)
+                    clients[workspace].send('notifications/initialized', notification=True)
                 written = []
                 for title, scope, approved in [('Local refund', 'D:/refund', True),
                                                 ('Foreign refund', 'D:/other', True),
                                                 ('Unreviewed refund', 'D:/refund', False)]:
                     body = 'ORBIT ' + title + ' has one business effect.'
                     saved = tool('bm_write', {'title': title, 'directory': 'acceptance', 'content': body,
-                        'metadata': {'scope': scope}, 'project': 'main', 'output_format': 'json'})
+                        'metadata': {'scope': scope}, 'project': 'main', 'output_format': 'json'}, workspace=scope)
                     self.assertEqual(saved.get('action'), 'created', saved)
-                    original = tool('bm_read', {'identifier': saved['permalink'], 'project': 'main', 'output_format': 'json'})
+                    original = tool('bm_read', {'identifier': saved['permalink'], 'project': 'main', 'output_format': 'json'},
+                                    workspace=scope)
                     self.assertIn(body, original['content'])
                     if approved:
                         admit_note(memory, vault / original['file_path'].removeprefix('main/'))
-                        reviewed = tool('bm_read', {'identifier': saved['permalink'], 'project': 'main', 'output_format': 'json'})
+                        reviewed = tool('bm_read', {'identifier': saved['permalink'], 'project': 'main', 'output_format': 'json'},
+                                        workspace=scope)
                         self.assertTrue(reviewed['governance']['usable_as_current'], reviewed)
                     written.append((saved['permalink'], body))
+                for workspace, index in [('D:/refund', 1), ('D:/other', 0), ('D:/other', 2)]:
+                    denied = call('tools/call', {'name': 'bm_read', 'arguments': {
+                        'identifier': written[index][0], 'project': 'main', 'output_format': 'json'}},
+                        workspace=workspace)
+                    self.assertTrue(denied['isError'], denied)
+                    self.assertEqual(json.loads(denied['content'][0]['text'])['error_code'], 'out_of_scope')
+                    self.assertNotIn(written[index][1], json.dumps(denied))
                 recall = value(call('engineering/runtime', {'name': 'recall', 'args': ['ORBIT'],
                     'kwargs': {'scope': 'D:/refund', 'mode': 'text'}}))
                 self.assertEqual([r['permalink'] for r in recall['results']], [written[0][0]])
@@ -80,9 +97,11 @@ class GovernedStdio(unittest.TestCase):
                 self.assertIn(written[2][1], original['content'])
                 self.assertFalse(original['governance']['usable_as_current'])
             except BaseException as exc:
-                client.log.flush()
-                exc.add_note((home / 'stderr.log').read_text(encoding='utf-8', errors='replace')[-5000:])
+                for client in clients.values():
+                    client.log.flush()
+                    exc.add_note(Path(client.log.name).read_text(encoding='utf-8', errors='replace')[-2500:])
                 raise
             finally:
                 memory.close()
-                client.close()
+                for client in clients.values():
+                    client.close()

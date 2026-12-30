@@ -383,6 +383,8 @@ class ResourceBroker:
     def execute(self,message,*,session=None):
         if not isinstance(message,dict) or not isinstance(message.get('method'),str):
             raise ValueError('Expected a JSON-RPC request object')
+        if message['method']=='engineering/archive_embeddings':
+            raise ValueError('Snapshot inference is private to listener maintenance')
         # Session authority travels in the authenticated client envelope, never
         # in the forwarded JSON-RPC object or in shared discovery state.
         message = dict(message)
@@ -539,6 +541,31 @@ class ResourceBroker:
         if not isinstance(note,dict) or not isinstance(note.get('content'),str) or not note.get('checksum'):
             raise RuntimeError('Cannot confirm native note content and revision')
         return note
+    def snapshot_embed(self,texts,path,name):
+        """Run at most one owner batch in the existing, idle budgeted worker."""
+        with self.foreground_lock:
+            if self.stopping.is_set() or self.foreground_waiters or not self.execution.acquire(blocking=False):
+                return None
+        try:
+            self.active_method='archive_embeddings';self.active_started=time.monotonic()
+            # Leave room in the foreground queue deadline for a new caller.
+            deadline=self.active_started+min(self.request_seconds,self.queue_seconds/2,10)
+            self._start_worker(deadline,native=False)
+            response=self._exchange({'method':'engineering/archive_embeddings',
+                                     'params':{'texts':texts,'path':path,'name':name}},deadline)
+            self.last_used=time.monotonic()
+            if self.job:self.peak=max(self.peak,self.job.peak_bytes())
+            vectors=response.get('result')
+            if not isinstance(vectors,list) or len(vectors)!=len(texts):
+                raise RuntimeError('Worker could not compare the full snapshot batch')
+            return vectors
+        except (TimeoutError,ConnectionError,BrokenPipeError,OSError,ValueError):
+            self._stop_worker()
+            raise
+        finally:
+            self.active_method=None
+            if self.discovery is None:self.discovery_ready.set()
+            self.execution.release()
     def drain_write(self):
         # Leave the idle worker to callers already waiting; accepted writes stay durable.
         with self.foreground_lock:

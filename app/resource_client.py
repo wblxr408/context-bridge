@@ -12,6 +12,10 @@ MAX_REQUEST=1024*1024
 MAX_RESPONSE=8*1024*1024
 
 
+class OwnerOffline(ConnectionError):
+    """Connection failed before any request bytes were dispatched."""
+
+
 class WorkspaceBinding:
     """One stdio connection. Only an outstanding server request can supply a roots reply."""
 
@@ -74,9 +78,9 @@ def send(sock,value,limit):
     if len(data)>limit:raise ValueError('Memory message exceeds configured size budget')
     sock.sendall(struct.pack('!I',len(data))+data)
 
-def rpc(home,message,timeout=145,*,session=None):
+def rpc(home,message,timeout=145,*,session=None,connect_wait=None):
     deadline=time.monotonic()+timeout
-    connect_deadline=min(deadline,time.monotonic()+25)
+    connect_deadline=min(deadline,time.monotonic()+(25 if connect_wait is None else connect_wait))
     while True:
         try:
             endpoint=json.loads((Path(home)/'resource-endpoint.json').read_text(encoding='utf-8'))
@@ -87,6 +91,8 @@ def rpc(home,message,timeout=145,*,session=None):
         except (FileNotFoundError,ConnectionRefusedError) as exc:
             remaining=connect_deadline-time.monotonic()
             if remaining<=0:
+                if connect_wait is not None:
+                    raise OwnerOffline('No listener before dispatch') from exc
                 raise RuntimeError('Existing EngineeringMemoryListener unavailable after bounded connection wait; business request not sent') from exc
             time.sleep(min(.2,remaining))
         except (OSError,ValueError) as exc:
@@ -210,13 +216,17 @@ def main():
     from session_scope import resolve_startup_session_scope
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument('--session-scope')
-    parsed, _ = parser.parse_known_args(sys.argv[1:])
+    parser.add_argument('--codex-hook-binding')
+    parsed, remaining = parser.parse_known_args(sys.argv[1:])
     home=Path(os.environ.get('ENGINEERING_MEMORY_HOME') or Path.home()/'.codex/services/engineering-memory')
     client_id=uuid.uuid4().hex
     workspace = WorkspaceBinding(resolve_startup_session_scope(explicit_scope=parsed.session_scope))
     def emit(response):
         sys.stdout.buffer.write((json.dumps(response,ensure_ascii=False)+'\n').encode('utf-8'))
         sys.stdout.buffer.flush()
+    if parsed.codex_hook_binding is not None:
+        from codex_transport import serve
+        return serve(home, workspace, client_id, emit, parsed.codex_hook_binding, remaining)
     while True:
         line=sys.stdin.buffer.readline(MAX_REQUEST+1)
         if not line:break

@@ -26,6 +26,31 @@ POLICY = "knowledge-spans-topics-v5"
 ITEM = re.compile(r"(?m)^[-*] \[([^\]\n]{1,40})\][ \t]+")
 BOUNDARY = {"exception", "limitation", "constraint", "condition", "boundary", "scope", "correction",
             "例外", "限制", "条件", "边界", "范围", "纠正", "更正"}
+LIMIT = re.compile(r"除非|例外|除外|仅限|仅适用|(?:except|unless)\s", re.I)
+LITERAL_CONDITION = re.compile(
+    r"(?<!\S)([A-Za-z][A-Za-z0-9_-]+)[ \t]+(?:except|unless)[ \t]+"
+    r"[A-Za-z0-9][^.!?。！？;；\r\n]*[.!?。！？](?=\s|$)", re.I)
+
+
+def literal_condition(body, anchors):
+    """Allow an exact, self-contained code and its only exception as one span."""
+    if not anchors or ITEM.search(body) or len(LIMIT.findall(body)) != 1:
+        return
+    match = LITERAL_CONDITION.search(body)
+    if not match or match[1].casefold() not in anchors:
+        return
+    # Never detach the subject from a preceding English clause or separate
+    # a second qualification. Anything ambiguous stays a readback pointer.
+    prefix = body[:match.start()].rstrip(" \t")
+    suffix = body[match.end():].lstrip(" \t")
+    if prefix and prefix[-1].isascii() and prefix[-1] not in ".!?\n":
+        return
+    if suffix and suffix[0].isascii() and suffix[0] not in "\r\n":
+        return
+    if re.search(r"\b(?:only|except|unless|if|until|without|never|not|but|however)\b|"
+                 r"仅|不得|禁止|不适用|除外|但|例外|除非|条件|限制", prefix+"\n"+suffix, re.I):
+        return
+    return match.start(), match[0]
 
 
 def install(db):
@@ -206,15 +231,24 @@ def select_rows(memory, scope, prompt, rows, payload, *, deadline=None):
             item["unit_complete"]=len(body)<=1200 or count>1
             # Narrow windows are useful for unstructured search hits. A labelled
             # decision, an inline restriction or a separate scope line is atomic.
-            item["requires_whole"]=bool(rank[0] or conditions or kind!="passage" or clause(body)
-                or any(m.group(1).casefold() in BOUNDARY for m in ITEM.finditer(body))
-                or any(t in body.casefold() for t in ("除非","例外","除外","仅限","仅适用","except ","unless ")))
+            atomic=bool(rank[0] or conditions or kind!="passage" or clause(body)
+                or any(m.group(1).casefold() in BOUNDARY for m in ITEM.finditer(body)))
+            item["requires_whole"]=atomic or bool(LIMIT.search(body))
             if count > 1 or len(body) <= 1200:
                 item.update(excerpt=body, excerpt_start=start)
             if restricted[note["path"]]:
                 item.update(requires_whole=True, unit_complete=False)
             if structured:
                 item.update(rule=structured,requires_whole=True,unit_complete=True,excerpt=body,excerpt_start=start)
+            elif item["requires_whole"] and not atomic and not restricted[note["path"]] and count==1:
+                condition=literal_condition(body,task.anchors)
+                if condition:
+                    offset,exact=condition
+                    item["qualified_excerpt"]=(start+offset,exact)
+                    # The search window may cut the condition in two. Keep
+                    # offsets in the approved projection for unseen-span checks.
+                    if not item["unit_complete"]:
+                        item.update(excerpt=exact, excerpt_start=start+offset)
             grouped[key] = item
     ordered=sorted(grouped.values(),key=lambda r:r["rank"],reverse=True)
     if not ordered:

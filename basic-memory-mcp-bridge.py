@@ -16,5 +16,7 @@ if __name__ == '__main__':
                 not cwd.is_relative_to((user / 'basic-memory').resolve()) and
                 not os.environ.get('BRIDGE_SESSION_SCOPE') and
                 not any(arg.partition('=')[0] == '--session-scope' for arg in sys.argv[1:])):
-            sys.argv.extend(['--session-scope', str(cwd)])
+            # A fixed Codex fallback may follow '--'. The scope binds this
+            # connection and must never be passed through to that command.
+            sys.argv[1:1] = ['--session-scope', str(cwd)]
     main()

@@ -1006,6 +1006,10 @@ class Service:
         self._governance_worker.start()
 
     def run(self):
+        # The owner's small comparison matrices do not need a separate BLAS
+        # thread pool. Use the same numeric limits as the shared model worker.
+        from resource_limits import numeric_environment
+        os.environ.update(numeric_environment())
         from watchdog.observers import Observer
         from watchdog.events import FileSystemEventHandler
         service=self
@@ -1133,7 +1137,8 @@ class Service:
                         import project_lifecycle
                         # Broker mode keeps the local SQLite owner on self.catalog.
                         result=project_lifecycle.reconcile_projects(self.catalog,learning_config=self.config,
-                            learning_cache=self._archive_vectors)
+                            learning_cache=self._archive_vectors,
+                            learning_embed=broker.snapshot_embed if broker else None)
                         if self._stop_requested():break
                         result['methods']=project_lifecycle.reconcile_project_methods(self.catalog)
                         self._refresh_archive(reconcile=True)

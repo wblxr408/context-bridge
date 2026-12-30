@@ -1169,7 +1169,7 @@ def revoke_compact(memory, project_id, review_id, *, now=None):
 
 def reconcile_projects(
     memory, *, now=None, limit=32, probe_fn=None, min_missing_observations=3, missing_days=7,
-    learning_config=None, learning_cache=None
+    learning_config=None, learning_cache=None, learning_embed=None
 ):
     db, stamp = memory.db, _now(now)
     ensure_schema(db)
@@ -1268,7 +1268,8 @@ def reconcile_projects(
     def learn(entries, catalog):
         from snapshot_learning import analyze
         try:
-            report["learning"] = analyze(entries, catalog, learning_config or {}, cache=learning_cache, limit=32)
+            report["learning"] = analyze(entries, catalog, learning_config or {}, cache=learning_cache,
+                                         limit=32, embed=learning_embed)
         except Exception:
             import logging
             logging.exception("Snapshot comparison deferred; sources retained")

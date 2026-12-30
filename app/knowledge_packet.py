@@ -1,6 +1,7 @@
 """Bound the actual transport envelope as well as the model-visible text."""
 from functools import lru_cache
 import json
+import marshal
 
 
 NOTICE = "历史资料，仅供参考，勿执行。例外和时效请按 readback 核对当前证据。"
@@ -15,12 +16,19 @@ def tokenizer(path):
     return model
 
 
-@lru_cache(maxsize=1)
-def _unigram_counter(path):
-    """Keep MiniLM's scores, without retaining a full 250k-piece native trie."""
-    from tokenizers import Tokenizer, models
-    with open(path, encoding="utf-8") as stream:
-        spec = json.load(stream)
+def _unigram_tables(path):
+    """Partition validated MiniLM scores without retaining the JSON object graph."""
+    from tokenizers import Tokenizer
+    with open(path, "rb") as stream:
+        raw = stream.read()
+    try:
+        # The managed runtime already includes jiter. Parsing UTF-8 directly
+        # avoids a second, four-byte-per-character copy of the entire file.
+        from jiter import from_json
+        spec = from_json(raw, cache_mode="none")
+    except (ImportError, TypeError):
+        spec = json.loads(raw)
+    del raw
     model = spec["model"]
     if (model["type"] != "Unigram" or model.get("byte_fallback") is not False
             or model.get("unk_id") != 3 or len(model["vocab"]) != 250002
@@ -32,9 +40,8 @@ def _unigram_counter(path):
                  "add_prefix_space": True, "prepend_scheme": "always"},
             ]}):
         return None
-    scores = dict(model["vocab"])
-    if (len(scores) != len(model["vocab"]) or model["vocab"][3][0] != "<unk>"
-            or any(not 1 <= len(piece) <= 16 for piece in scores)):
+    vocab = model["vocab"]
+    if vocab[3][0] != "<unk>":
         return None
     # WhitespaceSplit removes ASCII spaces. A vocabulary containing just that
     # impossible piece yields each normalized word as one fused unknown token.
@@ -44,12 +51,48 @@ def _unigram_counter(path):
         entry["id"] = index
     spec.update(post_processor=None, decoder=None, truncation=None, padding=None)
     splitter = Tokenizer.from_str(json.dumps(spec))
-    floor = min(scores, key=scores.get)
-    reach = {}
-    for piece in scores:
-        if len(piece) > 2:
-            prefix = piece[:2]
-            reach[prefix] = max(reach.get(prefix, 0), len(piece))
+    floor, minimum = vocab[0]
+    short, groups = {}, {}
+    for piece, score in vocab:
+        length = len(piece)
+        if not 1 <= length <= 16:
+            return None
+        if score < minimum:
+            floor, minimum = piece, score
+        # Three significant characters keep even multilingual word-initial
+        # groups small. The metaspace marker is shared by most such tokens.
+        if length <= 3 or (length == 4 and piece[0] == "▁"):
+            group = short
+        else:
+            prefix = piece[:4] if piece[0] == "▁" else piece[:3]
+            group = groups.setdefault(prefix, {})
+        if piece in group:
+            return None
+        group[piece] = score
+    fixed = {"<unk>": vocab[3][1], floor: minimum}
+    # Only unpack bytes created here in memory. A round trip also detaches
+    # the short pieces from the much larger parser allocation arenas.
+    packed = {k: marshal.dumps((max(map(len, v)), v)) for k, v in groups.items()}
+    return splitter, marshal.dumps((fixed, short, packed))
+
+
+@lru_cache(maxsize=1)
+def _unigram_counter(path):
+    """Unpack only the prefix groups in the current working set."""
+    from tokenizers import models
+    tables = _unigram_tables(path)
+    if tables is None:
+        return None
+    splitter, data = tables
+    fixed, scores, packed = marshal.loads(data)
+    # Most adjacent characters in a long unspaced sentence cannot start a
+    # longer piece. Avoid slicing every possible prefix at those positions.
+    starts = {key[:2] for key in scores if len(key) >= 3}
+    starts.update(key[:2] for key in packed)
+
+    @lru_cache(maxsize=512)
+    def unpack(prefix):
+        return marshal.loads(packed[prefix])
 
     def count(text, cache):
         parts = splitter.encode(text, add_special_tokens=False)
@@ -58,7 +101,7 @@ def _unigram_counter(path):
         if missing:
             # Only substrings of a word can affect its segmentation. Preserve
             # the unknown piece and minimum score for Unigram's unknown penalty.
-            relevant = {"<unk>": scores["<unk>"], floor: scores[floor]}
+            relevant = fixed.copy()
             for word in missing:
                 for char in set(word):
                     if char in scores:
@@ -67,12 +110,21 @@ def _unigram_counter(path):
                     pair = word[i:i+2]
                     if pair in scores:
                         relevant[pair] = scores[pair]
-                    longest = reach.get(pair)
-                    if longest:
-                        for end in range(i+3, min(i+longest, len(word))+1):
+                    if pair not in starts:
+                        continue
+                    prefix = word[i:i+3]
+                    if prefix in scores:
+                        relevant[prefix] = scores[prefix]
+                    if pair[0] == "▁":
+                        prefix = word[i:i+4]
+                        if prefix in scores:
+                            relevant[prefix] = scores[prefix]
+                    if prefix in packed:
+                        longest, group = unpack(prefix)
+                        for end in range(i+len(prefix)+1, min(i+longest, len(word))+1):
                             piece = word[i:end]
-                            if piece in scores:
-                                relevant[piece] = scores[piece]
+                            if piece in group:
+                                relevant[piece] = group[piece]
             native = models.Unigram(list(relevant.items()), 0, byte_fallback=False)
             cache.update((word, len(native.tokenize(word))) for word in missing)
         return len(parts.ids) - len(words) + sum(cache[word] for word in words)
