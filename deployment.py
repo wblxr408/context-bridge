@@ -120,7 +120,10 @@ def build_native_hook(source, destination, *, previous=None):
             raise ValueError('Redirected native Hook source')
         env=dict(os.environ,CGO_ENABLED='0',GOENV='off',GOFLAGS='',GOPROXY='off',
                  GOSUMDB='off',GOWORK='off',GOTOOLCHAIN='local')
-        subprocess.run([compiler,'build','-trimpath','-o',str(target),str(source)],
+        # Windows hosts supply redirected stdio. Avoid creating an additional
+        # console host for a short-lived, noninteractive Hook invocation.
+        flags=['-ldflags=-H=windowsgui -s -w'] if os.name=='nt' else []
+        subprocess.run([compiler,'build','-trimpath',*flags,'-o',str(target),str(source)],
                        cwd=source.parent,env=env,check=True,timeout=120)
         return target
     if previous and previous.is_file():

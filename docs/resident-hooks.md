@@ -6,12 +6,16 @@ Bridge 的普通记忆提醒在已升级的服务上走原生客户端，无需�
 
 1. 在信任的 Bridge 源目录使用现有部署流程。完整安装或 `knowledge_deployment.py --apply` 在切换运行时代码之后用受管配置更新命令。后者的标准输入沿用现有 `knowledge_context` 设置对象，保留变更回执。仅升级 runtime 不会改用户的客户端设置。
 2. 存在 Go 工具链时，部署从选中的 `native-hook/main.go` 离线构建 `app/native-hook.exe`。没有工具链时保留已安装的客户端，新装且无法构建时使用原 Python 命令。构建失败会中止该次升级。原生命令带固定的旧命令参数向量，拒绝由事件指定可执行文件。客户端 Hook 信任沿用宿主管理。
-3. 若要与 Rail 合并，先让监听器使用的受信 Python 环境安装对应版本的 ContextRail wheel，再重启已有服务使其加载该版本。用 Rail 的 `client-prepare --resident-home <服务目录>` 生成新布局，随后 `client-apply --target-scope user`。用户安装回执提供受管路由，启用前应核对服务路径、工作区及原命令。仅支持用户级合并。没有通过项目目录导入 Python 模块的机制。自定义记忆命令继续走原适配器。若要保留独立记忆 Hook，在准备阶段同时指定 `--native-memory-client codex` 或 `--native-memory-client claude`。
-4. 移除先用 Rail `client-remove --target-scope user` 还原原提交命令，再用 Bridge `knowledge_deployment.py --restore <回执>` 恢复上一个运行时。重复应用保留原顺序，无法唯一辨认的受管条目会要求处理冲突。以上描述部署行为，本次只在隔离配置实测。
+3. 若要与 Rail 合并，先让监听器使用的受信 Python 环境安装对应版本的 ContextRail wheel，再重启已有服务使其加载该版本。用 Rail 的 `client-prepare --resident-home <服务目录>` 生成新布局，随后 `client-apply --target-scope user`。用户安装回执提供受管路由，启用前应核对服务路径、工作区及原命令。提交事件在用户级合并。没有通过项目目录导入 Python 模块的机制。自定义记忆命令继续走原适配器。若要保留独立记忆 Hook，在准备阶段同时指定 `--native-memory-client codex` 或 `--native-memory-client claude`。
+4. 移除先用 Rail `client-remove --target-scope user` 还原原提交命令，再用 Bridge `knowledge_deployment.py --restore <回执>` 恢复上一个运行时。重复应用保留原顺序，无法唯一辨认的受管条目会要求处理冲突。
 
 ## 取舍和时限
 
-宿主按照 [Codex Hooks](https://developers.openai.com/codex/hooks/) 与 [Claude Code Hooks](https://code.claude.com/docs/en/hooks) 的命令事件接口交换 JSON。Go 客户端使用 [net.Conn](https://pkg.go.dev/net#Conn) 限制读写时限，用 [os/exec](https://pkg.go.dev/os/exec) 的参数向量启动故障回退。Rust 的 [TcpStream](https://doc.rust-lang.org/std/net/struct.TcpStream.html) 也能设置超时。这里选择已安装的 Go 1.25.5 和标准库即可离线完成 JSON、管道、TCP 与进程控制，避免另加序列化包。没有比较两种语言的跑分。原 Python 路径保留独立运行和回滚能力。发布构建使用控制台子系统，实测 Windows 会额外创建一个 conhost。
+宿主按照 [Codex Hooks](https://developers.openai.com/codex/hooks/) 与 [Claude Code Hooks](https://code.claude.com/docs/en/hooks) 的命令事件接口交换 JSON。Go 客户端使用 [net.Conn](https://pkg.go.dev/net#Conn) 限制读写时限，用 [os/exec](https://pkg.go.dev/os/exec) 的参数向量启动故障回退。Windows 发布构建用 GUI 子系统接收宿主重定向的标准输入输出。直接调用的进程树从两个进程降至一个。Codex 自己仍会启动 PowerShell。Claude 可将受管可执行文件和参数分别放在 command 与 args，重装会保留这种形式。
+
+已由宿主固定版本的环境也可以用 knowledge_context.rail_release 指定受信发布目录，配合 rail_registry 和 native_bindings 一起升级和回退。只有服务配置可以登记路由。每个名称固定客户端、工作区、注册表和获准的绑定内容，停用或变更后不能确认原送达。项目专属 MCP 和工具事件可以保留，已合并的提交事件只在用户级注册一次。恢复时先撤回后续升级，再撤回客户端变更，最后恢复原升级回执。不能用早期数据库覆盖新增业务记录。
+
+遇到目录读取短暂占用时，只有明确返回 source_busy、尚未产生输出和回执的读取才会在原期限内重试，最多两次。目录锁外分别等待 20 和 60 毫秒，预留 120 毫秒处理时间。不会重放任务、已发送结果或确认。Windows 运行时目录切换与恢复对短暂占用最多额外等待 620 毫秒，持续占用仍保留恢复回执。
 
 - 正常请求只连接受当前用户保护的 endpoint 所指的本机回环端口。4 字节大端长度加 JSON，沿用 1 MiB 请求、8 MiB 回复上限。监听器通过已有令牌验证，拒绝带 MCP 会话的原生入口。仅有已挂接当前目录的监听器发布版本 1。
 - 旧版本、不可连接、封装前超过请求容量或服务明确拒绝派发时才可执行本地回退。输入总上限 8 MiB，原 Rail 入口仍限 1 MiB。已开始发送而结果未知时不重放。可选客户端预算 1.75 秒，具名客户端 8 秒，服务端可选查找预算 1.55 秒，宿主超时仍优先。客户端超时不等于服务端工作被瞬间取消。

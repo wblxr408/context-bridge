@@ -41,9 +41,19 @@ def prepare(owner, params):
     deadline = time.monotonic()+1.55
 
     def fetch(event):
-        response = owner.execute({'id':1,'method':'engineering/prepare_hook',
-            'params':{'payload':event,'max_chars':6000,'deadline':deadline}})
-        return response['result']['structuredContent']['result']
+        # A catalog writer can briefly block retrieval. Retry only a known
+        # pre-delivery miss, outside the catalog lock, on the original budget.
+        # Never replay an ambiguous transport, an ACK or an entire Rail event.
+        for pause in (0, .02, .06):
+            if pause:
+                if deadline - time.monotonic() < pause + .12 or owner.stopping.wait(pause):
+                    break
+            response = owner.execute({'id':1,'method':'engineering/prepare_hook',
+                'params':{'payload':event,'max_chars':6000,'deadline':deadline}})
+            result = response['result']['structuredContent']['result']
+            if result.get('deferred') != 'source_busy' or result.get('receipt') or result.get('output'):
+                break
+        return result
 
     if name:
         from contextrail.resident import dispatch, installed

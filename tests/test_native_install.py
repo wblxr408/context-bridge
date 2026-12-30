@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import sqlite3
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -74,6 +75,50 @@ class NativeInstall(DeliveryCase):
         result = subprocess.run(args, input=json.dumps(event, ensure_ascii=False).encode(),
                                 capture_output=True, env=env, timeout=10, check=True)
         return citations({"output": json.loads(result.stdout)})
+
+    @skipUnless(shutil.which("go"), "Requires local Go toolchain")
+    def test_transient_busy_does_not_lose_first_turn_or_duplicate_delivery(self):
+        rt.activate(self.home, ROOT)
+        _, selected = kd.planned({})
+        hook = selected["claude"]["hooks"]["UserPromptSubmit"][0]["hooks"][1]
+        hook["command"], *hook["args"] = shlex.split(hook["command"])
+        self.invoke("claude", hook, "busy", "SessionStart")
+        recall = MemoryRuntime.recall
+        error = sqlite3.OperationalError("source unavailable during catalog update")
+        error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+        attempts = []
+        def read(owner, *args, **kwargs):
+            attempts.append(1)
+            if len(attempts) == 1:
+                raise error
+            return recall(owner, *args, **kwargs)
+        with patch.object(MemoryRuntime, "recall", read):
+            self.assertEqual(self.invoke("claude", hook, "busy"), ["main/rule"])
+            self.assertEqual(self.invoke("claude", hook, "busy"), [])
+        with patch.object(MemoryRuntime, "recall", side_effect=error) as unavailable:
+            self.assertEqual(self.invoke("claude", hook, "unavailable"), [])
+            self.assertLessEqual(unavailable.call_count, 3)
+        self.assertEqual(self.invoke("claude", hook, "unavailable"), ["main/rule"])
+
+    @skipUnless(shutil.which("go") and os.name == "nt", "Requires Windows process accounting and local Go")
+    def test_windows_single_process_delivery_and_powershell_stdio(self):
+        from test_windows_hook_processes import WindowsHookProcesses
+        rt.activate(self.home, ROOT)
+        _, selected = kd.planned({})
+        for client in ("codex", "claude"):
+            managed = selected[client]["hooks"]["UserPromptSubmit"][0]["hooks"][1]
+            with self.subTest(client=client, route="stdin"):
+                if client == "claude":
+                    managed["command"], *managed["args"] = shlex.split(managed["command"])
+                self.assertEqual(self.invoke(client, managed, "stdio-" + client), ["main/rule"])
+            with self.subTest(client=client, route="process budget"):
+                argv = ([managed["command"], *managed["args"]] if client == "claude"
+                        else shlex.split(managed["command"]))
+                data = json.dumps(dict(hook_event_name="UserPromptSubmit", session_id="budget-" + client,
+                                       cwd=SCOPE, prompt="修改 invoice.py 有哪些兼容性要求？")).encode()
+                output, cost = WindowsHookProcesses().measure(argv, data)
+                self.assertEqual(citations({"output": output}), ["main/rule"])
+                self.assertEqual(cost["processes"], 1, cost)
 
     @skipUnless(shutil.which("go"), "Requires local Go toolchain")
     def test_dual_client_upgrade_and_undo(self):
