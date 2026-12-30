@@ -33,9 +33,8 @@ SCHEMA += CAPTURE_SCHEMA
 SCHEMA += TIMELINE_SCHEMA
 
 
-def begin_hook_window(home, client, payload):
+def window_record(client, payload):
     """Remember only a trusted main-session boundary, never prompt or transcript content."""
-    from contextlib import closing
     from uuid import uuid4
     session, cwd = payload.get("session_id"), payload.get("cwd")
     source = payload.get("source")
@@ -46,10 +45,22 @@ def begin_hook_window(home, client, payload):
             or payload.get("agent_id") not in (None,session)
             or (transcript is not None and not isinstance(transcript,str))):
         return
+    return (client,workspace_key(cwd),session,workspace_key(transcript),uuid4().hex,time.time(),source)
+
+
+def begin_hook_window(home, client, payload):
+    from contextlib import closing
+    record=window_record(client,payload)
+    if not record:return
     uri=(Path(home)/"state.sqlite").absolute().as_uri()+"?mode=rw"
-    now=time.time()
     with closing(sqlite3.connect(uri,uri=True,timeout=.65)) as db,db:
         db.execute("BEGIN IMMEDIATE")
+        save_hook_windows(db,[record])
+
+
+def save_hook_windows(db,records):
+    """Publish lifecycle events inside the writer's existing transaction."""
+    if records:
         schema="""CREATE TABLE IF NOT EXISTS memory_hook_windows(
             client TEXT, workspace TEXT, session TEXT, transcript TEXT, generation TEXT, opened REAL,
             PRIMARY KEY(client,workspace,session,transcript))"""
@@ -63,24 +74,27 @@ def begin_hook_window(home, client, payload):
             db.execute("DROP TABLE memory_hook_windows_v1")
         elif not columns:
             db.execute(schema)
-        db.execute("DELETE FROM memory_hook_windows WHERE opened<?",(now-30*86400,))
-        db.execute("""INSERT INTO memory_hook_windows VALUES(?,?,?,?,?,?)
+        db.execute("DELETE FROM memory_hook_windows WHERE opened<?",(time.time()-30*86400,))
+        db.executemany("""INSERT INTO memory_hook_windows VALUES(?,?,?,?,?,?)
             ON CONFLICT(client,workspace,session,transcript) DO UPDATE SET
             generation=excluded.generation,opened=excluded.opened
-            WHERE ? IN ('compact','clear','fork')""",
-            (client,workspace_key(cwd),session,workspace_key(transcript),uuid4().hex,now,source))
+            WHERE ? IN ('compact','clear','fork') AND opened<=excluded.opened""",records)
 
 
-def _live_window(db, client, cwd, session, transcript_path, workspace):
+def _live_window(db, client, cwd, session, transcript_path, workspace, pending=None):
     if transcript_path is not None and not isinstance(transcript_path,str):
         return None
+    key=(client,workspace_key(cwd),session,workspace_key(transcript_path))
     try:
         row=db.execute("""SELECT generation,opened FROM memory_hook_windows WHERE
             client=? AND workspace=? AND session=? AND transcript=? AND opened>=?""",
-            (client,workspace_key(cwd),session,workspace_key(transcript_path),time.time()-30*86400)).fetchone()
+            (*key,time.time()-30*86400)).fetchone()
     except sqlite3.OperationalError as exc:
         if "no such table:" not in str(exc):raise
-        return None
+        row=None
+    staged=pending.get(key) if pending else None
+    if staged and (not row or (staged[-1] in ('compact','clear','fork') and staged[5]>=row[1])):
+        row=staged[4:6]
     if not row:return None
     generation=["native_window",row[0]]
     if not transcript_path:
@@ -111,13 +125,13 @@ def codex_hook_generation(db, cwd, session, transcript_path=None):
     return hook_generation(db,'codex',cwd,session,transcript_path)
 
 
-def hook_generation(db, client, cwd, session, transcript_path=None):
+def hook_generation(db, client, cwd, session, transcript_path=None, *, pending=None):
     """Only native lifecycle events or a caught-up scoped stream can confirm a window."""
     from listener import Store
     from stream_cursor import identity
 
     workspace=Store.event_workspace(cwd)
-    live=_live_window(db,client,cwd,session,transcript_path,workspace)
+    live=_live_window(db,client,cwd,session,transcript_path,workspace,pending)
     if live is not None:
         return live
     try:

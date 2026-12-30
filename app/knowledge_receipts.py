@@ -19,6 +19,7 @@ def busy(exc):
 class Receipts:
     def __init__(self,db):
         self.db=db
+        self.windows={}
         db.execute("PRAGMA temp_store=MEMORY")
         db.execute("PRAGMA busy_timeout=40")
         # Mirror the installed schema, including columns added by earlier upgrades.
@@ -39,6 +40,18 @@ class Receipts:
             DELETE FROM memory_hook_spans WHERE receipt=old.receipt;
         END;
         """)
+
+    def begin_window(self,client,payload):
+        from native_event_stream import window_record
+        record=window_record(client,payload)
+        if not record:return
+        key=record[:4]
+        if key not in self.windows and len(self.windows)>=96:
+            if not self.flush():
+                return
+        if key not in self.windows or record[-1] in ('compact','clear','fork'):
+            self.windows[key]=record
+        self.flush()
 
     def load(self,lane):
         """Reads and TEMP writes never need the main WAL writer."""
@@ -77,12 +90,15 @@ class Receipts:
     def flush(self,wait_ms=0):
         """Opportunistic, atomic publication. A busy writer leaves the batch intact."""
         db=self.db
-        if not db.execute("SELECT 1 FROM pending_receipts LIMIT 1").fetchone():
+        if not self.windows and not db.execute("SELECT 1 FROM pending_receipts LIMIT 1").fetchone():
             return True
         db.execute(f"PRAGMA busy_timeout={int(wait_ms)}")
         try:
             with db:
                 db.execute("BEGIN IMMEDIATE")
+                if self.windows:
+                    from native_event_stream import save_hook_windows
+                    save_hook_windows(db,self.windows.values())
                 rows=db.execute("""SELECT d.receipt,d.identity,d.phase,d.lane FROM pending_receipts p
                     JOIN temp.memory_hook_deliveries d USING(receipt) ORDER BY p.rowid""").fetchall()
                 for receipt,identity,phase,lane in rows:
@@ -113,6 +129,7 @@ class Receipts:
                     if old:
                         db.executemany("DELETE FROM main.memory_hook_spans WHERE receipt=?",old)
                         db.executemany("DELETE FROM main.memory_hook_deliveries WHERE receipt=?",old)
+            self.windows.clear()
             return True
         except sqlite3.OperationalError as exc:
             if not busy(exc):

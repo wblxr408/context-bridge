@@ -59,7 +59,7 @@ class NativeInstall(DeliveryCase):
             self.before[kind] = initial
             rt.atomic_json(path, initial)
 
-    def invoke(self, kind, hook, sid, event_name="UserPromptSubmit", *, legacy=False):
+    def invoke(self, kind, hook, sid, event_name="UserPromptSubmit", *, legacy=False, source="startup"):
         args = [hook["command"], *hook["args"]] if "args" in hook else shlex.split(hook["command"])
         if legacy:
             args.extend(["--home", str(self.home)])
@@ -68,13 +68,36 @@ class NativeInstall(DeliveryCase):
             args = ["powershell.exe", "-NonInteractive", "-NoProfile", "-Command", hook["commandWindows"] + suffix]
         event = {"hook_event_name": event_name, "session_id": sid, "cwd": SCOPE}
         if event_name == "SessionStart":
-            event["source"] = "startup"
+            event["source"] = source
         else:
             event["prompt"] = "修改 invoice.py 有哪些兼容性要求？"
         env = dict(os.environ, USERPROFILE=str(self.user), HOME=str(self.user))
         result = subprocess.run(args, input=json.dumps(event, ensure_ascii=False).encode(),
                                 capture_output=True, env=env, timeout=10, check=True)
         return citations({"output": json.loads(result.stdout)})
+
+    @skipUnless(shutil.which("go"), "Requires local Go toolchain")
+    def test_busy_session_start_deduplicates_and_resets_during_capture(self):
+        rt.activate(self.home, ROOT)
+        _, selected = kd.planned({})
+        managed = selected["claude"]["hooks"]["UserPromptSubmit"][0]["hooks"][1]
+        managed["command"], *managed["args"] = shlex.split(managed["command"])
+        for source in ('startup', 'compact'):
+            with self.runtime.db:
+                self.runtime.db.execute("BEGIN IMMEDIATE")
+                self.invoke("claude", managed, "busy-open", "SessionStart", source=source)
+            self.assertEqual(self.invoke("claude", managed, "busy-open"), ["main/rule"])
+            self.assertEqual(self.invoke("claude", managed, "busy-open"), [])
+        self.assertEqual(self.invoke("claude", managed, "busy-open"), [])
+        self.invoke("claude", managed, "busy-open", "SessionStart", source="resume")
+        self.assertEqual(self.invoke("claude", managed, "busy-open"), [])
+        # A longer write can still be active at the time of delivery.
+        with self.runtime.db:
+            self.runtime.db.execute("BEGIN IMMEDIATE")
+            self.invoke("claude", managed, "during", "SessionStart")
+            self.assertEqual(self.invoke("claude", managed, "during"), ["main/rule"])
+            self.assertEqual(self.invoke("claude", managed, "during"), [])
+        self.assertEqual(self.invoke("claude", managed, "during"), [])
 
     @skipUnless(shutil.which("go"), "Requires local Go toolchain")
     def test_transient_busy_does_not_lose_first_turn_or_duplicate_delivery(self):

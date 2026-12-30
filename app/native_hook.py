@@ -89,7 +89,15 @@ def prepare(owner, params):
     if event == 'SessionStart':
         from native_event_stream import begin_hook_window
         try:
-            begin_hook_window(owner.home,client,payload)
+            reader=owner.hook_catalog
+            if reader and reader.lock.acquire(timeout=.65):
+                try:
+                    if not owner.stopping.is_set():
+                        reader._receipt_buffer.begin_window(client,payload)
+                finally:
+                    reader.lock.release()
+            else:
+                begin_hook_window(owner.home,client,payload)
         except (OSError,sqlite3.Error):
             pass
         return {},None

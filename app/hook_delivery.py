@@ -282,7 +282,8 @@ def _prepare(memory, payload, max_chars, max_bytes, *, deadline, mode):
     if client in ('codex','claude'):
         from native_event_stream import hook_generation
         with _transaction(memory):
-            confirmed=hook_generation(memory.db,client,cwd,session,payload.get('transcript_path'))
+            confirmed=hook_generation(memory.db,client,cwd,session,payload.get('transcript_path'),
+                                      pending=getattr(getattr(memory,'_receipt_buffer',None),'windows',None))
         # Without a native window or caught-up stream, never consult an older
         # flush. Missing a needed memory is worse than retrying its delivery.
         generation=[client,confirmed] if confirmed is not None else ['unconfirmed',uuid4().hex]
