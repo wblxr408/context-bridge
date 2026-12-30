@@ -66,6 +66,20 @@ class ConclusionRecall(unittest.TestCase):
         save('b','导出课件时，检查备注和音频。')
         self.assertEqual(len(self.excerpts('课件')),3)
 
+    def test_revision_language_is_withheld_after_long_english_or_mixed_prose(self):
+        for narration in ('Originally spelled ORBIT on Friday.', 'Previously referred to ORBIT on Tuesday.',
+                          'The USER explicitly corrected ORBIT on Friday.', 'In the previous conversation ORBIT was used.',
+                          '用户在本次会话里明确提到 ORBIT，用户更正为 Delta。',
+                          '前言。The uſer clarified ORBIT on Friday.'):
+            with self.subTest(narration=narration):
+                body = ('Reviewed source. ' * 200) + narration
+                self.reviewed([body], whole=True)
+                self.assertEqual(self.excerpts('ORBIT'), [])
+                self.assertEqual(self.excerpts('ORBIT', history=True), [body])
+        rule = 'Correct the ORBIT invoice only in the approved workspace.'
+        self.reviewed([rule], whole=True)
+        self.assertEqual(self.excerpts('ORBIT'), [rule])
+
     def test_previous_alias_and_source_are_available_only_to_history(self):
         fact = '参考企业为 NorthstarAI、Cedar。'
         self.reviewed([fact, '- [correction] 用户将原名单中的 ShuttleName 明确澄清为 NorthstarAI。',

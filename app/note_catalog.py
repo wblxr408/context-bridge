@@ -499,14 +499,24 @@ class NoteCatalog:
         state = self.db.execute('SELECT * FROM memory_catalog_state').fetchone()
         due = state['next_change'] and state['next_change'] <= now.isoformat()
         if due or state['time_dirty']:
-            # Serialize with cross-process reviews/source events before settling the
-            # next temporal boundary; do not overwrite their dirty marker from a stale read.
+            # Calculate against a single WAL read snapshot before taking the
+            # writer slot. Reviews, source events and expiry settlements update
+            # this same row, so a superseded calculation cannot clear their mark.
+            prepared = None
+            if not self.db.in_transaction:
+                with self.transaction(deferred=True):
+                    snapshot = self.db.execute('SELECT * FROM memory_catalog_state').fetchone()
+                    if snapshot['time_dirty'] or (snapshot['next_change'] and snapshot['next_change'] <= now.isoformat()):
+                        prepared = tuple(snapshot), self._next_change(now, check=check)
             with self.transaction():
                 state = self.db.execute('SELECT * FROM memory_catalog_state').fetchone()
                 due = state['next_change'] and state['next_change'] <= now.isoformat()
-                if due:
-                    self.db.execute('UPDATE memory_catalog_state SET revision=revision+1,time_dirty=1')
                 if due or state['time_dirty']:
-                    self.db.execute('UPDATE memory_catalog_state SET next_change=?,time_dirty=0', (self._next_change(now, check=check),))
+                    # A concurrent catalog edit or an existing transaction
+                    # retains the original serialized settlement guarantee.
+                    boundary = (prepared[1] if prepared and tuple(state) == prepared[0]
+                                else self._next_change(now, check=check))
+                    self.db.execute('UPDATE memory_catalog_state SET revision=revision+?,next_change=?,time_dirty=0',
+                                    (int(bool(due)), boundary))
             state = self.db.execute('SELECT * FROM memory_catalog_state').fetchone()
         return state['namespace'] + ':' + str(state['revision'])

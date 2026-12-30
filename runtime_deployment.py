@@ -129,7 +129,7 @@ def _source_info(root, rail):
                                   text=True,check=True,timeout=10).stdout.strip()
         if Path(git('rev-parse','--show-toplevel')).resolve()==root:
             info.update(revision=git('rev-parse','HEAD'),
-                        dirty=bool(git('status','--porcelain','--','app','native-hook/main.go','native-hook/mcp.go','requirements.txt','basic-memory-mcp-bridge.py',
+                        dirty=bool(git('status','--porcelain','--','app','native-hook/main.go','native-hook/mcp.go','native-hook/stdio.go','requirements.txt','basic-memory-mcp-bridge.py',
                                        'context-bridge/scripts/requirements.py','context-bridge/scripts/retention.py')))
     except (OSError,subprocess.SubprocessError):
         pass  # An unpacked distribution need not be a Git checkout.

@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -76,6 +77,90 @@ class ResidentCatalog(unittest.TestCase):
         self.assertEqual(current['results'], [])
         self.assertNotEqual(current['catalog_revision'], revision)
         self.assertEqual(self.broker.stats()['starts'], 0)
+
+    def test_first_read_can_use_a_prepared_workspace_while_other_readers_are_busy(self):
+        # Use the real startup path. The workbench knows a workspace path,
+        # while the approved note belongs to its mapped project identity.
+        self.broker.close()
+        self.catalog.knowledge_config = {'workbenches': [{'projects': {'D:/rail': 'rail'}}]}
+        with self.catalog.db:
+            self.catalog.db.execute('INSERT INTO admission_scope_aliases VALUES(?,?,?)',
+                                    ('d:/rail', 'project:rail', 'verified local project'))
+        self.catalog.catalog._index_pending()  # Same startup ordering as listener.Service.run.
+        self.broker = ResourceBroker(self.home, self.config,
+                                     worker_env={'ENGINEERING_MEMORY_CATALOG_EVENTS':'1'})
+        self.addCleanup(self.broker.close)
+        self.broker.attach_context(self.catalog)
+        self.broker.start()
+
+        # A second pass over every historical proof can exceed the consumer's
+        # deadline even though the current workspace projection is already ready.
+        import admission
+        attach = admission.attach
+        release = threading.Event()
+        def slow_proofs(*args, **kwargs):
+            release.wait(5)
+            return attach(*args, **kwargs)
+        with self.broker.hook_catalog.lock, self.broker._alternate_reader.lock, \
+                patch('admission.attach', side_effect=slow_proofs):
+            try:
+                first = result_value(rpc(self.home, self.query, timeout=1.5))
+            finally:
+                release.set()
+        self.assertEqual([r['permalink'] for r in first['results']], ['main/invoice'])
+        self.assertIn('scoped transaction key', first['results'][0]['excerpt'])
+        self.assertNotIn('reserved', json.dumps(first))
+        self.assertEqual(self.broker.stats()['starts'], 0)
+
+        # Neither alias reassignment nor withdrawal may reuse any prior view.
+        with self.catalog.db:
+            self.catalog.db.execute('UPDATE admission_scope_aliases SET identity=?', ('D:/elsewhere',))
+        # Read the originally resolved identity, which no longer owns the note.
+        self.query['params']['kwargs']['scope'] = 'project:rail'
+        remapped = result_value(rpc(self.home, self.query))
+        self.assertEqual(remapped['results'], [])
+        self.assertNotEqual(remapped['catalog_revision'], first['catalog_revision'])
+        self.query['params']['kwargs']['scope'] = 'D:/rail'
+        self.path.unlink()
+        self.catalog.catalog_notify(self.path)
+        current = result_value(rpc(self.home, self.query))
+        self.assertEqual([r['permalink'] for r in current['results']], ['main/private'])
+        self.assertNotIn('scoped transaction key', json.dumps(current))
+
+    def test_rail_foreground_read_yields_the_maintenance_slot_until_delivery(self):
+        import admission
+        attach = admission.attach
+        seen = []
+        def observe(*args, **kwargs):
+            seen.append(self.broker.context_idle.is_set())
+            return attach(*args, **kwargs)
+        with patch('admission.attach', side_effect=observe):
+            response = result_value(rpc(self.home, self.query))
+        self.assertEqual([r['permalink'] for r in response['results']], ['main/invoice'])
+        self.assertTrue(seen)
+        self.assertFalse(any(seen), 'Maintenance may start during a foreground catalog read')
+        self.assertTrue(self.broker.context_idle.is_set())
+
+    def test_review_withdrawal_and_unannounced_replacement_invalidate_prepared_sources(self):
+        from admission import review
+        from memory_runtime import parse_note
+        reader = self.broker.hook_catalog
+        prepared = reader.recall('ORBIT', scope='D:/rail', mode='text', include_revision=True)
+        self.assertEqual([r['permalink'] for r in prepared['results']], ['main/invoice'])
+        review(self.catalog.db, parse_note(self.path, self.vault), 'rejected', 'D:/rail',
+               'The previous approval was withdrawn', ['withdrawn by reviewer'])
+        denied = result_value(rpc(self.home, self.query))
+        self.assertEqual(denied['results'], [])
+        self.assertNotEqual(denied['catalog_revision'], prepared['catalog_revision'])
+        admit_note(self.catalog, self.path)
+        restored = reader.recall('ORBIT', scope='D:/rail', mode='text', include_revision=True)
+        self.assertEqual([r['permalink'] for r in restored['results']], ['main/invoice'])
+        self.path.write_text(self.path.read_text(encoding='utf8').replace('transaction key', 'new draft'),
+                             encoding='utf8')
+        stale = result_value(rpc(self.home, self.query))
+        self.assertEqual(stale['results'], [])
+        self.assertNotIn('new draft', json.dumps(stale))
+        self.assertNotIn('transaction key', json.dumps(stale))
 
     def test_text_projection_and_revision_match_the_full_worker(self):
         result = result_value(rpc(self.home, self.query))

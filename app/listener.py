@@ -519,6 +519,10 @@ class Service:
         self.home=Path(home)
         config['service_home']=str(self.home)
         self.config=config; self.store=Store(home)
+        if config.get('resource_manager',{}).get('enabled'):
+            # Transcript ingestion shares the WAL, never the foreground
+            # reader's page cache. A history scan must not pin 16 MiB here.
+            self.store.db.execute('PRAGMA cache_size=-4096')
         self.lock=threading.Lock(); self.events=set(); self.moves=[]; self.wake=threading.Event()
         self.stop=threading.Event(); self.observer=None
         self.memory = runtime_from_config(config, home)
@@ -536,6 +540,31 @@ class Service:
         self._governance_cancel = threading.Event()
         self._governance_due = False
         self.store.stream_progress=self._stream_progress
+
+    def _release_idle_memory(self):
+        """Release bulk scan pages after publication, keeping the online readers hot."""
+        def release(db):
+            if db.in_transaction:
+                return
+            try:
+                db.execute('PRAGMA shrink_memory')
+            except sqlite3.OperationalError as exc:
+                logging.debug('Page reclamation deferred: %s', exc)
+
+        release(self.store.db)
+        owner = self.catalog
+        if owner is None or owner is self.memory or not owner.lock.acquire(blocking=False):
+            return
+        try:
+            if not owner.db.in_transaction:
+                # Only this maintenance runtime owns the full-vault scan.
+                # The attached broker readers have independent LRU caches.
+                release(owner.db)
+                if owner.catalog.cache_bytes > 2 * 1024 * 1024:
+                    owner.catalog.cache.clear()
+                    owner.catalog.cache_bytes = 0
+        finally:
+            owner.lock.release()
 
     def _foreground_busy(self, broker=None):
         if broker is not None and (getattr(broker, 'active_method', None) or getattr(broker, 'foreground_waiters', 0)):
@@ -595,6 +624,20 @@ class Service:
             if self._foreground_busy(broker):
                 raise _IdleDeferred('busy_foreground')
 
+        interrupted = None
+
+        def interrupt_sql():
+            nonlocal interrupted
+            if interrupted:
+                return False  # Let SQLite complete any rollback.
+            if self._foreground_busy(broker):
+                interrupted = 'busy_foreground'
+            elif self.stop.is_set():
+                interrupted = 'stop_requested'
+            elif time.monotonic() >= deadline:
+                interrupted = 'budget_exceeded'
+            return interrupted is not None
+
         if not force:
             if started < self._idle_retry_at:
                 return skip('backoff')
@@ -612,7 +655,7 @@ class Service:
                 db.row_factory = sqlite3.Row
                 # SQLite's busy timeout covers locks, the progress callback covers
                 # long statements such as FTS optimize and large queue scans.
-                db.set_progress_handler(lambda: time.monotonic() >= deadline, 500)
+                db.set_progress_handler(interrupt_sql, 500)
                 if not force and not self._queue_is_idle(db):
                     return skip('queue_not_idle')
                 if not owner.lock.acquire(blocking=False):
@@ -658,6 +701,8 @@ class Service:
             return skip(str(exc))
         except sqlite3.OperationalError as exc:
             code = getattr(exc, 'sqlite_errorcode', 0) & 255
+            if interrupted and code == sqlite3.SQLITE_INTERRUPT:
+                return skip(interrupted)
             if code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
                 return skip('db_contended')
             if code == sqlite3.SQLITE_INTERRUPT or time.monotonic() >= deadline:
@@ -1071,6 +1116,7 @@ class Service:
                 self.store.db.execute("UPDATE jobs SET state='retry' WHERE state='processing'")
             if self._stop_requested():return
             self.discover()  # Covers the small baseline-to-watcher gap.
+            if broker:self._release_idle_memory()
             # Discover pages ordinary move aliases. Restore pending tails even
             # if their alias falls outside the first reconciliation pages.
             for path,kind in self.store.db.execute("""SELECT a.read_path,a.client FROM stream_aliases a
@@ -1079,6 +1125,11 @@ class Service:
                 self._stream_progress(path,kind,True,True)
             next_scan=time.monotonic()
             next_topics=next_scan+2
+
+            def check_topic_work():
+                if self.stop.is_set() or self._foreground_busy(broker):
+                    raise _IdleDeferred('topic maintenance preempted')
+
             logging.info('Listener started')
             self.wake.set()
             last_status_at=float('-inf')
@@ -1154,6 +1205,7 @@ class Service:
                             if result['purged'] or result['blocked']:logging.info('Checkpoint maintenance: %s',result)
                         except Exception:
                             logging.exception('Checkpoint maintenance deferred; originals retained')
+                    if broker:self._release_idle_memory()
                 if self._stop_requested():break
                 if self._pending_streams:did_work=True
                 self._continue_stream()
@@ -1161,17 +1213,22 @@ class Service:
                 if self.config.get('memory_models',True) and time.monotonic()>=next_topics:
                     try:
                         with self.catalog.lock:
-                            self.catalog.catalog._index_pending()
+                            # Share the page-level rollback contract with idle
+                            # indexing. A new hook may arrive midway through a page.
+                            self.catalog.catalog._index_pending(check=check_topic_work)
                             model=self.config.get("memory_embedding_model")
                             pending=self.catalog.db.execute('''SELECT 1 FROM memory_topic_queue
                                 UNION ALL SELECT 1 FROM memory_topic_dirty
                                 UNION ALL SELECT 1 WHERE ? IS NOT NULL AND NOT EXISTS
                                 (SELECT 1 FROM memory_topic_model WHERE model=?) LIMIT 1''',
                                 (model,model)).fetchone()
-                        if pending and (not broker or not (broker.active_method or broker.foreground_waiters)):
+                        if pending:
+                            check_topic_work()
                             self.memory.refresh_topics(12)
                             did_work=True
                         next_topics=time.monotonic()+(2 if pending else 15)
+                    except _IdleDeferred:
+                        next_topics=time.monotonic()+.5
                     except Exception:
                         next_topics=time.monotonic()+60
                         logging.exception('Deferred topic maintenance; original sources retained')

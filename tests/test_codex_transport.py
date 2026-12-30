@@ -17,6 +17,10 @@ from resource_client import send, receive, MAX_RESPONSE, MAX_REQUEST
 
 
 class SharedTransport(unittest.TestCase):
+    def launch(self, binding, fallback):
+        return [sys.executable, '-u', str(ROOT/'basic-memory-mcp-bridge.py'),
+                '--bind-project-cwd','--codex-hook-binding', binding, '--', *fallback]
+
     def setUp(self):
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.seen, self.confirmed = [], []
@@ -76,9 +80,7 @@ class SharedTransport(unittest.TestCase):
         (self.home/'resource-endpoint.json').write_text(json.dumps(dict(
             token='fixture',port=server.server_address[1],native_hook_version=1)))
         self.proc = self.enterContext(subprocess.Popen(
-            [sys.executable, '-u', str(ROOT/'basic-memory-mcp-bridge.py'),
-             '--bind-project-cwd', '--codex-hook-binding', 'rail-'+'a'*32, '--',
-             sys.executable,'-c','print(\'{"fallback":true}\')'],
+            self.launch('rail-'+'a'*32, [sys.executable,'-c','print(\'{"fallback":true}\')']),
             cwd=self.home,env=dict(os.environ,ENGINEERING_MEMORY_HOME=str(self.home),PYTHONPATH=str(ROOT/'app'),
                                    BRIDGE_SESSION_SCOPE='',BRIDGE_BIND_PWD='0'),
             stdin=subprocess.PIPE, stdout=subprocess.PIPE,stderr=subprocess.PIPE))

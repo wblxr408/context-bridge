@@ -16,9 +16,37 @@ import subprocess
 import sys
 import threading
 import time
+import weakref
 from resource_client import receive,send,MAX_REQUEST,MAX_RESPONSE
 from resource_limits import JobBudget,numeric_environment,resume_process
 from deferred_writes import WriteQueue,WRITE_NAMES,STATUS_TOOL,encoded,result_value,prepare,equivalent
+
+
+class _PreparedEntry(list):
+    """Weak-referenceable (rows, size, statistics) entry owned by a reader LRU."""
+
+
+class _PreparedViews:
+    """Reuse committed projections only within one attached catalog.
+
+    The index owns no rows. Evicting the last reader entry releases its data.
+    A borrower gets independent containers without waiting on a Hook lock.
+    """
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.entries = weakref.WeakValueDictionary()
+
+    def borrow(self, key):
+        with self.lock:
+            entry = self.entries.get(key)
+        return copy.deepcopy(entry) if entry is not None else None
+
+    def publish(self, key, entry):
+        prepared = _PreparedEntry(entry)
+        with self.lock:
+            self.entries[key] = prepared
+        return prepared
+
 
 class ResourceBroker:
     def __init__(self,home,config,worker_env=None,worker_command=None):
@@ -62,6 +90,7 @@ class ResourceBroker:
         """Share the committed catalog, not the watcher's long reconciliation lock."""
         if not owner._catalog_ready or not owner._catalog_events:
             raise ValueError("Context reader requires a reconciled event owner")
+        self._prepared_views = _PreparedViews()
         primary=self._open_reader(owner)
         try:
             alternate=self._open_reader(owner,alternate=True)
@@ -119,6 +148,13 @@ class ResourceBroker:
         if (not cfg.get('vault') or canonical_path(cfg['vault'])!=owner.vault
                 or owner.state!=(self.home/'state.sqlite').absolute()):
             return None
+        self._begin_read()
+        try:
+            return self._rail_reply(message, deadline, owner, cfg, name, args, options)
+        finally:
+            self._end_read()
+
+    def _rail_reply(self,message,deadline,owner,cfg,name,args,options):
         if not self._rail_reader:
             from memory_runtime import MemoryRuntime,LocalModels
             from types import SimpleNamespace
@@ -132,6 +168,7 @@ class ResourceBroker:
                     reranker_name=cfg.get('memory_reranker_model',defaults.reranker_name))
             reader=MemoryRuntime(owner.vault,owner.state,use_models=False,model_backend=metadata,catalog_events=True)
             reader._catalog_ready=True
+            reader._prepared_views=self._prepared_views
             reader.knowledge_config=owner.knowledge_config
             reader.catalog.cache_limit=2*1024*1024
             reader.selected_cache_limit=1024*1024
@@ -150,6 +187,7 @@ class ResourceBroker:
     def _open_reader(self,owner,*,alternate=False):
         from memory_runtime import MemoryRuntime
         reader=MemoryRuntime(owner.vault,owner.state,use_models=False,catalog_events=True)
+        reader._prepared_views=self._prepared_views
         reader.catalog.cache_limit=(2 if alternate else 4)*1024*1024
         reader.selected_cache_limit=(1 if alternate else 2)*1024*1024
         reader.knowledge_config=getattr(owner,"knowledge_config",{})
@@ -167,6 +205,17 @@ class ResourceBroker:
         from knowledge_receipts import Receipts
         reader._receipt_buffer=Receipts(reader.db)
         return reader
+
+    def _begin_read(self):
+        with self._routing_lock:
+            self._reading += 1
+            self.context_idle.clear()
+
+    def _end_read(self):
+        with self._routing_lock:
+            self._reading -= 1
+            if not self._reading:
+                self.context_idle.set()
 
     def context_reader(self,payload):
         """Pin each session to a single receipt buffer for the owner's lifetime.
@@ -449,9 +498,7 @@ class ResourceBroker:
                 started=time.monotonic()
                 if catalog.lock.acquire(timeout=max(0, budget_end-time.monotonic())):
                     try:
-                        with self._routing_lock:
-                            self._reading+=1
-                            self.context_idle.clear()
+                        self._begin_read()
                         if self.stopping.is_set():raise RuntimeError("Memory listener is stopping")
                         params=message['params']
                         result=prepare(catalog,params['payload'],params['max_chars'],
@@ -461,10 +508,7 @@ class ResourceBroker:
                             prefix=SECONDARY if catalog is self._alternate_reader else PREFIX
                             result["receipt"]=prefix+result["receipt"]
                     finally:
-                        with self._routing_lock:
-                            self._reading-=1
-                            if not self._reading:
-                                self.context_idle.set()
+                        self._end_read()
                         catalog.lock.release()
                 elapsed=time.monotonic()-started
                 if elapsed>.7 or result.get("deferred"):

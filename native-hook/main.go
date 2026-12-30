@@ -1,5 +1,5 @@
 // Command native-hook forwards one host event to an already running listener.
-// Build with go build -trimpath -o <destination> ./native-hook/main.go ./native-hook/mcp.go
+// Build via deployment.build_native_hook, including both stdio modes.
 package main
 
 import (
@@ -35,6 +35,7 @@ type endpoint struct {
 	Port    int
 	Token   string
 	Version int `json:"native_hook_version"`
+	Channel int `json:"native_channel_version"`
 }
 
 type reply struct {
@@ -48,9 +49,11 @@ func main() {
 	var opt options
 	var relay bool
 	var memoryPython string
+	var bridge string
 	flags := flag.NewFlagSet("native-hook", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	flags.BoolVar(&relay, "mcp", false, "host-owned stdio hook relay")
+	flags.StringVar(&bridge, "codex-stdio", "", "shared Codex stdio with fixed Python compatibility entry")
 	flags.StringVar(&memoryPython, "memory-python", "", "installed memory fallback interpreter")
 	flags.StringVar(&opt.home, "home", "", "listener home")
 	flags.StringVar(&opt.client, "client", "", "codex or claude")
@@ -66,6 +69,12 @@ func main() {
 		os.Exit(2)
 	}
 
+	if bridge != "" {
+		if relay || opt.client != "codex" || opt.railOnly || !filepath.IsAbs(bridge) || !filepath.IsAbs(memoryPython) || len(opt.fallback) == 0 || !validBinding(opt.binding) {
+			os.Exit(2)
+		}
+		os.Exit(opt.shared(bridge, memoryPython))
+	}
 	if relay {
 		if opt.binding == "" || opt.railOnly || (memoryPython != "" && !filepath.IsAbs(memoryPython)) {
 			os.Exit(2)
@@ -152,19 +161,27 @@ func (opt options) legacy(ctx context.Context, data []byte) int {
 	return 0
 }
 
-func (opt options) connect(ctx context.Context, data []byte) (net.Conn, []byte) {
-	if len(data) > maxRequest {
-		return nil, nil
-	}
+func (opt options) owner() (endpoint, bool) {
 	f, err := os.Open(filepath.Join(opt.home, "resource-endpoint.json"))
 	if err != nil {
-		return nil, nil
+		return endpoint{}, false
 	}
 	defer f.Close()
 	content, err := io.ReadAll(io.LimitReader(f, 16385))
 	var ep endpoint
 	if err != nil || len(content) > 16384 || json.Unmarshal(content, &ep) != nil ||
-		ep.Version != 1 || ep.Port < 1 || ep.Port > 65535 || ep.Token == "" {
+		ep.Port < 1 || ep.Port > 65535 || ep.Token == "" {
+		return endpoint{}, false
+	}
+	return ep, true
+}
+
+func (opt options) connect(ctx context.Context, data []byte) (net.Conn, []byte) {
+	if len(data) > maxRequest {
+		return nil, nil
+	}
+	ep, ok := opt.owner()
+	if !ok || ep.Version != 1 {
 		return nil, nil
 	}
 
@@ -178,7 +195,7 @@ func (opt options) connect(ctx context.Context, data []byte) (net.Conn, []byte) 
 	}
 	encoder := json.NewEncoder(&request)
 	encoder.SetEscapeHTML(false)
-	err = encoder.Encode(map[string]any{
+	err := encoder.Encode(map[string]any{
 		"token":   ep.Token,
 		"message": map[string]any{"method": "engineering/native_hook", "params": params},
 	})

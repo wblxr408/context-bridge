@@ -4,21 +4,26 @@ import re
 
 # Do not treat "correct the invoice", "unless explicitly authorized", dates,
 # real exceptions or a [correction] tag alone as narration.
-_REVISION = re.compile(
-    r'(?:用户|我|你)?(?:原先|最初|之前|此前|先前|刚才|一开始|早先)(?:曾经?|把.{0,24})?'
+_EN_REVISION = (r'\b(?:originally (?:wrote|called|said|spelled)|previously (?:called|misspelled|referred to)'
+                r'|(?:the )?user (?:later |explicitly )?(?:clarified|corrected|misspelled))\b')
+_EN_CHAT = r'\b(?:in (?:the )?(?:current|previous|this) (?:chat|conversation)|user originally)\b'
+_EN_NARRATIVE = re.compile(_EN_REVISION + '|' + _EN_CHAT, re.I)
+# All callers test existence with search(). Start the first alternative at
+# its mandatory time marker so the scanner can skip irrelevant characters.
+_ZH_REVISION = (
+    r'(?:原先|最初|之前|此前|先前|刚才|一开始|早先)(?:曾经?|把.{0,24})?'
     r'(?:误?写|误?说|误?称|输入|打成|拼成|表述|叫做|提到|把.{0,30}写成)'
     r'|(?:用户|我|你)(?:在.{0,18})?(?:将|把).{1,90}?(?:澄清|更正|纠正|改口|修订)(?:为|成|是)'
     r'|(?:用户|本轮|当[前时](?:聊天|对话)|后来|随后)(?:又|已|再次|明确|最终|进一步|进行了?){0,3}'
     r'(?:澄清|更正|改口|纠正)(?:了|为|成|说|[：:]|原|此前|之前)'
-    r'|(?:旧称(?=[\w\s：:"“‘「])|误写为|原先写成|原名单中|曾误写|原先误称|之前误称|原误记|笔误为)'
-    r'|\b(?:originally (?:wrote|called|said|spelled)|previously (?:called|misspelled|referred to)'
-    r'|(?:the )?user (?:later |explicitly )?(?:clarified|corrected|misspelled))\b', re.I)
-_CHAT = re.compile(
+    r'|(?:旧称(?=[\w\s：:"“‘「])|误写为|原先写成|原名单中|曾误写|原先误称|之前误称|原误记|笔误为)')
+_ZH_CHAT = (
     r'(?:用户|我)(?:于\s*\d{4}[-年/.]\d{1,2}[-月/.]\d{1,2}日?)?\s*'
     r'在(?:当[前时]|本轮|这次|此次|原|上次|本次|本)(?:聊天|对话|会话|消息|交流|轮次)(?:中|里)?'
     r'(?:曾|已|又|明确|再次|直接|亲自|主动|最终|补充){0,3}(?:列出|提出|确认|指出|要求|说明|澄清|纠正|提供|给出|表示|指定|说)'
-    r'|(?:用户原话|对话来源|聊天记录|本轮对话|原始请求|更正记录|纠正经过)[：:]'
-    r'|\b(?:in (?:the )?(?:current|previous|this) (?:chat|conversation)|user originally)\b', re.I)
+    r'|(?:用户原话|对话来源|聊天记录|本轮对话|原始请求|更正记录|纠正经过)[：:]')
+_REVISION = re.compile(_ZH_REVISION + '|' + _EN_REVISION, re.I)
+_ZH_NARRATIVE = re.compile(_ZH_REVISION + '|' + _ZH_CHAT, re.I)
 _LABEL = re.compile(r'^\s*[-*]\s+\[([^\]\r\n]{1,32})\]\s*')
 _PROVENANCE = re.compile(r'^[ \t]*(?:[-*][ \t]+)?\[(?:source|provenance|来源|出处)\](?:\s|$)', re.M | re.I)
 _SECTION = re.compile(r'^\s*#{1,6}\s+(?:observations?|relations?|来源信息|来源记录|更正记录)\s*$',re.I)
@@ -34,7 +39,10 @@ _LIMIT = re.compile(r'例外|禁止|不得|必须|仅限|仅当|仅在|只适用
 
 
 def has_revision_narrative(text):
-    return bool(_REVISION.search(text) or _CHAT.search(text) or _ATTRIBUTION.search(text))
+    # All remaining alternatives, including attribution, require Chinese
+    # characters. Keep the very same expressions for mixed Unicode inputs.
+    return bool(_EN_NARRATIVE.search(text) or (not text.isascii() and (
+        _ZH_NARRATIVE.search(text) or ('用户' in text and _ATTRIBUTION.search(text)))))
 
 
 def after_revision(units):

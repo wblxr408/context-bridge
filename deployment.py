@@ -125,11 +125,12 @@ def build_native_hook(source, destination, *, previous=None):
         # console host for a short-lived, noninteractive Hook invocation.
         flags=['-ldflags=-H=windowsgui -s -w'] if os.name=='nt' else []
         sources=[source]
-        relay=source.with_name('mcp.go')
-        if relay.is_file():
-            if canonical_path(relay)!=relay:
-                raise ValueError('Redirected native Hook relay')
-            sources.append(relay)
+        for filename in ('mcp.go','stdio.go'):
+            relay=source.with_name(filename)
+            if relay.is_file():
+                if canonical_path(relay)!=relay:
+                    raise ValueError('Redirected native Hook relay')
+                sources.append(relay)
         subprocess.run([compiler,'build','-trimpath',*flags,'-o',str(target),*map(str,sources)],
                        cwd=source.parent,env=env,check=True,timeout=120)
         return target

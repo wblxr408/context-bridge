@@ -60,9 +60,9 @@ def _captured(memory, n):
 
 
 def _infer(memory, n, folder_hints, roots):
-    meta, admission = n['meta'], n['_admission']
+    meta = n['meta']
     explicit = _identity(n['scope'])
-    if admission['decision'] == 'accepted':
+    if n['decision'] == 'accepted':
         return explicit
     hints = [_identity(meta.get(k)) for k in ('scope','project_scope','cwd','repository')]
     hints.append(_captured(memory,n))
@@ -125,17 +125,37 @@ def _stamp(path):
         return None
 
 
-def _combine(rows, records, reviewed):
-    """Rebuild the reversible display groups. Never trust a note's own merge claims."""
+def _card_record(note):
+    """Retain display inputs without a second copy of the catalog and its proofs."""
     from knowledge_lifecycle import METHOD_TYPES,trust
     from method_equivalence import conclusion_key
+    decision=note['_admission']['decision']
+    meta=note['meta']
+    card=dict(path=note['path'], scope=note['scope'], meta=meta, date=note.get('date'),
+              occurred_at=note.get('time_provenance',{}).get('occurred_at'),
+              decision=decision, preview=_body(note))
+    if meta.get('automatic_capture') is True:
+        # The legacy limitation and duplicate checks need the original text.
+        card['content']=note['content']
+    if decision in ('reference','accepted') and canonical_scope(note['scope'])=='global':
+        effective={**meta,**note.get('_effective_meta',{})}
+        if effective.get('type') in METHOD_TYPES:
+            body=current_content(note).strip()
+            if body and len(body)<=6144 and not has_revision_narrative(body):
+                # Use the full reviewed note, including every qualifier.
+                card['method']=(body,conclusion_key(note,body),trust(note))
+    return card
+
+
+def _combine(rows, records, reviewed):
+    """Rebuild the reversible display groups. Never trust a note's own merge claims."""
     eligible=set()
     for path,(_,note) in records.items():
         row=rows[path]
         for field in ('merged_into','merged_display','merge_sources'):
             row.pop(field,None)
         if (row.get('memory_scope')=='global' and not row.get('archived')
-                and note['_admission']['decision'] in ('reference','accepted')):
+                and note['decision'] in ('reference','accepted')):
             eligible.add(path)
 
     def join(primary, members, summary):
@@ -154,7 +174,7 @@ def _combine(rows, records, reviewed):
                 or not set(versions)<=eligible or not isinstance(summary,str)
                 or not summary.strip() or len(summary)>6144 or has_revision_narrative(summary)):
             continue
-        if all(records[path][1]['_admission']['decision']=='reference' and
+        if all(records[path][1]['decision']=='reference' and
                [rows[path]['catalog_version'],rows[path]['review']]==version
                for path,version in versions.items()):
             join(primary,set(versions),summary)
@@ -162,22 +182,18 @@ def _combine(rows, records, reviewed):
     groups=defaultdict(set)
     for path in sorted(eligible):
         note=records[path][1]
-        body=current_content(note).strip()
-        if (not body or len(body)>6144 or body!=rows[path]['display_content'].strip()
-                or canonical_scope(note['scope'])!='global' or has_revision_narrative(body)):
-            continue
-        meta={**note['meta'],**note.get('_effective_meta',{})}
-        if meta.get('type') not in METHOD_TYPES:
+        method=note.get('method')
+        if not method or method[0]!=rows[path]['display_content'].strip():
             continue
         # No matching by title, truncated previews or similar scores. Keep structured
         # fields, targets, order and even unrecognized qualifiers distinct.
-        key=(note['_admission']['decision'],conclusion_key(note,body))
+        key=(note['decision'],method[1])
         groups[key].add(path)
     for members in groups.values():
         if len(members)>1:
             primary=min(members)
-            if records[primary][1]['_admission']['decision']=='accepted':
-                primary=max(members,key=lambda path:trust(records[path][1]))
+            if records[primary][1]['decision']=='accepted':
+                primary=max(members,key=lambda path:records[path][1]['method'][2])
             join(primary,members,rows[primary]['display_content'])
 
 
@@ -346,7 +362,7 @@ class ArchiveIndex:
             notes=[json.loads(r[0]) for r in memory.db.execute(sql,batch)]
             for n in attach(memory.db,notes):
                 path=n['path']
-                records[path]=changed[path],n
+                records[path]=changed[path],_card_record(n)
         return records
 
     def _render(self,memory,prior,records,roots):
@@ -381,7 +397,7 @@ class ArchiveIndex:
                 mtime,size=json.loads(stamp)[:2]
                 scope,key,label=_infer(memory,n,folders,roots) or ('unknown','','')
                 result[path]=dict(memory_scope=scope,project_key=key,scope_label=label,
-                                  mtime_ns=mtime,size=size,display_content=_body(n),
+                                  mtime_ns=mtime,size=size,display_content=n['preview'],
                                   automatic_group=True,catalog_version=version,review=review)
             item=result[path]
             if (meta.get("type")=="checkpoint_history" and meta.get("historical") is True
@@ -405,7 +421,7 @@ class ArchiveIndex:
                 item['scope_label']=manual_labels[project]
             labels[item['scope_label'].casefold()].add(project)
             if (meta.get('automatic_capture') is True and isinstance(meta.get('source_event'),str)
-                    and meta['source_event'] and n['_admission']['decision']=='accepted'):
+                    and meta['source_event'] and n['decision']=='accepted'):
                 captures[project,meta['source_event']].append((meta,n['content'],item))
             elif meta.get('type')=='memory_fact' and isinstance(meta.get('memory_event'),str):
                 data=meta.get('memory_payload')
@@ -417,13 +433,12 @@ class ArchiveIndex:
                 # Preserve distinct limits, overrides, decisions and unpublished claims.
                 fields={k:v for k,v in meta.items() if k not in
                         ('permalink','source_event','date','title','source_client','cwd')}
-                evidence=n['_admission']
-                identity=json.dumps([fields,evidence['decision'],item['display_content']],sort_keys=True,default=str)
+                identity=json.dumps([fields,n['decision'],item['display_content']],sort_keys=True,default=str)
                 sessions['capture',project,identity].append((str(n['date']),item))
             if meta.get('type') not in _HISTORY:
                 continue
             session=meta.get('session_id')
-            at=n.get('time_provenance',{}).get('occurred_at')
+            at=n['occurred_at']
             if meta.get('status') in ('obsolete','superseded','complete','completed'):
                 item.update(archived=True,archive_kind='stage' if meta['status'] in ('complete','completed') else 'snapshot')
             if isinstance(session,str) and session and at:

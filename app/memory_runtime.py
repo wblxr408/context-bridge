@@ -447,6 +447,7 @@ class MemoryRuntime:
         self._events_revision=None
         self._selected_revision=None
         self._selected_cache=OrderedDict()
+        self._prepared_views=None
         self._term_stats=None
         self._selected_bytes=0
         self.selected_cache_limit=8*1024*1024
@@ -607,7 +608,15 @@ class MemoryRuntime:
         if self._selected_revision!=revision:
             self._term_stats=None
             self._selected_cache.clear();self._selected_bytes=0;self._selected_revision=revision
-        identity=json.dumps([scope_key(scope) if scope else None,after,before,include_history,metadata,bool(bound_mode),as_of],
+        # Only the attached Hook and internal Rail readers have a common
+        # committed catalog. Session grants, uncommitted writes, history and
+        # temporal queries must never populate or consume a peer's entry.
+        shared = self._prepared_views
+        if (not scope or bound_mode or self.session_scope is not None or include_history
+                or any(v is not None for v in (after, before, metadata, as_of)) or self.db.in_transaction):
+            shared = None
+        resolved = self.resolve_scope(scope) if shared is not None else scope
+        identity=json.dumps([scope_key(resolved) if resolved else None,after,before,include_history,metadata,bool(bound_mode),as_of],
                             ensure_ascii=False,sort_keys=True,default=str)
         if identity in self._selected_cache:
             self._selected_cache.move_to_end(identity)
@@ -617,15 +626,23 @@ class MemoryRuntime:
             return cached
         # An insertion may evict the view underpinning the BM25 statistics.
         self._term_stats=None
-        local_stats={'lifecycle_filtered':0}
-        result=self._select_current(scope,after,before,include_history,metadata,bound_mode=bound_mode,stats=local_stats,as_of=as_of)
+        key = (revision, identity)
+        entry = shared.borrow(key) if shared is not None else None
+        if entry is None:
+            local_stats={'lifecycle_filtered':0}
+            result=self._select_current(scope,after,before,include_history,metadata,bound_mode=bound_mode,stats=local_stats,as_of=as_of)
+            size=weight(result)+weight(identity)
+            entry=(result,size,local_stats)
+        else:
+            result,size,local_stats=entry
         if stats is not None:
             stats.update(local_stats)
-        size=weight(result)+weight(identity)
         if size<=self.selected_cache_limit:
             while self._selected_cache and (len(self._selected_cache)>=4 or self._selected_bytes+size>self.selected_cache_limit):
                 self._selected_bytes-=self._selected_cache.popitem(last=False)[1][1]
-            self._selected_cache[identity]=(result,size,local_stats);self._selected_bytes+=size
+            if shared is not None and not self.db.in_transaction and self.catalog.revision()==revision:
+                entry=shared.publish(key,entry)
+            self._selected_cache[identity]=entry;self._selected_bytes+=size
         return result
 
     def _select_current(self, scope, after, before, include_history, metadata, *, bound_mode=False, stats=None, as_of=None):
