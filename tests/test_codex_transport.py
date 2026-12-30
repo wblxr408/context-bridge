@@ -25,17 +25,34 @@ class SharedTransport(unittest.TestCase):
         self.busy = threading.Event()
         self.drop = False
         self.refuse = False
+        self.connections = []
+        self.drop_probe = False
         owner = self
 
         class Request(socketserver.BaseRequestHandler):
             def handle(self):
                 self.request.settimeout(5)
                 req = receive(self.request, MAX_REQUEST)
+                while self.answer(req):
+                    send(self.request,{'reusable':True},128)
+                    if owner.drop_probe:
+                        return
+                    try:
+                        probe=receive(self.request,4096)
+                    except ConnectionError:
+                        return
+                    if probe!={'token':'fixture','probe':1}:
+                        return
+                    send(self.request,{'ready':True},128)
+                    req=receive(self.request,MAX_REQUEST)
+
+            def answer(self,req):
                 if req['token'] != 'fixture':
                     return
                 owner.seen.append(req)
                 msg = req['message']
                 if msg['method'] == 'engineering/native_hook' and 'session' not in req:
+                    owner.connections.append(self.client_address)
                     if owner.drop:
                         return
                     if owner.refuse:
@@ -45,7 +62,7 @@ class SharedTransport(unittest.TestCase):
                     owner.confirmed.append(receive(self.request, MAX_REQUEST))
                     owner.confirm.set()
                     send(self.request, {'acknowledged':True}, MAX_RESPONSE)
-                    return
+                    return req.get('native_channel')==1
                 if msg.get('params', {}).get('name') == 'slow':
                     owner.busy.set()
                     owner.slow.wait(5)
@@ -110,6 +127,30 @@ class SharedTransport(unittest.TestCase):
         self.hook(3)
         self.assertEqual(json.loads(self.read(3)['result']['content'][0]['text']),{'fallback':True})
         self.assertEqual(self.seen,[])
+
+    def test_short_burst_reuses_one_connection_and_revocation_is_immediate(self):
+        path = self.home/'resource-endpoint.json'
+        endpoint = json.loads(path.read_bytes())
+        path.write_text(json.dumps(dict(endpoint,native_channel_version=1)))
+        for i in (3,4,5):
+            self.hook(i)
+            self.assertIn('content',self.read(i)['result'])
+        self.assertEqual(len(set(self.connections)),1)
+        path.write_text(json.dumps(endpoint))
+        self.hook(6)
+        self.assertIn('content',self.read(6)['result'])
+        self.assertEqual(len(set(self.connections)),2)
+        self.assertNotIn('native_channel',self.seen[-1])
+
+    def test_lost_probe_only_reconnects_before_business_send(self):
+        path = self.home/'resource-endpoint.json'
+        path.write_text(json.dumps(dict(json.loads(path.read_bytes()),native_channel_version=1)))
+        self.drop_probe=True
+        for i in (3,4):
+            self.hook(i)
+            self.assertIn('content',self.read(i)['result'])
+        self.assertEqual(len(self.connections),2)
+        self.assertTrue(all(r.get('native_channel')==1 for r in self.seen[2:]))
 
     def test_unknown_discovery_and_rebinding_never_start_a_business_call(self):
         self.write(3,'server/discover')

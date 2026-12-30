@@ -9,6 +9,7 @@ from pathlib import Path
 import queue
 import re
 import secrets
+import socket
 import sqlite3
 import socketserver
 import subprocess
@@ -35,6 +36,8 @@ class ResourceBroker:
         self.discovery_slots=threading.BoundedSemaphore(8)
         self.discovery=None;self.discovery_error=None;self.discovery_ready=threading.Event()
         self.execution=threading.Lock();self.stopping=threading.Event()
+        self._channel_lock=threading.Lock()
+        self._waiting_channels=set()
         self.foreground_lock=threading.Lock();self.foreground_waiters=0
         self.active_method=None;self.active_started=0;self.worker_phase='idle'
         self.hook_catalog=None
@@ -653,6 +656,50 @@ class ResourceBroker:
         except (TimeoutError,ConnectionError,RuntimeError,OSError,ValueError) as exc:
             # Do not start a retry loop or cache catalog data. The normal caller can retry.
             logging.warning('One-time native memory warm-up did not complete (%s)',type(exc).__name__)
+    def _authenticated(self,request):
+        token=request.get('token') if isinstance(request,dict) else None
+        return isinstance(token,str) and token.isascii() and hmac.compare_digest(token,self.token)
+    @staticmethod
+    def _channel_request(request):
+        # Only the private envelope can opt in. A public MCP message cannot
+        # grant this capability through its params, method or metadata.
+        version=request.get('native_channel')
+        message=request.get('message')
+        if (type(version) is not int or version!=1 or 'session' in request
+                or not isinstance(message,dict) or message.get('method')!='engineering/native_hook'):
+            return False
+        params=message.get('params')
+        return isinstance(params,dict) and params.get('client')=='codex' and params.get('mcp') is True
+    def _serve_channel(self,conn,request):
+        from native_hook import serve
+        # In particular, do not delay the reuse marker behind an ACK response.
+        conn.setsockopt(socket.IPPROTO_TCP,socket.TCP_NODELAY,1)
+        for count in range(1,33):
+            if self.stopping.is_set():return
+            conn.settimeout(5)
+            serve(self,conn,request['message']['params'])
+            with self._channel_lock:
+                reusable=count<32 and not self.stopping.is_set() and len(self._waiting_channels)<4
+                if reusable:self._waiting_channels.add(conn)
+            if not reusable:
+                send(conn,{'reusable':False},128)
+                return
+            try:
+                # One deadline covers the whole idle handshake, including
+                # partial frames. A probe alone cannot reserve a thread.
+                deadline=time.monotonic()+.8
+                conn.settimeout(.8)
+                send(conn,{'reusable':True},128)
+                probe=receive(conn,128,deadline)
+                if (self.stopping.is_set() or not self._authenticated(probe)
+                        or set(probe)!={'token','probe'} or type(probe['probe']) is not int
+                        or probe['probe']!=1):
+                    return
+                send(conn,{'ready':True},128)
+                request=receive(conn,MAX_REQUEST,deadline)
+                if not self._authenticated(request) or not self._channel_request(request):return
+            finally:
+                with self._channel_lock:self._waiting_channels.discard(conn)
     def start(self):
         owner=self
         class Handler(socketserver.BaseRequestHandler):
@@ -660,14 +707,18 @@ class ResourceBroker:
                 self.request.settimeout(5)
                 try:
                     request=receive(self.request,MAX_REQUEST)
-                    if not isinstance(request,dict) or not hmac.compare_digest(str(request.get('token','')),owner.token):
+                    if not owner._authenticated(request):
                         raise PermissionError('Unauthorized local memory connection')
                     message=request.get('message')
                     if isinstance(message,dict) and message.get('method')=='engineering/native_hook':
                         if request.get('session') is not None:
                             raise PermissionError('Native hooks do not accept MCP sessions')
                         from native_hook import serve
-                        try:serve(owner,self.request,message.get('params'))
+                        try:
+                            if owner._channel_request(request):
+                                owner._serve_channel(self.request,request)
+                            else:
+                                serve(owner,self.request,message.get('params'))
                         except (OSError,ValueError,EOFError,RuntimeError):pass
                         return
                     result=owner.execute(message,session=request.get('session'))
@@ -691,7 +742,8 @@ class ResourceBroker:
         try:
             self.home.mkdir(parents=True,exist_ok=True)
             temporary.write_text(json.dumps({'port':server.server_address[1],'token':self.token,'pid':os.getpid(),
-                'hook_deadline_version':1,'native_hook_version':int(self.hook_catalog is not None)}),encoding='utf-8')
+                'hook_deadline_version':1,'native_hook_version':int(self.hook_catalog is not None),
+                'native_channel_version':1}),encoding='utf-8')
             if os.name=='nt':
                 identity=os.environ.get('USERDOMAIN','')+'\\'+os.environ['USERNAME']
                 completed=subprocess.run(['icacls.exe',str(temporary),'/inheritance:r','/grant:r',identity+':F','*S-1-5-18:F'],
@@ -716,6 +768,10 @@ class ResourceBroker:
         threading.Thread(target=idle,daemon=True).start()
     def close(self):
         self.stopping.set()
+        with self._channel_lock:
+            for conn in self._waiting_channels:
+                try:conn.shutdown(socket.SHUT_RDWR)
+                except OSError:pass
         self.discovery_error='Memory listener is stopping';self.discovery_ready.set()
         if self.server:self.server.shutdown();self.server.server_close()
         with self.execution:

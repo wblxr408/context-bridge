@@ -55,7 +55,44 @@ def _legacy(home, argv, params, deadline):
     return result
 
 
-def _dispatch(home, params, argv, deliver, deadline):
+class HookChannel:
+    """One short lease owned exclusively by the private FIFO worker."""
+
+    def __init__(self):
+        self.saved = None
+
+    def close(self):
+        if self.saved:
+            self.saved[0].close()
+            self.saved = None
+
+    def connect(self, endpoint, reuse, deadline):
+        if self.saved:
+            sock, owner, until = self.saved
+            self.saved = None
+            if reuse and owner == endpoint and time.monotonic() < until:
+                try:
+                    # Revalidate the owner and socket before sending any event.
+                    # Only this side-effect-free probe can be abandoned.
+                    sock.settimeout(.1)
+                    send(sock,{'token':endpoint['token'],'probe':1},4096)
+                    ready = receive(sock,128,min(deadline,time.monotonic()+.1))
+                    if ready == {'ready':True} and ready['ready'] is True:
+                        return sock
+                except (OSError, ValueError):
+                    pass
+            sock.close()
+        sock=socket.create_connection(('127.0.0.1',endpoint['port']), timeout=.25)
+        try:
+            if reuse:
+                sock.setsockopt(socket.IPPROTO_TCP,socket.TCP_NODELAY,1)
+            return sock
+        except OSError:
+            sock.close()
+            raise
+
+
+def _dispatch(home, params, argv, deliver, deadline, channel):
     if params is None:
         return deliver({})
     try:
@@ -64,14 +101,20 @@ def _dispatch(home, params, argv, deliver, deadline):
                 or type(endpoint['port']) is not int or not 1 <= endpoint['port'] <= 65535):
             raise ValueError('Unavailable endpoint')
         envelope = {'token':endpoint['token'], 'message':dict(method='engineering/native_hook',params=params)}
+        reuse=type(endpoint.get('native_channel_version')) is int and endpoint['native_channel_version']==1
+        if reuse:
+            envelope['native_channel']=1
         if len(json.dumps(envelope,ensure_ascii=False).encode()) > MAX_REQUEST:
             raise ValueError('Over broker budget')
-        sock = socket.create_connection(('127.0.0.1',endpoint['port']), timeout=.25)
+        sock = channel.connect(endpoint,reuse,deadline)
     except (OSError, ValueError, KeyError):
+        channel.close()
         return deliver(_legacy(home,argv,params,deadline))
     # No retry after a write. Only the owner's explicit, pre-dispatch
     # refusal below may fall back. Never accept commands from the request.
-    with sock:
+    try:
+        if time.monotonic()>=deadline:
+            raise TimeoutError('Hook expired before dispatch')
         sock.settimeout(max(.01, deadline-time.monotonic()))
         send(sock,envelope,MAX_REQUEST)
         reply = receive(sock,MAX_RESPONSE,deadline)
@@ -85,6 +128,14 @@ def _dispatch(home, params, argv, deliver, deadline):
             sock.settimeout(.45)
             send(sock,{'flushed':True},128)
             receive(sock,4096,min(deadline,time.monotonic()+.45))
+        if reuse:
+            lease=receive(sock,128,min(deadline,time.monotonic()+.1))
+            if lease=={'reusable':True} and lease['reusable'] is True:
+                channel.saved=(sock,endpoint,time.monotonic()+.45)
+                sock=None
+    finally:
+        if sock is not None:
+            sock.close()
 
 
 def serve(home, workspace, client_id, write, binding, remaining):
@@ -92,6 +143,7 @@ def serve(home, workspace, client_id, write, binding, remaining):
             or remaining[0] != '--' or not Path(remaining[1]).is_absolute()):
         raise ValueError('Expected a fixed Codex binding and absolute fallback')
     argv = remaining[1:]
+    channel = HookChannel()
     output = threading.Lock()
     ready = threading.Event()
     closing = threading.Event()
@@ -135,7 +187,7 @@ def serve(home, workspace, client_id, write, binding, remaining):
                 if not ready.is_set() or time.monotonic()>=deadline:
                     raise ValueError('Expired or uninitialized')
                 params = _route(message['params'],scope,binding)
-                _dispatch(home,params,argv,deliver,deadline)
+                _dispatch(home,params,argv,deliver,deadline,channel)
             else:
                 message['_engineering_request_key']=client_id+':'+uuid.uuid4().hex
                 session=dict(session_id=client_id,scope=scope)
@@ -245,3 +297,5 @@ def serve(home, workspace, client_id, write, binding, remaining):
             pass
     for worker in workers:
         worker.join(timeout=.6)
+    if not workers[1].is_alive():
+        channel.close()
