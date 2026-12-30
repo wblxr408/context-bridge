@@ -33,7 +33,7 @@ def clean(event):
 def _begin_window(owner, client, payload):
     from native_event_stream import begin_hook_window
     try:
-        reader=owner.hook_catalog
+        reader=owner.context_reader(payload)
         if reader and reader.lock.acquire(timeout=.65):
             try:
                 if not owner.stopping.is_set():

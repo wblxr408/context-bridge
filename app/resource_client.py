@@ -153,7 +153,7 @@ class RemoteRuntime:
         return self.invoke('refresh_topics',limit)
 
     def acknowledge_optional_hook(self,receipt,*,deadline=None):
-        from knowledge_receipts import PREFIX
+        from knowledge_receipts import PREFIX, SECONDARY
         if receipt.startswith(PREFIX):
             wait=.45 if deadline is None else max(.06,min(.45,deadline-time.monotonic()))
             try:
@@ -165,7 +165,7 @@ class RemoteRuntime:
                 pass
             # The listener may have published the prepared receipt before a
             # restart. Only that exact receipt may be confirmed by this fallback.
-            receipt=receipt[len(PREFIX):]
+            receipt=receipt[len(SECONDARY if receipt.startswith(SECONDARY) else PREFIX):]
         # Spend only unused foreground time after a successful stdout flush.
         # Stream ingestion can own the writer for several hundred milliseconds.
         import sqlite3

@@ -39,6 +39,10 @@ class ResourceBroker:
         self.active_method=None;self.active_started=0;self.worker_phase='idle'
         self.hook_catalog=None
         self._context_reader=None
+        self._alternate_reader=None
+        self._routing_lock=threading.Lock()
+        self._routes=bytearray(65536)
+        self._reading=0
         self.context_idle=threading.Event()
         self.context_idle.set()
         self.process=None;self.job=None;self.responses=None;self.initialized=None
@@ -51,12 +55,22 @@ class ResourceBroker:
         self.writes=WriteQueue(self.home,recover=True)
     def attach_context(self,owner):
         """Share the committed catalog, not the watcher's long reconciliation lock."""
-        from memory_runtime import MemoryRuntime
         if not owner._catalog_ready or not owner._catalog_events:
             raise ValueError("Context reader requires a reconciled event owner")
+        primary=self._open_reader(owner)
+        try:
+            alternate=self._open_reader(owner,alternate=True)
+        except BaseException:
+            primary.close()
+            raise
+        self._alternate_reader=alternate
+        self.hook_catalog=self._context_reader=primary
+
+    def _open_reader(self,owner,*,alternate=False):
+        from memory_runtime import MemoryRuntime
         reader=MemoryRuntime(owner.vault,owner.state,use_models=False,catalog_events=True)
-        reader.catalog.cache_limit=4*1024*1024
-        reader.selected_cache_limit=2*1024*1024
+        reader.catalog.cache_limit=(2 if alternate else 4)*1024*1024
+        reader.selected_cache_limit=(1 if alternate else 2)*1024*1024
         reader.knowledge_config=getattr(owner,"knowledge_config",{})
         reader._catalog_ready=True
         from hook_delivery import _table
@@ -71,15 +85,40 @@ class ResourceBroker:
             logging.info("Optional context warm-up deferred (%s)",type(exc).__name__)
         from knowledge_receipts import Receipts
         reader._receipt_buffer=Receipts(reader.db)
-        self.hook_catalog=self._context_reader=reader
+        return reader
+
+    def context_reader(self,payload):
+        """Pin each session to a single receipt buffer for the owner's lifetime.
+
+        A bucket collision only shares a queue. Session IDs never grant access,
+        and neither IDs nor paths are retained in the fixed-size routing table.
+        """
+        primary=self.hook_catalog
+        alternate=self._alternate_reader
+        session=payload.get('session_id') if isinstance(payload,dict) else None
+        if not primary or not alternate or not isinstance(session,str) or not session:
+            return primary
+        slot=hash(session)%len(self._routes)
+        with self._routing_lock:
+            if not self._routes[slot]:
+                if primary.lock.acquire(blocking=False):
+                    primary.lock.release()
+                    self._routes[slot]=1
+                else:
+                    self._routes[slot]=2
+            return primary if self._routes[slot]==1 else alternate
 
     def flush_context(self):
-        reader=self._context_reader
-        if reader and reader.lock.acquire(blocking=False):
-            try:
-                return reader._receipt_buffer.flush()
-            finally:
-                reader.lock.release()
+        complete=True
+        for reader in (self._context_reader,self._alternate_reader):
+            if reader and reader.lock.acquire(blocking=False):
+                try:
+                    complete=reader._receipt_buffer.flush() and complete
+                finally:
+                    reader.lock.release()
+            elif reader:
+                complete=False
+        return complete
 
     @property
     def worker_pid(self):return self.process.pid if self.process and self.process.poll() is None else None
@@ -298,12 +337,17 @@ class ResourceBroker:
         budget_end=time.monotonic()+min(135,self.queue_seconds+self.request_seconds)
         if message['method']=='engineering/ack_context':
             from memory_integration import mcp_result
+            from knowledge_receipts import PREFIX,SECONDARY
+            receipt=message['params']['receipt']
             reader=self._context_reader
+            if isinstance(receipt,str) and receipt.startswith(SECONDARY):
+                reader=self._alternate_reader
+                receipt=PREFIX+receipt[len(SECONDARY):]
             accepted=False
             if reader is not None:
                 with reader.lock:
                     if not self.stopping.is_set():
-                        accepted=reader._receipt_buffer.acknowledge(message['params']['receipt'])
+                        accepted=reader._receipt_buffer.acknowledge(receipt)
             return {'jsonrpc':'2.0','id':message.get('id'),'result':mcp_result({'acknowledged':accepted})}
         if message['method']=='engineering/prepare_hook':
             requested=message.get('params',{}).get('deadline')
@@ -317,21 +361,27 @@ class ResourceBroker:
             if self.hook_catalog is not None:
                 from memory_integration import mcp_result
                 from hook_delivery import prepare
-                catalog=self.hook_catalog
+                catalog=self.context_reader(message['params']['payload'])
                 result={'output':{},'receipt':None}
                 started=time.monotonic()
                 if catalog.lock.acquire(timeout=max(0, budget_end-time.monotonic())):
                     try:
-                        self.context_idle.clear()
+                        with self._routing_lock:
+                            self._reading+=1
+                            self.context_idle.clear()
                         if self.stopping.is_set():raise RuntimeError("Memory listener is stopping")
                         params=message['params']
                         result=prepare(catalog,params['payload'],params['max_chars'],
                                        mode=params.get('mode'),deadline=budget_end)
-                        if self._context_reader is catalog and result.get("receipt"):
-                            from knowledge_receipts import PREFIX
-                            result["receipt"]=PREFIX+result["receipt"]
+                        if catalog in (self._context_reader,self._alternate_reader) and result.get("receipt"):
+                            from knowledge_receipts import PREFIX,SECONDARY
+                            prefix=SECONDARY if catalog is self._alternate_reader else PREFIX
+                            result["receipt"]=prefix+result["receipt"]
                     finally:
-                        self.context_idle.set()
+                        with self._routing_lock:
+                            self._reading-=1
+                            if not self._reading:
+                                self.context_idle.set()
                         catalog.lock.release()
                 elapsed=time.monotonic()-started
                 if elapsed>.7 or result.get("deferred"):
@@ -553,11 +603,12 @@ class ResourceBroker:
         self.discovery_error='Memory listener is stopping';self.discovery_ready.set()
         if self.server:self.server.shutdown();self.server.server_close()
         with self.execution:self._stop_worker()
-        if self._context_reader is not None:
-            with self._context_reader.lock:
-                self._context_reader._receipt_buffer.flush(1200)
-                self._context_reader.close()
-            self._context_reader=self.hook_catalog=None
+        for reader in (self._context_reader,self._alternate_reader):
+            if reader is not None:
+                with reader.lock:
+                    reader._receipt_buffer.flush(1200)
+                    reader.close()
+        self._context_reader=self._alternate_reader=self.hook_catalog=None
         try:
             if json.loads(self.endpoint.read_text(encoding='utf-8')).get('token')==self.token:self.endpoint.unlink()
         except (OSError,ValueError):pass

@@ -10,6 +10,7 @@ import time
 TABLES={"memory_hook_deliveries":"receipt","memory_hook_spans":"receipt,source_key,start",
         "memory_hook_costs":"receipt","memory_hook_claims":"receipt,unit,start"}
 PREFIX="owner:"
+SECONDARY=PREFIX+"alt:"
 
 
 def busy(exc):

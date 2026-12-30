@@ -1802,6 +1802,36 @@ class BusyOwner(DeliveryCase):
         self.owner.execute({"method":"engineering/ack_context","id":2,
                             "params":{"receipt":ready["receipt"]}})
 
+    def test_new_session_delivers_and_confirms_while_another_reader_is_stalled(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from native_hook import prepare as native
+        payload = dict(session_id='fresh', cwd=SCOPE, prompt=EXPAND, hook_event_name='UserPromptSubmit')
+        def run():
+            def start(source):
+                native(self.owner, {'client':'codex','payload':dict(payload,hook_event_name='SessionStart',source=source)})
+            def request():
+                return native(self.owner, {'client':'codex','payload':payload})
+            def confirm(receipt):
+                reply=self.owner.execute(dict(method='engineering/ack_context',id=1,params=dict(receipt=receipt)))
+                return reply['result']['structuredContent']['result']['acknowledged']
+            start('startup')
+            output,flush=request()
+            self.assertEqual(citations({'output':output}),['main/one'])
+            self.assertTrue(flush(confirm))
+            self.assertFalse(request()[0])
+            start('compact')
+            output,flush=request()
+            self.assertEqual(citations({'output':output}),['main/one'])
+            self.assertTrue(flush(confirm))
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with self.runtime.db, self.owner.hook_catalog.lock:
+                self.runtime.db.execute("BEGIN IMMEDIATE")
+                pool.submit(run).result(timeout=6)
+        self.owner.flush_context()
+        self.assertFalse(native(self.owner, {'client':'codex','payload':payload})[0])
+        self.assertEqual(self.runtime.db.execute(
+            "SELECT count(*) FROM memory_hook_deliveries WHERE phase='flushed' AND output!='{}'").fetchone()[0],2)
+
     def test_blocked_writer_does_not_drop_eligible_evidence_or_duplicate_the_ack(self):
         from knowledge_feedback import report
         from memory_runtime import scope_key
