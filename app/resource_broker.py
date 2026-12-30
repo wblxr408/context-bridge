@@ -56,6 +56,7 @@ class ResourceBroker:
         self.cpu_percent=max(1,min(20,int(cfg.get('cpu_percent',20))))
         self.idle_seconds=max(1,min(600,float(cfg.get('idle_seconds',60))))
         self.warm_on_start=cfg.get('warm_on_start') is True
+        self._warm_started=False
         self.queue_seconds=max(.05,min(35,float(cfg.get('queue_seconds',15))))
         self.request_seconds=max(.1,min(120,float(cfg.get('request_seconds',120))))
         self.slots=threading.BoundedSemaphore(max(1,min(8,int(cfg.get('queue_size',8)))))
@@ -306,6 +307,8 @@ class ResourceBroker:
         env.pop('ENGINEERING_MEMORY_CATALOG_EVENTS',None)
         env.update(self.worker_env)
         env['ENGINEERING_MEMORY_HOME']=str(self.home);env['ENGINEERING_MEMORY_WORKER']='1'
+        # An inference-only request must not start the native child.
+        env['ENGINEERING_INITIAL_DISCOVERY']='1' if native else '0'
         python=Path(sys.executable)
         if python.name.lower()=='pythonw.exe':python=python.with_name('python.exe')
         command=self.worker_command or [str(python),'-u',str(Path(__file__).with_name('resource_worker.py'))]
@@ -313,7 +316,7 @@ class ResourceBroker:
             self.job=JobBudget(self.memory_mib,self.cpu_percent)
             env['ENGINEERING_MEMORY_JOB']=self.job.name
             self.process=subprocess.Popen(command,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
-                env=env,bufsize=0,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0)|4)
+                env=env,bufsize=65536,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0)|4)
             self.job.assign(self.process)
             resume_process(self.process)
             self.responses=queue.Queue(maxsize=16)
@@ -357,7 +360,7 @@ class ResourceBroker:
             def stderr():
                 # Retain only a bounded tail; expose it only after redaction on failure.
                 try:
-                    while chunk:=process.stderr.read(4096):
+                    while chunk:=process.stderr.read1(4096):
                         stderr_tail.extend(chunk)
                         del stderr_tail[:-8192]
                 finally:stderr_done.set()
@@ -466,8 +469,15 @@ class ResourceBroker:
         while True:
             left=deadline-time.monotonic()
             if left<=0:raise TimeoutError('Memory request deadline exceeded; writes are not automatically retried')
-            try:response=self.responses.get(timeout=left)
-            except queue.Empty:raise TimeoutError('Memory request deadline exceeded; writes are not automatically retried')
+            # Only interrupt read-only discovery during shutdown. The
+            # original outcome and deadlines of writes are unaffected.
+            discovery=self.active_method=='discovery'
+            if discovery and self.stopping.is_set():
+                raise ConnectionError('Listener stopped during native discovery')
+            try:response=self.responses.get(timeout=min(left,.1) if discovery else left)
+            except queue.Empty:
+                if discovery:continue
+                raise TimeoutError('Memory request deadline exceeded; writes are not automatically retried')
             if isinstance(response,BaseException):raise response
             if response.get('id')==identity:return response
     def execute(self,message,*,session=None):
@@ -729,6 +739,13 @@ class ResourceBroker:
     def stats(self):
         return {'worker_pid':self.worker_pid,'starts':self.starts,'peak_job_mib':round(self.peak/1024**2,2),
                 'memory_limit_mib':self.memory_mib,'cpu_limit_percent':self.cpu_percent,'idle_seconds':self.idle_seconds}
+    def prewarm(self):
+        # Only called by the listener's startup thread, before publication
+        # or from start() for standalone installations.
+        if self.warm_on_start and not self._warm_started and not self.stopping.is_set():
+            self._warm_started=True
+            threading.Thread(target=self._warm_discovery_once,name='memory-discovery-warmup',daemon=True).start()
+
     def _warm_discovery_once(self):
         if self.stopping.is_set():return
         started=time.monotonic()
@@ -842,8 +859,7 @@ class ResourceBroker:
             raise
         # shutdown() waits for serve_forever's exit event, even if it never ran.
         self.server=server
-        if self.warm_on_start:
-            threading.Thread(target=self._warm_discovery_once,name='memory-discovery-warmup',daemon=True).start()
+        self.prewarm()
         def idle():
             while not self.stopping.wait(1):
                 try:self.drain_write();self.reap_idle()

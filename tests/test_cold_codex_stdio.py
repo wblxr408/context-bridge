@@ -13,7 +13,8 @@ import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT), str(ROOT/'app')]
+sys.path[:0] = [str(ROOT), str(ROOT/'app'), str(ROOT/'tests')]
+from test_codex_catalog import OfflineCases
 from deployment import build_native_hook
 from resource_broker import ResourceBroker
 from resource_client import MAX_REQUEST, MAX_RESPONSE, receive, rpc, send
@@ -47,7 +48,19 @@ class Admission(unittest.TestCase):
 
 
 @unittest.skipUnless(shutil.which('go'), 'Go compiler required')
-class ColdStdio(unittest.TestCase):
+class ColdStdio(OfflineCases, unittest.TestCase):
+    def start_offline(self):
+        self.start()
+
+    def online(self):
+        self.owner()
+
+    def request(self, number, method, **params):
+        return self.ask(method, **params)
+
+    def writes(self):
+        return self.calls
+
     @classmethod
     def setUpClass(cls):
         box = tempfile.TemporaryDirectory()
@@ -63,6 +76,7 @@ class ColdStdio(unittest.TestCase):
         self.manifest = dict(format=1,home=self.home.as_posix(),python=Path(sys.executable).as_posix(),
                              initialize=self.init,list=self.page)
         self.calls = []
+        self.connections = 0
         self.mode = 'warm'
         self.endpoint = self.home/'resource-endpoint.json'
 
@@ -85,7 +99,11 @@ class ColdStdio(unittest.TestCase):
         case = self
         class Handler(socketserver.BaseRequestHandler):
             def handle(self):
-                envelope = receive(self.request, MAX_REQUEST)
+                case.connections += 1
+                try:
+                    envelope = receive(self.request, MAX_REQUEST)
+                except ConnectionError:
+                    return
                 msg = envelope['message']
                 method = msg['method']
                 reply = dict(jsonrpc='2.0',id=msg['id'])
@@ -223,7 +241,10 @@ class ColdStdio(unittest.TestCase):
         self.init['serverInfo']['version']='changed'
         self.assertIn('error',self.write())
         self.ask('tools/list')
+        count = self.connections
         self.assertIn('error',self.write())
+        time.sleep(.04)
+        self.assertEqual(self.connections, count)
         self.assertFalse(self.calls)
 
     def test_refusal_after_success_prevents_cached_fallback(self):

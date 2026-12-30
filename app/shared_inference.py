@@ -96,7 +96,36 @@ def limit_write_advisory(seconds=10):
     write._similar_notes=bounded
 
 
+class _OnDemandTemplates:
+    """The native HTTP prompt router owns rendering. No template is used by MCP discovery."""
+    def __getattr__(self, name):
+        from basic_memory.api.template_loader import template_loader
+        return getattr(template_loader, name)
+
+
 def install_native_providers():
+    # Basic Memory 1.0 eagerly builds the entire Handlebars grammar when
+    # importing its HTTP prompt router. Defer only that one dependency of
+    # the router. All request validators, routes and tools load normally.
+    # This is the single-threaded, private child before the server starts.
+    import sys
+    from types import ModuleType
+    import basic_memory
+    key='basic_memory.api.template_loader'
+    if (getattr(basic_memory,'__version__',None)!='1.0.0' or
+            os.environ.get('ENGINEERING_MEMORY_NATIVE_RAW')!='1' or key in sys.modules):
+        return _install_providers()
+    shim=ModuleType(key)
+    shim.template_loader=_OnDemandTemplates()
+    sys.modules[key]=shim
+    try:
+        return _install_providers()
+    finally:
+        if sys.modules.get(key) is shim:
+            del sys.modules[key]
+
+
+def _install_providers():
     # Process-local dependency injection; installed packages remain untouched.
     from basic_memory.repository.fastembed_provider import FastEmbedEmbeddingProvider
     from basic_memory.repository.fastembed_rerank_provider import FastEmbedRerankProvider

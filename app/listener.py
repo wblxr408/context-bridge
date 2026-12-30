@@ -1050,7 +1050,33 @@ class Service:
         self._governance_worker = threading.Thread(target=refresh, name='listener-governance', daemon=True)
         self._governance_worker.start()
 
+    def _startup_hint(self, starting):
+        # Windows may briefly deny replace/unlink while a client reads the
+        # hint. This advisory state must never take down a working broker.
+        path=self.home/'listener-starting.json'
+        for attempt in range(4):
+            try:
+                if starting:
+                    atomic_json(path,{'pid':os.getpid(),'started':time.time()})
+                else:
+                    path.unlink(missing_ok=True)
+                return
+            except OSError:
+                if attempt<3:time.sleep(.01)
+        logging.warning('Startup hint unavailable; continuing with authenticated endpoint only')
+
     def run(self):
+        # The singleton has been acquired, but there is no endpoint until
+        # the initial reconciliation commits. A dead PID is not a lease.
+        if not self.config.get('resource_manager',{}).get('enabled'):
+            return self._serve()
+        try:
+            self._startup_hint(True)
+            return self._serve()
+        finally:
+            self._startup_hint(False)
+
+    def _serve(self):
         # The owner's small comparison matrices do not need a separate BLAS
         # thread pool. Use the same numeric limits as the shared model worker.
         from resource_limits import numeric_environment
@@ -1086,6 +1112,13 @@ class Service:
             from closure_recovery import recover
             logging.info('Operational recovery: %s',recover(self.store))
             self.observer.start();observer_started=True
+            # Native imports and its independent database can start while
+            # the listener reconciles existing documents. Do not publish
+            # the endpoint or attach any reader until the commit below.
+            if self.config.get('resource_manager',{}).get('enabled') and not self._stop_requested():
+                from resource_broker import ResourceBroker
+                broker=ResourceBroker(self.home,self.config,worker_env={'ENGINEERING_MEMORY_CATALOG_EVENTS':'1'})
+                broker.prewarm()
             self.catalog.catalog_reconcile()
             # Warm only local, read-only resources on the owner. The first
             # foreground deadline must not pay for FTS migration or tokenization.
@@ -1096,12 +1129,11 @@ class Service:
             if self._stop_requested():return
             self.catalog._catalog_events=True
             # Foreground reads/writes must not wait for transcript reconciliation.
-            if self.config.get('resource_manager',{}).get('enabled'):
-                from resource_broker import ResourceBroker
-                broker=ResourceBroker(self.home,self.config,worker_env={'ENGINEERING_MEMORY_CATALOG_EVENTS':'1'})
+            if broker:
                 broker.attach_context(self.catalog)
                 self.store.context_idle=broker.context_idle
                 broker.start()
+                self._startup_hint(False)
             logging.info('Memory access ready; reconciling transcript sources')
             on_ready=getattr(self,'_on_memory_ready',None)
             if on_ready:on_ready()

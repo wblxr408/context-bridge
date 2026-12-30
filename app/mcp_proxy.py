@@ -411,11 +411,6 @@ def main():
         import faulthandler
         faulthandler.enable()
         faulthandler.dump_traceback_later(45,repeat=False)
-    if memory.models:
-        # Initialize native numeric libraries on their owning thread; native
-        # discovery and note reads do not need the full FastEmbed dependency graph.
-        import numpy
-        import onnxruntime
     env.update(BASIC_MEMORY_SEMANTIC_EMBEDDING_MODEL=config.get('memory_embedding_model','sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2'),
                BASIC_MEMORY_SEMANTIC_EMBEDDING_PROVIDER='fastembed',BASIC_MEMORY_SEMANTIC_EMBEDDING_DIMENSIONS='384',
                BASIC_MEMORY_RERANKER_ENABLED='true',BASIC_MEMORY_RERANKER_MODEL=config.get('memory_reranker_model','BAAI/bge-reranker-base'),
@@ -448,14 +443,17 @@ def main():
                 frame=(json.dumps({'jsonrpc':'2.0','id':message.get('id'),'error':error})+'\n').encode('utf-8')
         with stdout_lock:
             sys.stdout.buffer.write(frame);sys.stdout.buffer.flush()
-    def native(message):
+    def start_native():
         nonlocal process
         with stdin_lock:
             if process is None:
                 process=subprocess.Popen(command,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
-                                         env=env,bufsize=0,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+                                         env=env,bufsize=65536,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
                 threading.Thread(target=output,daemon=True).start()
                 threading.Thread(target=stderr,daemon=True).start()
+    def native(message):
+        start_native()
+        with stdin_lock:
             process.stdin.write((json.dumps(message,ensure_ascii=False)+'\n').encode('utf-8'));process.stdin.flush()
     adapter.send_native=native
     adapter.send_client=emit
@@ -503,6 +501,14 @@ def main():
         for line in process.stderr:
             sys.stderr.buffer.write(line);sys.stderr.buffer.flush()
     try:
+        # Start only the private, budgeted child requested by the broker.
+        # Its imports overlap the numeric imports on this owning thread.
+        if (inference and os.environ.get('ENGINEERING_MEMORY_WORKER')=='1'
+                and os.environ.get('ENGINEERING_INITIAL_DISCOVERY')=='1'):
+            start_native()
+        if memory.models:
+            import numpy
+            import onnxruntime
         with ThreadPoolExecutor(max_workers=1) as pool:
             for line in sys.stdin.buffer:
                 try: message=json.loads(line)

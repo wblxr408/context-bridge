@@ -78,41 +78,103 @@ def send(sock,value,limit):
     if len(data)>limit:raise ValueError('Memory message exceeds configured size budget')
     sock.sendall(struct.pack('!I',len(data))+data)
 
-def rpc(home,message,timeout=145,*,session=None,connect_wait=None,expected_owner=None):
+def _listener_starting(home):
+    """A live, recent startup may extend only a Codex pre-dispatch wait."""
+    try:
+        with (Path(home)/'listener-starting.json').open('rb') as f:
+            raw = f.read(1025)
+        if len(raw) > 1024:
+            return False
+        mark = json.loads(raw)
+        if not isinstance(mark, dict) or mark.keys() != {'pid','started'}:
+            return False
+        pid, started = mark['pid'], mark['started']
+        if (type(pid) is not int or not 0 < pid <= 2147483647
+                or type(started) not in (int,float) or not 0 <= time.time()-started <= 25):
+            return False
+        if os.name == 'nt':
+            import _winapi
+            handle = _winapi.OpenProcess(_winapi.SYNCHRONIZE, False, pid)
+            try:
+                return _winapi.WaitForSingleObject(handle, 0) == _winapi.WAIT_TIMEOUT
+            finally:
+                _winapi.CloseHandle(handle)
+        os.kill(pid, 0)  # POSIX existence check only
+        return True
+    except (OSError, ValueError, OverflowError, RecursionError):
+        return False
+
+
+class CodexConnection:
+    """Bind checks to the first connected generation, never a stale port."""
+    def __init__(self, active=None):
+        self.owner = None
+        self.active = active
+
+    def check(self):
+        if self.active is not None and not self.active():
+            raise OwnerOffline('Codex request no longer active before dispatch')
+
+
+def rpc(home,message,timeout=145,*,session=None,connect_wait=None,expected_owner=None,codex=None):
     deadline=time.monotonic()+timeout
     connect_deadline=min(deadline,time.monotonic()+(25 if connect_wait is None else connect_wait))
+    if codex is not None:
+        grace = time.monotonic()+.2
+        if codex.owner is not None:
+            expected_owner=codex.owner
     endpoint_path=Path(home)/'resource-endpoint.json'
     while True:
+        if codex is not None:
+            codex.check()
         try:
             raw=endpoint_path.read_bytes()
             if expected_owner is not None and raw!=expected_owner:
+                if codex is not None:
+                    raise OwnerOffline('Listener replaced before dispatch')
                 raise RuntimeError('Owner changed before connect; business request not sent')
             endpoint=json.loads(raw.decode('utf-8'))
             if message.get('method')=='engineering/prepare_hook' and endpoint.get('hook_deadline_version')!=1:
                 raise RuntimeError('Existing memory owner does not enforce optional Hook deadlines')
-            sock=socket.create_connection(('127.0.0.1',endpoint['port']),timeout=min(3,max(.01,connect_deadline-time.monotonic())))
+            cap=.08 if codex is not None else 3
+            sock=socket.create_connection(('127.0.0.1',endpoint['port']),timeout=min(cap,max(.01,connect_deadline-time.monotonic())))
             break
-        except (FileNotFoundError,ConnectionRefusedError) as exc:
+        except OwnerOffline:
+            raise
+        except (FileNotFoundError,ConnectionRefusedError,TimeoutError) as exc:
             remaining=connect_deadline-time.monotonic()
+            if codex is not None:
+                if remaining<=0 or (time.monotonic()>=grace and not _listener_starting(home)):
+                    raise OwnerOffline('No listener before dispatch') from exc
+                time.sleep(min(.04,remaining))
+                continue
+            if isinstance(exc,TimeoutError):
+                if connect_wait is not None:
+                    raise OwnerOffline('Listener connection timed out before dispatch') from exc
+                raise RuntimeError('Existing EngineeringMemoryListener resource service is unavailable; business request not sent') from exc
             if remaining<=0:
                 if connect_wait is not None:
                     raise OwnerOffline('No listener before dispatch') from exc
                 raise RuntimeError('Existing EngineeringMemoryListener unavailable after bounded connection wait; business request not sent') from exc
             time.sleep(min(.2,remaining))
-        except TimeoutError as exc:
-            if connect_wait is not None:
-                raise OwnerOffline('Listener connection timed out before dispatch') from exc
-            raise RuntimeError('Existing EngineeringMemoryListener resource service is unavailable; business request not sent') from exc
         except (OSError,ValueError) as exc:
+            if codex is not None:
+                raise OwnerOffline('Listener unavailable before dispatch') from exc
             raise RuntimeError('Existing EngineeringMemoryListener resource service is unavailable; business request not sent') from exc
     # Connection retries end before send. A disconnect after this point is never replayed.
     with sock:
+        if codex is not None:
+            codex.owner=raw
         if expected_owner is not None and endpoint_path.read_bytes()!=expected_owner:
+            if codex is not None:
+                raise OwnerOffline('Listener replaced before dispatch')
             raise RuntimeError('Owner changed while connecting; business request not sent')
         sock.settimeout(max(.01,deadline-time.monotonic()))
         envelope = {'token':endpoint['token'],'message':message}
         if session is not None:
             envelope['session'] = session
+        if codex is not None:
+            codex.check()
         send(sock,envelope,MAX_REQUEST)
         result=receive(sock,MAX_RESPONSE,deadline)
     if 'broker_error' in result:raise RuntimeError(result['broker_error'])

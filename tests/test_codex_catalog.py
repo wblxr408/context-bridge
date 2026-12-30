@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import socket
 from pathlib import Path
 import socketserver
 import subprocess
@@ -21,8 +22,91 @@ bm_schema bm_search bm_write memory_governance memory_knowledge_page memory_reca
 memory_reflect memory_write_status""".split()
 
 
-class PublicCatalog(unittest.TestCase):
+class OfflineCases:
+    """Shared consumer contract for both Codex transports."""
+    def publish_after(self, seconds):
+        ready = self.endpoint.with_suffix('.next')
+        ready.write_bytes(self.live)
+        timer = threading.Timer(seconds, ready.replace, args=(self.endpoint,))
+        timer.start()
+        self.addCleanup(timer.join)
+        self.addCleanup(timer.cancel)
+        return timer
+
+    def offline(self, *, marker=None, stale=False):
+        self.online()
+        self.live = self.endpoint.read_bytes()
+        self.endpoint.unlink()
+        self.start_offline()
+        self.discover()
+        if stale:
+            port = self.enterContext(socket.socket())
+            port.bind(('127.0.0.1', 0))
+            self.endpoint.write_text(json.dumps(dict(token='old', port=port.getsockname()[1])))
+        self.marker = self.home/'listener-starting.json'
+        if marker is not None:
+            self.marker.write_text(json.dumps(marker))
+
+    def assert_offline(self, method, **params):
+        t = time.monotonic()
+        response = self.request(7, method, **params)
+        self.assertLess(time.monotonic()-t, .4)
+        self.assertEqual(response.get('error',{}).get('code'), -32000)
+        self.assertIn('request not sent', response['error']['message'])
+        self.assertFalse(self.writes())
+
+    def test_missing_listener_read_and_same_chat_recovery(self):
+        self.offline()
+        self.assert_offline('tools/call', name='bm_read', arguments={})
+        self.assert_offline('ping')
+        self.endpoint.write_bytes(self.live)
+        self.assertIn('result', self.request(8,'tools/call',name='bm_read',arguments={}))
+        self.assertEqual(len(self.writes()), 1)
+
+    def test_expired_marker_and_stale_port_fail_fast(self):
+        self.offline(marker=dict(pid=os.getpid(), started=time.time()-30), stale=True)
+        self.assert_offline('tools/call', name='bm_write', arguments={})
+        self.assert_offline('ping')
+
+    def test_live_startup_replaces_stale_port_and_dispatches_once(self):
+        self.offline(marker=dict(pid=os.getpid(), started=time.time()), stale=True)
+        self.publish_after(.58)
+        self.assertIn('result', self.request(8,'tools/call',name='bm_write', arguments={}))
+        self.assertEqual(len(self.writes()), 1)
+
+    def test_abandoned_startup_stops_waiting(self):
+        self.offline(marker=dict(pid=os.getpid(), started=time.time()))
+        timer = threading.Timer(.34, self.marker.unlink)
+        timer.start()
+        self.addCleanup(timer.join)
+        self.addCleanup(timer.cancel)
+        t = time.monotonic()
+        response = self.request(9, 'tools/call', name='bm_read', arguments={})
+        elapsed = time.monotonic()-t
+        self.assertGreaterEqual(elapsed, .30)
+        self.assertLess(elapsed, .72)
+        self.assertEqual(response['error']['code'], -32000)
+        self.assertFalse(self.writes())
+
+    def test_dead_pid_does_not_extend_wait(self):
+        child = subprocess.Popen([sys.executable, '-B', '-c', 'pass'])
+        self.addCleanup(child.__exit__, None, None, None)
+        child.wait(timeout=3)
+        self.offline(marker=dict(pid=child.pid, started=time.time()))
+        self.assert_offline('tools/call', name='bm_read', arguments={})
+
+    def test_short_replacement_without_marker_still_recovers(self):
+        self.offline()
+        self.publish_after(.09)
+        self.assertIn('result', self.request(8,'tools/call',name='bm_write', arguments={}))
+        self.assertEqual(len(self.writes()), 1)
+
+
+class PublicCatalog(OfflineCases, unittest.TestCase):
     write, read = old.SharedTransport.write, old.SharedTransport.read
+
+    def start_offline(self):
+        self.launch()
 
     def setUp(self):
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
@@ -124,6 +208,20 @@ class PublicCatalog(unittest.TestCase):
         self.assertEqual(len(self.writes()), 1)
         self.assertEqual(self.writes()[0]['message']['params']['arguments'], {'operation_id':'once'})
         self.assertTrue(all(r['session']==self.writes()[0]['session'] for r in self.seen))
+
+    def test_cancelled_write_during_preconnect_never_dispatched(self):
+        self.online()
+        self.launch()
+        self.discover()
+        self.live = self.endpoint.read_bytes()
+        self.endpoint.unlink()
+        (self.home/'listener-starting.json').write_text(json.dumps(dict(pid=os.getpid(), started=time.time())))
+        self.publish_after(.52)
+        self.write(3,'tools/call',name='bm_write',arguments={'operation_id':'cancelled'})
+        time.sleep(.09)
+        self.proc.stdin.write(b'{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":3}}\n')
+        self.assertIn('result', self.request(5, 'ping'))
+        self.assertFalse(self.writes())
 
     def test_disconnect_while_probing_cold_owner(self):
         self.online()

@@ -21,6 +21,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 	"unicode/utf8"
 )
@@ -122,6 +123,36 @@ func (l *lease) close() {
 func dialOwner(ctx context.Context, ep endpoint) (net.Conn, error) {
 	d := net.Dialer{Timeout: 250 * time.Millisecond}
 	return d.DialContext(ctx, "tcp4", "127.0.0.1:"+strconv.Itoa(ep.Port))
+}
+
+// A startup marker only changes how long to wait before connecting. It
+// cannot select a listener, authorize a call or extend a connected RPC.
+var startingPID = func(pid int) bool {
+	process, err := os.FindProcess(pid)
+	if err != nil {
+		return false
+	}
+	defer process.Release()
+	return process.Signal(syscall.Signal(0)) == nil
+}
+
+func (opt options) starting() bool {
+	f, err := os.Open(filepath.Join(opt.home, "listener-starting.json"))
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, 1025))
+	var mark object
+	var pid int
+	var started float64
+	if err != nil || len(raw) > 1024 || json.Unmarshal(raw, &mark) != nil || len(mark) != 2 ||
+		json.Unmarshal(mark["pid"], &pid) != nil || pid <= 0 || pid > 2147483647 ||
+		json.Unmarshal(mark["started"], &started) != nil {
+		return false
+	}
+	age := float64(time.Now().UnixNano())/1e9 - started
+	return age >= 0 && age <= 25 && startingPID(pid)
 }
 
 func (l *lease) connect(ctx context.Context, ep endpoint) net.Conn {
@@ -282,6 +313,16 @@ func (s *host) offline(p *packet) {
 			"capabilities": map[string]any{"tools": struct{}{}}}, 0)
 	} else if p.method == "tools/list" {
 		s.reply(p, map[string]any{"tools": []any{}}, 0)
+	} else {
+		s.unsent(p, "Local memory listener unavailable")
+	}
+}
+
+func (s *host) unsent(p *packet, reason string) {
+	msg := map[string]any{"jsonrpc": "2.0", "id": p.id, "error": map[string]any{
+		"code": -32000, "message": reason + "; request not sent"}}
+	if data, err := json.Marshal(msg); err == nil {
+		s.write(p, data)
 	}
 }
 
@@ -323,16 +364,13 @@ func (s *host) exchange(p *packet, ep endpoint, conn net.Conn, deadline time.Tim
 
 // Never hold an idle business socket while waiting for discovery. The
 // listener may take several seconds to start, longer than its frame timeout.
-func (s *host) verify(ctx context.Context, ep endpoint) bool {
+func (s *host) verify(ctx context.Context, ep endpoint, conn net.Conn) net.Conn {
 	c := s.catalog
 	if c == nil {
-		return true
-	}
-	if c.stale || c.reload {
-		return false
+		return conn
 	}
 	if !c.provisional || c.verified == ep {
-		return true
+		return conn
 	}
 	deadline, _ := ctx.Deadline()
 	for _, method := range []string{"initialize", "tools/list"} {
@@ -345,26 +383,29 @@ func (s *host) verify(ctx context.Context, ep endpoint) bool {
 		if method == "initialize" {
 			msg["params"] = json.RawMessage("{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"Codex local bridge\",\"version\":\"1\"}}")
 		}
-		conn, err := dialOwner(ctx, ep)
-		if err != nil {
-			return false
-		}
 		_, response := s.exchange(&packet{ctx: ctx, id: id, msg: msg}, ep, conn, deadline)
 		if response["result"] == nil || response["error"] != nil {
-			return false
+			return nil
 		}
 		if !sameDeclaration(response["result"], c.results[method]) {
 			c.stale = true
 			c.reload = method == "initialize"
-			return false
+			return nil
+		}
+		// exchange closed the socket. The next checked operation gets a
+		// fresh connection to this generation, never a new business retry.
+		conn, _ = dialOwner(ctx, ep)
+		if conn == nil {
+			return nil
 		}
 	}
 	if current, ok := s.opt.owner(); !ok || current != ep {
-		return false
+		conn.Close()
+		return nil
 	}
 	c.pendingInit = false
 	c.verified = ep
-	return true
+	return conn
 }
 
 func (s *host) public(p *packet) {
@@ -376,8 +417,12 @@ func (s *host) public(p *packet) {
 	discovery := p.method == "initialize" || p.method == "tools/list"
 	firstPage := p.method == "initialize" || p.params["cursor"] == nil || string(p.params["cursor"]) == "null"
 	c := s.catalog
+	if p.method == "tools/call" && c != nil && (c.stale || c.reload) {
+		s.unsent(p, "Local discovery changed")
+		return
+	}
 	probe := discovery && firstPage && c != nil && !c.stale && !c.disabled && !c.reload
-	wait := 25 * time.Second
+	wait := 200 * time.Millisecond
 	deadline, _ := p.ctx.Deadline()
 	if probe {
 		p.msg["_engineering_discovery_if_ready"] = json.RawMessage("true")
@@ -385,7 +430,7 @@ func (s *host) public(p *packet) {
 	} else if discovery {
 		wait = 350 * time.Millisecond
 	}
-	until := time.Now().Add(wait)
+	start := time.Now()
 	var conn net.Conn
 	var ep endpoint
 	for {
@@ -394,10 +439,11 @@ func (s *host) public(p *packet) {
 		}
 		var ok bool
 		if ep, ok = s.opt.owner(); ok {
-			if p.method == "tools/call" && !s.verify(p.ctx, ep) {
-				return
+			connectDeadline := deadline
+			if !discovery {
+				connectDeadline = time.Now().Add(80 * time.Millisecond)
 			}
-			ctx, cancel := context.WithDeadline(p.ctx, deadline)
+			ctx, cancel := context.WithDeadline(p.ctx, connectDeadline)
 			conn, _ = dialOwner(ctx, ep)
 			cancel()
 			if conn != nil {
@@ -408,14 +454,22 @@ func (s *host) public(p *packet) {
 			s.declare(p)
 			return
 		}
-		if !time.Now().Before(until) {
+		if elapsed := time.Since(start); elapsed >= wait &&
+			(discovery || elapsed >= 25*time.Second || !s.opt.starting()) {
 			s.offline(p)
 			return
 		}
 		select {
 		case <-p.ctx.Done():
 			return
-		case <-time.After(50 * time.Millisecond):
+		case <-time.After(40 * time.Millisecond):
+		}
+	}
+	if p.method == "tools/call" {
+		conn = s.verify(p.ctx, ep, conn)
+		if conn == nil {
+			s.unsent(p, "Local discovery verification failed")
+			return
 		}
 	}
 	raw, response := s.exchange(p, ep, conn, deadline)

@@ -12,7 +12,7 @@ import uuid
 
 from hook_mcp import handler, TOOLS
 from codex_catalog import load as load_catalog
-from resource_client import MAX_REQUEST, MAX_RESPONSE, OwnerOffline, receive, rpc, send
+from resource_client import CodexConnection, MAX_REQUEST, MAX_RESPONSE, OwnerOffline, receive, rpc, send
 from session_scope import scope_within
 
 
@@ -165,8 +165,8 @@ def serve(home, workspace, client_id, write, binding, remaining):
         finally:
             output.release()
 
-    def failure(identity):
-        emit(dict(jsonrpc='2.0',id=identity,error=dict(code=-32000,message='Local transport unavailable')))
+    def failure(identity, reason='Local transport unavailable'):
+        emit(dict(jsonrpc='2.0',id=identity,error=dict(code=-32000,message=reason)))
 
     def call(item):
         message, scope, deadline, cancelled = item
@@ -209,11 +209,11 @@ def serve(home, workspace, client_id, write, binding, remaining):
                         reply=dict(jsonrpc='2.0',id=identity,result=result)
                 else:
                     expected_owner=None
+                    connection=CodexConnection(lambda: not closing.is_set() and not cancelled.is_set()
+                                               and workspace.scope == scope)
                     if catalog is not None and message['method']=='tools/call':
-                        expected_owner=catalog.confirm(home,session)
-                        if closing.is_set() or cancelled.is_set() or workspace.scope != scope:
-                            raise ValueError('Session changed before dispatch')
-                    reply=rpc(home,message,session=session,expected_owner=expected_owner)
+                        expected_owner=catalog.confirm(home,session,connection=connection)
+                    reply=rpc(home,message,session=session,expected_owner=expected_owner,codex=connection)
                 if message['method']=='tools/list':
                     tools=reply.get('result',{}).get('tools',[])
                     if any(t.get('name') in TOOLS.values() for t in tools):
@@ -225,6 +225,9 @@ def serve(home, workspace, client_id, write, binding, remaining):
                     published=False
                     raise ValueError('Scope narrowed')
                 emit(reply,cancelled=cancelled)
+        except OwnerOffline:
+            if not published and not closing.is_set() and not cancelled.is_set():
+                failure(identity, 'Local memory listener unavailable; request not sent')
         except Exception:
             if not published and not closing.is_set() and not cancelled.is_set():
                 failure(identity)

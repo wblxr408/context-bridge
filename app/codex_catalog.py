@@ -6,7 +6,7 @@ from pathlib import Path
 import sys
 import uuid
 
-from resource_client import OwnerOffline, rpc
+from resource_client import CodexConnection, OwnerOffline, rpc
 
 _MAX_BYTES = 256 * 1024
 _PUBLIC = frozenset("""
@@ -38,12 +38,12 @@ def _validate(init, page):
         raise ValueError('Unexpected public tool inventory')
 
 
-def _query(home, session, method):
+def _query(home, session, method, *, codex=None):
     params = {} if method == 'tools/list' else dict(
         protocolVersion=_PROTOCOL, capabilities={}, clientInfo=dict(name='codex-catalog', version='1'))
     identity = uuid.uuid4().hex
     request = dict(jsonrpc='2.0', method=method, id=identity, params=params)
-    reply = rpc(home, request, session=session)
+    reply = rpc(home, request, session=session, codex=codex)
     if (not isinstance(reply, dict) or reply.get('jsonrpc') != '2.0' or reply.get('id') != identity
             or 'error' in reply or not isinstance(reply.get('result'), dict)):
         raise ValueError('Public discovery unavailable')
@@ -159,7 +159,7 @@ class Catalog:
             self.provisional = False
         return reply
 
-    def confirm(self, home, session):
+    def confirm(self, home, session, *, connection=None):
         if self.reload:
             raise ValueError('Server changed, initialize a new session')
         if not self.provisional and not self.pending_init:
@@ -171,9 +171,11 @@ class Catalog:
             return before
         # A live tools/list only supersedes the staged page. It cannot
         # validate the server identity or negotiated capabilities.
+        if connection is None:
+            connection = CodexConnection()
         for method in (self.expected if self.provisional else ('initialize',)):
             try:
-                result = _query(home, session, method)
+                result = _query(home, session, method, codex=connection)
             except ValueError:
                 self.enabled = False
                 raise
@@ -183,9 +185,7 @@ class Catalog:
                     self.reload = True
                     raise ValueError('Server changed, initialize a new session')
                 raise ValueError('Catalog changed, refresh discovery before calling')
-            current = _owner(home)
-            if current is None or (before is not None and before != current):
-                raise ValueError('Owner changed during discovery')
-            before = current
-        self.verified = before
-        return before
+            if _owner(home) != connection.owner:
+                raise OwnerOffline('Owner changed during discovery')
+        self.verified = connection.owner
+        return self.verified
