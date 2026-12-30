@@ -8,7 +8,8 @@ import subprocess
 import sys
 import time
 from datetime import datetime,timezone
-from deployment import Backup,patch_toml,patch_service,patch_basic_memory,patch_claude,hook_command,native_hooks,restore
+from deployment import (Backup, NATIVE_NAME, build_native_hook, native_binary, native_hooks,
+                        patch_toml, patch_service, patch_basic_memory, patch_claude, restore)
 
 ROOT=Path(__file__).parent
 USER=Path.home()
@@ -121,6 +122,7 @@ def install():
     claude=patch_claude(json.loads((USER/'.claude.json').read_text(encoding='utf-8-sig')),PYTHON,bridge)
     stamp=datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
     backup=Backup(ROOT/('backup-'+stamp),ALLOWED)
+    launcher=build_native_hook(ROOT,backup.folder)
     previous,ownership=quiesce()
     task_xml=powershell("Export-ScheduledTask -TaskName 'EngineeringMemoryListener'")
     (backup.folder/'scheduled-task.xml').write_text(task_xml,encoding='utf-8')
@@ -129,7 +131,9 @@ def install():
         backup.remember(path)
     try:
         for source in (ROOT/'app').rglob('*'):
-            if source.is_file() and '__pycache__' not in source.parts and source.suffix not in {'.pyc','.pyo'}:backup.copy(source,SERVICE/'app'/source.relative_to(ROOT/'app'))
+            if source.is_file() and source.name!=NATIVE_NAME and '__pycache__' not in source.parts and source.suffix not in {'.pyc','.pyo'}:backup.copy(source,SERVICE/'app'/source.relative_to(ROOT/'app'))
+        if launcher:
+            backup.copy(launcher,native_binary(SERVICE))
         backup.copy(ROOT/'basic-memory-mcp-bridge.py',USER/'.codex/bin/basic-memory-mcp-bridge.py')
         config=json.loads((SERVICE/'config.json').read_text(encoding='utf-8-sig'))
         for source in (ROOT/'models').rglob('*'):
@@ -154,14 +158,9 @@ def install():
         backup.write(USER/'.claude.json',json.dumps(claude,ensure_ascii=False,indent=2))
         bm=json.loads((USER/'.basic-memory/config.json').read_text(encoding='utf-8-sig'))
         backup.write(USER/'.basic-memory/config.json',json.dumps(patch_basic_memory(bm,SERVICE/'models'),ensure_ascii=False,indent=2))
-        previous_command=hook_command(PYTHON,SERVICE)
         for kind,path in [('codex',USER/'.codex/hooks.json'),('claude',USER/'.claude/settings.json')]:
             try:current=json.loads(path.read_text(encoding='utf-8-sig'))
             except FileNotFoundError:current={}
-            command=hook_command(PYTHON,SERVICE,kind)
-            for group in current.get('hooks',{}).get('UserPromptSubmit',[]):
-                for hook in group.get('hooks',[]):
-                    if hook.get('command')==previous_command:hook['command']=command
             updated=native_hooks(current,PYTHON,SERVICE,kind)
             backup.write(path,json.dumps(updated,ensure_ascii=False,indent=2))
         for skill,targets in [('context-bridge',[USER/'.codex/skills/context-bridge',USER/'.agents/skills/context-bridge']),

@@ -487,7 +487,15 @@ class ResourceBroker:
                     request=receive(self.request,MAX_REQUEST)
                     if not isinstance(request,dict) or not hmac.compare_digest(str(request.get('token','')),owner.token):
                         raise PermissionError('Unauthorized local memory connection')
-                    result=owner.execute(request.get('message'),session=request.get('session'))
+                    message=request.get('message')
+                    if isinstance(message,dict) and message.get('method')=='engineering/native_hook':
+                        if request.get('session') is not None:
+                            raise PermissionError('Native hooks do not accept MCP sessions')
+                        from native_hook import serve
+                        try:serve(owner,self.request,message.get('params'))
+                        except (OSError,ValueError,EOFError,RuntimeError):pass
+                        return
+                    result=owner.execute(message,session=request.get('session'))
                 except Exception as exc:result={'broker_error':str(exc)[:600]}
                 try:
                     self.request.settimeout(5);send(self.request,result,MAX_RESPONSE)
@@ -507,7 +515,8 @@ class ResourceBroker:
         server=Server(('127.0.0.1',0),Handler)
         try:
             self.home.mkdir(parents=True,exist_ok=True)
-            temporary.write_text(json.dumps({'port':server.server_address[1],'token':self.token,'pid':os.getpid(),'hook_deadline_version':1}),encoding='utf-8')
+            temporary.write_text(json.dumps({'port':server.server_address[1],'token':self.token,'pid':os.getpid(),
+                'hook_deadline_version':1,'native_hook_version':int(self.hook_catalog is not None)}),encoding='utf-8')
             if os.name=='nt':
                 identity=os.environ.get('USERDOMAIN','')+'\\'+os.environ['USERNAME']
                 completed=subprocess.run(['icacls.exe',str(temporary),'/inheritance:r','/grant:r',identity+':F','*S-1-5-18:F'],

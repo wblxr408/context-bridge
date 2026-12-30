@@ -1195,6 +1195,11 @@ class MemoryRuntime:
         if not canonical_path(ancestor).is_relative_to(self.vault):raise ValueError('Managed memory path escapes the configured vault')
         return path
 
+    def published_sources_match(self, event_id, sources):
+        from memory_integration import published_sources_match
+        with self.lock:
+            return published_sources_match(self.db, event_id, sources)
+
     def retain(self, event_id, claims, sources, occurred_at=None):
         if not isinstance(event_id, str) or not event_id.strip() or not isinstance(claims, list) or not claims:
             raise ValueError('Event identity and nonempty claims are required')

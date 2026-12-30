@@ -9,7 +9,7 @@ import subprocess
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from deployment import Backup, restore
+from deployment import Backup, NATIVE_NAME, build_native_hook, native_binary, restore
 from canonical import canonical_path
 from knowledge_signals import resolve_active_rail_provenance
 
@@ -57,12 +57,13 @@ def owned(path, root):
     return path
 
 
-def copy_app(source, destination):
-    source = canonical_path(Path(source) / 'app')
-    for path in source.rglob('*'):
+def copy_app(source, destination, *, previous=None):
+    app = canonical_path(Path(source) / 'app')
+    for path in app.rglob('*'):
         if canonical_path(path) != path:
             raise ValueError('Runtime source contains a redirected path; select an ordinary reviewed release')
-    shutil.copytree(source, destination, ignore=shutil.ignore_patterns('__pycache__', '*.pyc', '*.pyo'))
+    shutil.copytree(app, destination, ignore=shutil.ignore_patterns('__pycache__', '*.pyc', '*.pyo', NATIVE_NAME))
+    build_native_hook(source,destination,previous=previous)
 
 
 @contextmanager
@@ -115,7 +116,7 @@ def _source_info(root, rail):
                                   text=True,check=True,timeout=10).stdout.strip()
         if Path(git('rev-parse','--show-toplevel')).resolve()==root:
             info.update(revision=git('rev-parse','HEAD'),
-                        dirty=bool(git('status','--porcelain','--','app','requirements.txt','basic-memory-mcp-bridge.py',
+                        dirty=bool(git('status','--porcelain','--','app','native-hook/main.go','requirements.txt','basic-memory-mcp-bridge.py',
                                        'context-bridge/scripts/requirements.py','context-bridge/scripts/retention.py')))
     except (OSError,subprocess.SubprocessError):
         pass  # An unpacked distribution need not be a Git checkout.
@@ -261,9 +262,9 @@ def activate(home, source, *, fallback_source=None, package=None, plugins=(), tr
     try:
         policies=handoff_updates(source,tuple(checkpoint_roots),record['prior_pointer'])
         record['checkpoint_targets']=[str(target) for target in policies]
-        staged = folder / 'candidate-app';copy_app(source, staged)
+        staged = folder / 'candidate-app';copy_app(source, staged, previous=native_binary(home))
         if fallback_source:
-            copy_app(fallback_source, folder / 'fallback-app')
+            copy_app(fallback_source, folder / 'fallback-app', previous=native_binary(home))
             record['fallback_release']=_source_info(canonical_path(fallback_source), rail)
             if transport:
                 record['fallback_transport']=(Path(fallback_source)/'basic-memory-mcp-bridge.py').read_text(encoding='utf-8')

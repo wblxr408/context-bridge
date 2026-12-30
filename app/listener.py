@@ -483,7 +483,7 @@ def save_notes(config, jid, payload, notes):
     return save(config,jid,payload,notes)
 
 
-def verify_files(config, files, *, deadline=None):
+def verify_files(config, files, session=None, *, deadline=None):
     from resource_client import rpc
     from deferred_writes import result_value,document
     from memory_runtime import parse_note
@@ -494,7 +494,7 @@ def verify_files(config, files, *, deadline=None):
         timeout = 120 if deadline is None else deadline - time.monotonic()
         if timeout <= 0:
             raise RuntimeError('NOT_FOUND: initial index visibility window expired')
-        response=rpc(Path(config.get('service_home') or DEFAULT_HOME),message,timeout=timeout)
+        response=rpc(Path(config.get('service_home') or DEFAULT_HOME),message,timeout=timeout,session=session)
         value=result_value(response)
         if isinstance(value, dict) and not isinstance(value.get('content'), str) and (
                 value.get('code') == 'NOT_FOUND' or value.get('error') == 'NOT_FOUND'):
@@ -791,6 +791,9 @@ class Service:
             logging.exception('Archive refresh deferred; prior cards preserved')
 
     def _confirm_capture(self, job, files):
+        # Keep verification in the queued event's workspace. Neither the
+        # generated note nor its native readback can supply access authority.
+        session={'session_id':'capture-readback:'+job['id'], 'scope':json.loads(job['payload']).get('cwd')}
         # Retry only the idempotent read. Neither publication nor the paid
         # evaluation can re-enter this loop. Later attempts use durable delays.
         delays = iter((.05, .1, .2) if not job['error'] else ())
@@ -798,9 +801,9 @@ class Service:
         while True:
             try:
                 if deadline is None:
-                    verify_files(self.config, files)
+                    verify_files(self.config, files, session)
                 else:
-                    verify_files(self.config, files, deadline=deadline)
+                    verify_files(self.config, files, session, deadline=deadline)
                 return True
             except RuntimeError as exc:
                 if not re.search(r'\bNOT_FOUND\b', str(exc)):

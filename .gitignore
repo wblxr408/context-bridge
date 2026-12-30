@@ -21,6 +21,9 @@
 !/accept_checkpoint_installed.py
 !/requirements.txt
 !/native-memory/
+!/native-hook/
+!/native-hook/*.go
+!/native-hook/test_process.py
 !/native-memory/Dockerfile
 !/native-memory/worker.py
 !/THIRD_PARTY_NOTICES.md

@@ -1,6 +1,7 @@
 """Reconnect compatible installed adapters during the existing reconciliation cycle."""
 import ast,json,sys,time
 from pathlib import Path
+from uuid import uuid4
 
 TARGETS={'ranked_search':'bm_search','read':'bm_read','context':'bm_context','write':'bm_write','edit':'bm_edit'}
 
@@ -48,7 +49,8 @@ def replace(path,text,home,backup=None):
     if backup is not None:
         backup.write(path,text)
         return True
-    folder=Path(home)/'adapter-backups'/str(time.time_ns());folder.mkdir(parents=True)
+    folder=Path(home)/'adapter-backups'/f'{time.time_ns()}-{uuid4().hex}'
+    folder.mkdir(parents=True)
     if old is not None:(folder/path.name).write_text(old,encoding='utf-8')
     (folder/'source.json').write_text(json.dumps({'path':str(path),'reason':'compatible_adapter_reconciliation'}),encoding='utf-8')
     tmp=path.with_suffix(path.suffix+'.engineering-tmp');tmp.write_text(text,encoding='utf-8');tmp.replace(path)

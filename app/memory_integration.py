@@ -156,6 +156,11 @@ def cited_sources(payload, notes):
     return {role: '\n\n'.join(parts) for role, parts in excerpts.items()}
 
 
+def published_sources_match(db,event_id,sources):
+    prior=db.execute('SELECT payload FROM memory_events WHERE id=?', (event_id,)).fetchone()
+    return bool(prior and json.loads(prior[0]).get('sources')==sources)
+
+
 def capture_claims(memory,event_id,payload,notes):
     claims=[]
     for note in notes:
@@ -172,15 +177,12 @@ def capture_claims(memory,event_id,payload,notes):
                        'history_origin':payload.get('_origin',{}).get('history_origin','current_source')})
     if claims:
         sources = cited_sources(payload, notes)
-        # A pre-upgrade retry must preserve the exact already-published payload.
-        with memory.lock:
-            prior = memory.db.execute('SELECT payload FROM memory_events WHERE id=?', (event_id,)).fetchone()
-            if prior:
-                original = {role: payload[role] for role in ('user', 'final')}
-                if json.loads(prior[0]).get('sources') == original:
-                    sources = original
-        result=memory.retain(event_id,claims,sources,payload.get('occurred_at'))
-        return result
+        # Only exact pre-upgrade retries may reuse the already-published full
+        # turn. The writer still verifies the entire event and rejects conflicts.
+        original = {role: payload.get(role, '') for role in ('user', 'final')}
+        if sources != original and memory.published_sources_match(event_id, original):
+            sources = original
+        return memory.retain(event_id,claims,sources,payload.get('occurred_at'))
     return {'status':'skipped'}
 
 

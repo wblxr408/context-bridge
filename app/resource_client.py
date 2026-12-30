@@ -184,6 +184,16 @@ class RemoteRuntime:
     def notes(self):return self.invoke('notes')
     def observations(self,*args,**kwargs):return self.invoke('observations',*args,**kwargs)
     def governance(self,*args,**kwargs):return self.invoke('governance',*args,**kwargs)
+    def published_sources_match(self, event_id, sources):
+        # Compare in the listener's own ledger. Don't send an uncited full turn
+        # to the worker or hold a local lock across the retain RPC.
+        from contextlib import closing
+        import sqlite3
+        from memory_integration import published_sources_match
+        uri=(self.home/'state.sqlite').absolute().as_uri()+'?mode=ro'
+        with closing(sqlite3.connect(uri,uri=True,timeout=2)) as db:
+            return published_sources_match(db,event_id,sources)
+
     def retain(self,*args,**kwargs):return self.invoke('retain',*args,**kwargs)
     def reflect(self,query,scope=None,generator=None,*,as_of=None,history=False):
         options={}

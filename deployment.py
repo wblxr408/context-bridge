@@ -3,8 +3,10 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import sqlite3
+import subprocess
 import tomllib
 from datetime import datetime,timezone
 from uuid import uuid4
@@ -97,6 +99,48 @@ def hook_command(python,service,kind=None):
     return command if kind is None else command+' --kind '+kind
 
 CODEX_MEMORY_EVENTS=('SessionStart','UserPromptSubmit','PreToolUse','PostToolUse')
+NATIVE_NAME='native-hook.exe' if os.name=='nt' else 'native-hook'
+
+
+def native_binary(service):
+    return Path(service)/'app'/NATIVE_NAME
+
+
+def build_native_hook(source, destination, *, previous=None):
+    """Build from the selected release into a private staging directory, offline.
+
+    A code-only upgrade may not rewrite client settings. Keep the installed
+    launcher usable with old listeners via its existing Python fallback.
+    """
+    source=canonical_path(source)/'native-hook'/'main.go'
+    target=Path(destination)/NATIVE_NAME
+    compiler=shutil.which('go')
+    if source.is_file() and compiler:
+        if canonical_path(source)!=source:
+            raise ValueError('Redirected native Hook source')
+        env=dict(os.environ,CGO_ENABLED='0',GOENV='off',GOFLAGS='',GOPROXY='off',
+                 GOSUMDB='off',GOWORK='off',GOTOOLCHAIN='local')
+        subprocess.run([compiler,'build','-trimpath','-o',str(target),str(source)],
+                       cwd=source.parent,env=env,check=True,timeout=120)
+        return target
+    if previous and previous.is_file():
+        if canonical_path(previous)!=previous:
+            raise ValueError('Redirected installed Hook launcher')
+        shutil.copy2(previous,target)
+        return target
+    return None
+
+
+def native_command(python,service,kind,*,windows=False):
+    if kind not in ('codex','claude'):
+        raise ValueError('Unknown native Hook client')
+    home=Path(service).as_posix()
+    args=[native_binary(service).as_posix(),'--home',home,'--client',kind,
+          '--',Path(python).as_posix(),(Path(service)/'app/memory_cli.py').as_posix(),
+          'hook','--home',home,'--kind',kind]
+    if windows:
+        return '& '+' '.join("'"+arg.replace("'","''")+"'" for arg in args)
+    return shlex.join(args)
 
 def windows_commands(python,service):
     """Only the two locally generated Codex commands, including the legacy submit hook."""
@@ -111,16 +155,58 @@ def windows_commands(python,service):
     return {hook_command(python,service):prefix+' hook',
             hook_command(python,service,'codex'):prefix+' hook --kind codex'}
 
+def _joint_submit(hook,service,kind):
+    """A bound Rail command already calls this service on submit."""
+    if hook.get('type')!='command' or not isinstance(hook.get('command'),str):
+        return False
+    try:
+        args=shlex.split(hook['command'])
+    except ValueError:
+        return False
+    home=Path(service).as_posix()
+    prefix=[native_binary(service).as_posix(),'--home',home,'--client',kind,'--binding']
+    return (args[:6]==prefix and len(args)>10 and re.fullmatch('rail-[0-9a-f]{32}',args[6]) is not None
+            and args[7]=='--' and args[-2:]==['--bridge-home',home])
+
+
 def native_hooks(config,python,service,kind):
-    updated=append_hook_config(config,hook_command(python,service,kind),client=kind,session_windows=True)
-    if kind=='codex':
-        commands=windows_commands(python,service)
-        for event in CODEX_MEMORY_EVENTS:
-            for group in updated['hooks'][event]:
-                for hook in group.get('hooks',[]):
-                    command=hook.get('command')
-                    if hook.get('type')=='command' and command in commands:
-                        hook.setdefault('commandWindows',commands[command])
+    binary=native_binary(service)
+    native=binary.is_file()
+    if native and canonical_path(binary)!=binary.absolute():
+        raise ValueError('Redirected installed Hook launcher')
+    legacy=hook_command(python,service)
+    ordinary=hook_command(python,service,kind)
+    resident=native_command(python,service,kind)
+    desired=resident if native else ordinary
+    windows=windows_commands(python,service) if kind=='codex' else {}
+    if windows:
+        windows[resident]=native_command(python,service,kind,windows=True)
+    template=append_hook_config({},desired,client=kind,session_windows=True)['hooks']
+    updated=copy.deepcopy(config)
+    for event,groups in template.items():
+        entries=updated.setdefault('hooks',{}).setdefault(event,[])
+        matches=[hook for group in entries for hook in group.get('hooks',[])
+                 if hook.get('type')=='command' and hook.get('command') in (legacy,ordinary,resident)]
+        if event=='UserPromptSubmit':
+            joint=[h for g in entries for h in g.get('hooks',[]) if _joint_submit(h,service,kind)]
+            if joint:
+                if matches or len(joint)>1:
+                    raise ValueError('Conflicting native memory submit commands')
+                continue
+        if len(matches)>1:
+            raise ValueError('Ambiguous managed Hook in '+event)
+        if not matches:
+            entries.extend(groups)
+            hook=groups[0]['hooks'][0]
+        else:
+            hook=matches[0]
+            command=hook['command']
+            if 'commandWindows' in hook and (command not in windows or hook['commandWindows']!=windows[command]):
+                continue  # Preserve a user-supplied platform override as a unit.
+            if native or command==resident or kind=='claude':
+                hook['command']=desired
+        if windows:
+            hook['commandWindows']=windows[hook['command']]
     return updated
 
 class Backup:

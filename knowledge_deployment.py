@@ -1,7 +1,7 @@
 """Activate only the selected Bridge runtime and optional knowledge context settings.
 
 Uses the installed listener's maintenance lock and runtime backup. The context
-receipt contains only managed additions, never the client's credential settings.
+receipt contains only managed additions and commands, never client credentials.
 """
 import argparse
 from copy import deepcopy
@@ -10,32 +10,40 @@ from pathlib import Path
 import sys
 
 import install
-from deployment import CODEX_MEMORY_EVENTS, native_hooks, windows_commands
+from deployment import CODEX_MEMORY_EVENTS, native_hooks
 from runtime_deployment import activate, atomic_json, rollback, UpgradeFailure
 
 
-def changes(before, after):
+def changes(before, after, kind=None):
     hooks=before.get("hooks",{})
     added={}
-    windows=[]
-    commands=windows_commands(install.PYTHON,install.SERVICE)
+    replaced=[]
+    verified=False
     for event,groups in after.get("hooks",{}).items():
         prior=deepcopy(hooks.get(event,[]))
-        if event in CODEX_MEMORY_EVENTS:
-            for i,(old,new) in enumerate(zip(prior,groups)):
-                for j,(hook,installed) in enumerate(zip(old.get("hooks",[]),new.get("hooks",[]))):
-                    command=hook.get("command")
-                    if (hook.get("type")=="command" and command in commands and "commandWindows" not in hook
-                            and installed.get("commandWindows")==commands[command]):
-                        hook["commandWindows"]=commands[command]
-                        windows.append([event,i,j,command,commands[command]])
+        if event in (*CODEX_MEMORY_EVENTS,'PostToolUseFailure'):
+            for old,new in zip(prior,groups):
+                for hook,installed in zip(old.get("hooks",[]),new.get("hooks",[])):
+                    if hook==installed:
+                        continue
+                    if not verified:
+                        clients=(kind,) if kind in ('codex','claude') else ('codex','claude')
+                        verified=any(native_hooks(before,install.PYTHON,install.SERVICE,client)==after
+                                     for client in clients)
+                        if not verified:
+                            raise ValueError('Unrecognized Hook replacement')
+                    keys=('command','commandWindows')
+                    original={key:hook[key] for key in keys if key in hook}
+                    selected={key:installed[key] for key in keys if key in installed}
+                    replaced.append([event,original,selected])
+                    hook.update(selected)
         if groups[:len(prior)]!=prior:
             raise ValueError("Only managed additions to context hooks can be deployed")
         if len(groups)>len(prior):
             added[event]={"new":event not in hooks,"entries":groups[len(prior):]}
     delta={"new":"hooks" not in before,"added":added}
-    if windows:
-        delta["windows"]=windows
+    if replaced:
+        delta["replaced"]=replaced
     if before.get("knowledge_context")!=after.get("knowledge_context"):
         delta["settings"]={"original":before.get("knowledge_context"),
                            "installed":after["knowledge_context"]}
@@ -54,6 +62,22 @@ def undo(current,delta):
         else:
             result["knowledge_context"]=settings["original"]
     hooks=result.get("hooks",{})
+    for event,original,selected in delta.get("replaced",[]):
+        # A concurrent insertion may have moved the original group. Roll back
+        # only fields still owned by this receipt and retain later user edits.
+        matches=[hook for group in hooks.get(event,[]) for hook in group.get("hooks",[])
+                 if hook.get("type")=="command" and any(hook.get(k)==v for k,v in selected.items())]
+        if len(matches)>1:
+            raise ValueError('Cannot identify one installed Hook in '+event)
+        if matches:
+            hook=matches[0]
+            for key,value in selected.items():
+                if hook.get(key)==value:
+                    if key in original:
+                        hook[key]=original[key]
+                    else:
+                        hook.pop(key)
+    # Historical receipts only recorded an index and platform alias.
     for event,i,j,command,installed in delta.get("windows",[]):
         groups=hooks.get(event,[])
         if i<len(groups) and j<len(groups[i].get("hooks",[])):
@@ -113,8 +137,9 @@ def withdraw_reviews(home,receipt):
     return {"withdrawn":count,"unchanged":len(batch["reviews"])-count}
 
 
-def planned(settings):
-    before={key:load(path) for key,path in targets().items()}
+def planned(settings, *, before=None):
+    if before is None:
+        before={key:load(path) for key,path in targets().items()}
     after={"service":{**before["service"],"knowledge_context":settings}}
     for kind in ("codex","claude"):
         after[kind]=native_hooks(before[kind],install.PYTHON,install.SERVICE,kind)
@@ -159,8 +184,7 @@ def main():
         settings=json.load(sys.stdin)
         if not isinstance(settings,dict):
             parser.error("A settings object is required")
-        before,after=planned(settings)
-        delta={key:changes(before[key],after[key]) for key in before}
+        before={key:load(path) for key,path in targets().items()}
     previous,lock=install.quiesce(runtime_restore=args.restore)
     resume=True
     try:
@@ -178,6 +202,10 @@ def main():
                 raise
             receipt=Path(result["receipt"])
             try:
+                # Select commands from the staged runtime that actually built.
+                # Keep the pre-lock configuration for write's conflict check.
+                before,after=planned(settings,before=before)
+                delta={key:changes(before[key],after[key],key) for key in before}
                 atomic_json(receipt.parent/"context-changes.json",delta)
                 write(before,after)
             except BaseException:

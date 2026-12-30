@@ -76,12 +76,44 @@ class ListenerCatalogResource(unittest.TestCase):
         self.assertIsNotNone(row, 'The actual transcript event never reached the existing queue')
         self.assertEqual(row['state'], 'saved', dict(row))
         files = json.loads(row['files']);self.assertTrue(files)
-        original = result_value(rpc(self.home, {'jsonrpc': '2.0', 'id': 'original-read', 'method': 'tools/call',
+        read = {'jsonrpc': '2.0', 'id': 'original-read', 'method': 'tools/call',
             'params': {'name': 'bm_read', 'arguments': {'identifier': files[0]['permalink'], 'project': 'main',
-                                                      'include_frontmatter': True, 'output_format': 'json'}}}))
+                                                      'include_frontmatter': True, 'output_format': 'json'}}}
+        unbound = rpc(self.home, read)['result']['structuredContent']['result']
+        self.assertEqual(unbound['error_code'], 'scope_unbound')
+        outside = rpc(self.home, read, session={'session_id': 'other', 'scope': 'D:/other'})
+        self.assertTrue(outside['result']['isError'])
+        self.assertNotIn(quote, json.dumps(outside, ensure_ascii=False))
+        original = result_value(rpc(self.home, read, session={'session_id': 'catalog', 'scope': 'D:/catalog'}))
         self.assertIn(quote, original['content'])
         self.assertEqual(original['frontmatter']['source_event'], row['id'])
         found = self.remote.recall('中文', scope='D:/catalog', mode='text')['results']
         self.assertTrue(found);self.assertIn(quote, found[0]['excerpt'])
         self.assertEqual(self.remote.recall('中文', scope='D:/other', mode='text')['results'], [])
         self.assertEqual(budget_report(self.reader.db, self.config)['charged_calls'], 0)
+
+    def test_remote_capture_reuses_exact_old_evidence_and_limits_new_sources(self):
+        from memory_integration import capture_claims
+        from memory_runtime import parse_note
+        from pathlib import Path
+
+        self.start()
+        quote = "以后在这个项目里提供中文答复，保留原始代码标识符。"
+        final = "已记录，仅本轮讨论的附注无需长期保存。"
+        payload = {"user": quote, "final": final, "cwd": "D:/catalog"}
+        note = {"kind": "preference", "subject": "项目答复", "predicate": "语言", "value": quote,
+                "evidence": [{"source": "user", "quote": quote}]}
+        full = {**note, "evidence": [*note["evidence"], {"source": "final", "quote": final}]}
+        first = capture_claims(self.remote, "language-legacy", payload, [full])
+        retried = capture_claims(self.remote, "language-legacy", payload, [note])
+        self.assertFalse(first["duplicate"])
+        self.assertTrue(retried["duplicate"])
+        self.assertEqual(first["source"], retried["source"])
+        old = parse_note(Path(first["source"]), self.vault)
+        self.assertEqual(old["meta"]["memory_payload"]["sources"], {"user": quote, "final": final})
+        current = capture_claims(self.remote, "language-current", payload, [note])
+        fresh = parse_note(Path(current["source"]), self.vault)
+        self.assertEqual(fresh["meta"]["memory_payload"]["sources"], {"user": quote, "final": ""})
+        with self.assertRaises(RuntimeError):
+            capture_claims(self.remote, "language-current", payload, [{**note, "predicate": "工作区"}])
+        self.assertEqual(parse_note(Path(current["source"]), self.vault)["meta"], fresh["meta"])
