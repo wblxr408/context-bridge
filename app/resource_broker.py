@@ -72,6 +72,9 @@ class ResourceBroker:
         self._context_reader=None
         self._alternate_reader=None
         self._rail_reader=None
+        # This SQLite connection is never owned by the native model worker.
+        # Its own lock keeps reads serialized even during worker discovery.
+        self._rail_execution=threading.Lock()
         self._rail_settings=self._catalog_settings(config)
         self._routing_lock=threading.Lock()
         self._routes=bytearray(65536)
@@ -104,6 +107,41 @@ class ResourceBroker:
     def _catalog_settings(config):
         return tuple(config.get(key) for key in ('session_scope','bind_session_pwd','vault','memory_models',
                                                 'memory_embedding_model','memory_reranker_model'))
+
+    def _try_rail_read(self, message, budget_end):
+        if (self._context_reader is None or '_engineering_session' in message
+                or message['method'] != 'engineering/runtime'):
+            return None
+        params = message.get('params')
+        if not isinstance(params, dict) or params.get('name') not in ('query_revision', 'recall'):
+            return None
+        if params.get('name') == 'recall':
+            options = params.get('kwargs')
+            if not isinstance(options, dict) or options.get('mode') != 'text':
+                return None
+        wait = max(0, min(self.queue_seconds, budget_end - time.monotonic()))
+        if not self._rail_execution.acquire(timeout=wait):
+            raise TimeoutError('Memory catalog queue deadline exceeded')
+        try:
+            if self.stopping.is_set():
+                raise RuntimeError('Memory listener is stopping')
+            deadline = min(budget_end, time.monotonic() + self.request_seconds)
+            if time.monotonic() >= deadline:
+                raise TimeoutError('Memory request expired before dispatch')
+            try:
+                response = self._rail_read(message, deadline)
+            except (OSError, sqlite3.Error, ValueError):
+                # Only these idempotent reads may return to the governed
+                # worker. Discard any partially reconciled view first.
+                if self._rail_reader:
+                    self._rail_reader.close()
+                    self._rail_reader = None
+                response = None
+            if time.monotonic() >= deadline:
+                raise TimeoutError('Memory request deadline exceeded')
+            return response
+        finally:
+            self._rail_execution.release()
 
     def _rail_read(self,message,deadline):
         """Serve only compact, internal Rail catalog reads under the business slot.
@@ -521,7 +559,11 @@ class ResourceBroker:
         dispatched=False
         try:
             with self.foreground_lock:self.foreground_waiters+=1
-            try:acquired=self.execution.acquire(timeout=max(0,min(self.queue_seconds,budget_end-time.monotonic())))
+            try:
+                local_response = self._try_rail_read(message, budget_end)
+                if local_response is not None:
+                    return local_response
+                acquired=self.execution.acquire(timeout=max(0,min(self.queue_seconds,budget_end-time.monotonic())))
             finally:
                 with self.foreground_lock:self.foreground_waiters-=1
             if not acquired:
@@ -533,17 +575,6 @@ class ResourceBroker:
             self.active_method=message['method'];self.active_started=time.monotonic()
             deadline=min(budget_end,time.monotonic()+self.request_seconds)
             if time.monotonic()>=deadline:raise TimeoutError('Memory request expired before dispatch')
-            try:
-                local_response=self._rail_read(message,deadline)
-            except (OSError,sqlite3.Error,ValueError):
-                # Retry only these idempotent reads on the original path.
-                # A failed reconciliation cannot seed another resident read.
-                if self._rail_reader:
-                    self._rail_reader.close()
-                    self._rail_reader=None
-                local_response=None
-            if time.monotonic()>=deadline:raise TimeoutError('Memory request deadline exceeded')
-            if local_response is not None:return local_response
             dispatched=True
             # The governed worker answers these operations itself. After an
             # idle reap, discovering a second MCP process can exceed the entire
@@ -820,6 +851,7 @@ class ResourceBroker:
         if self.server:self.server.shutdown();self.server.server_close()
         with self.execution:
             self._stop_worker()
+        with self._rail_execution:
             if self._rail_reader:
                 self._rail_reader.close()
                 self._rail_reader=None

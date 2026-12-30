@@ -183,6 +183,27 @@ class ResidentCatalog(unittest.TestCase):
         self.assertTrue(denied['result']['isError'])
         self.assertNotIn('scoped transaction key', json.dumps(denied))
 
+    def test_first_scoped_read_completes_while_native_discovery_is_still_cold(self):
+        started, release = threading.Event(), threading.Event()
+        def delayed(deadline):
+            started.set()
+            release.wait(6)
+            self.broker.discovery = {'pages': {None: {'result': {'tools': []}}}}
+        with patch.object(self.broker, '_start_worker', side_effect=delayed):
+            worker = threading.Thread(target=self.broker._warm_discovery_once)
+            worker.start()
+            try:
+                self.assertTrue(started.wait(2))
+                rev = result_value(rpc(self.home, self.rev, timeout=1.5))
+                found = result_value(rpc(self.home, self.query, timeout=1.5))
+                self.assertEqual(found['catalog_revision'], rev['revision'])
+                self.assertEqual([r['permalink'] for r in found['results']], ['main/invoice'])
+                self.assertNotIn('reserved', json.dumps(found))
+                self.assertTrue(worker.is_alive())
+            finally:
+                release.set()
+                worker.join(5)
+
     def test_cold_read_uses_last_committed_catalog_during_an_unrelated_write(self):
         self.catalog.catalog._index_pending()
         self.catalog.query_revision()
