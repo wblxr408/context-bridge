@@ -1,5 +1,5 @@
 // Command native-hook forwards one host event to an already running listener.
-// Build with go build -trimpath -o <destination> ./native-hook/main.go
+// Build with go build -trimpath -o <destination> ./native-hook/main.go ./native-hook/mcp.go
 package main
 
 import (
@@ -28,6 +28,7 @@ type options struct {
 	home, client, binding string
 	railOnly              bool
 	fallback              []string
+	mcpReply              func([]byte) bool
 }
 
 type endpoint struct {
@@ -45,8 +46,12 @@ type reply struct {
 
 func main() {
 	var opt options
+	var relay bool
+	var memoryPython string
 	flags := flag.NewFlagSet("native-hook", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
+	flags.BoolVar(&relay, "mcp", false, "host-owned stdio hook relay")
+	flags.StringVar(&memoryPython, "memory-python", "", "installed memory fallback interpreter")
 	flags.StringVar(&opt.home, "home", "", "listener home")
 	flags.StringVar(&opt.client, "client", "", "codex or claude")
 	flags.StringVar(&opt.binding, "binding", "", "pre-registered Rail binding")
@@ -59,6 +64,13 @@ func main() {
 	if len(opt.fallback) > 0 && (os.Args[len(os.Args)-len(opt.fallback)-1] != "--" ||
 		!filepath.IsAbs(opt.fallback[0])) {
 		os.Exit(2)
+	}
+
+	if relay {
+		if opt.binding == "" || opt.railOnly || (memoryPython != "" && !filepath.IsAbs(memoryPython)) {
+			os.Exit(2)
+		}
+		os.Exit(opt.serveMCP(memoryPython))
 	}
 
 	// Keep the legacy optional budget. Rail's mandatory task packet has its
@@ -110,7 +122,7 @@ func publish(ctx context.Context, output []byte) bool {
 }
 
 func (opt options) unavailable() int {
-	if opt.binding != "" {
+	if opt.binding != "" || opt.mcpReply != nil {
 		return 1
 	}
 	_, _ = os.Stdout.WriteString("{}\n")
@@ -123,6 +135,16 @@ func (opt options) legacy(ctx context.Context, data []byte) int {
 	}
 	// Only the installed argument vector can select local code. No shell.
 	cmd := exec.CommandContext(ctx, opt.fallback[0], opt.fallback[1:]...)
+	if opt.mcpReply != nil {
+		cmd.Env = append(os.Environ(), "CONTEXTRAIL_MCP_HOOK=1")
+		cmd.Stdin = bytes.NewReader(data)
+		result, err := cmd.Output()
+		result = bytes.TrimSpace(result)
+		if err != nil || len(result) == 0 || len(result) > maxResponse || result[0] != '{' || !json.Valid(result) || !opt.mcpReply(result) {
+			return 1
+		}
+		return 0
+	}
 	cmd.Stdin, cmd.Stdout = bytes.NewReader(data), os.Stdout
 	if cmd.Run() != nil {
 		return 1
@@ -151,6 +173,9 @@ func (opt options) connect(ctx context.Context, data []byte) (net.Conn, []byte) 
 		"payload": json.RawMessage(data),
 	}
 	var request bytes.Buffer
+	if opt.mcpReply != nil {
+		params["mcp"] = true
+	}
 	encoder := json.NewEncoder(&request)
 	encoder.SetEscapeHTML(false)
 	err = encoder.Encode(map[string]any{
@@ -200,6 +225,10 @@ func (opt options) run(ctx context.Context) int {
 	if data == nil {
 		return opt.unavailable()
 	}
+	return opt.forward(ctx, data)
+}
+
+func (opt options) forward(ctx context.Context, data []byte) int {
 	conn, request := opt.connect(ctx, data)
 	if conn == nil {
 		return opt.legacy(ctx, data)
@@ -219,7 +248,11 @@ func (opt options) run(ctx context.Context) int {
 	if response.Fallback || response.Ack == nil || len(response.Output) == 0 || response.Output[0] != '{' {
 		return opt.unavailable()
 	}
-	if !publish(ctx, response.Output) {
+	deliver := opt.mcpReply
+	if deliver == nil {
+		deliver = func(output []byte) bool { return publish(ctx, output) }
+	}
+	if !deliver(response.Output) {
 		return 1
 	}
 	if *response.Ack && send(conn, []byte("{\"flushed\":true}")) {

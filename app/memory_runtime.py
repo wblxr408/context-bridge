@@ -104,6 +104,23 @@ def tokens(text):
     return result
 
 
+def _overlap_counter(terms):
+    """Count distinct query tokens in FTS candidates without expanding every bigram."""
+    # A two-character CJK token occurs exactly when its normalized substring
+    # occurs. ASCII tokens still require the full tokenizer's word boundaries.
+    # For long queries retain one linear scan rather than k substring scans.
+    if len(terms) > 32:
+        return lambda text: len(terms.intersection(tokens(text)))
+    words = {t for t in terms if t.isascii()}
+    pairs = terms - words
+
+    def overlap(text):
+        body = normalize(text)
+        hits = len(words.intersection(_WORDS_RE.findall(body))) if words else 0
+        return hits + sum(pair in body for pair in pairs)
+    return overlap
+
+
 _VECTOR_HEADER = struct.Struct('<4sII')
 
 
@@ -430,11 +447,13 @@ class MemoryRuntime:
         self._events_revision=None
         self._selected_revision=None
         self._selected_cache=OrderedDict()
+        self._term_stats=None
         self._selected_bytes=0
         self.selected_cache_limit=8*1024*1024
 
     def close(self):
         self.catalog.cache.clear();self.catalog.cache_bytes=0
+        self._term_stats=None
         self._selected_cache.clear();self._selected_bytes=0
         self.db.close()
 
@@ -586,6 +605,7 @@ class MemoryRuntime:
         from note_catalog import weight
         revision=self.catalog.revision()
         if self._selected_revision!=revision:
+            self._term_stats=None
             self._selected_cache.clear();self._selected_bytes=0;self._selected_revision=revision
         identity=json.dumps([scope_key(scope) if scope else None,after,before,include_history,metadata,bool(bound_mode),as_of],
                             ensure_ascii=False,sort_keys=True,default=str)
@@ -595,6 +615,8 @@ class MemoryRuntime:
             if stats is not None:
                 stats.update(cached_stats)
             return cached
+        # An insertion may evict the view underpinning the BM25 statistics.
+        self._term_stats=None
         local_stats={'lifecycle_filtered':0}
         result=self._select_current(scope,after,before,include_history,metadata,bound_mode=bound_mode,stats=local_stats,as_of=as_of)
         if stats is not None:
@@ -920,6 +942,26 @@ class MemoryRuntime:
             return {**result,'results':[],'total':0,'scope_filtered':0,'evidence_boundary':'Sources changed during retrieval; retry for current evidence.',
                     **({'catalog_revision':self._query_revision_value()} if include_revision else {})}
 
+    def _local_counts(self, view, notes, *, reuse):
+        """One current, scoped projection only. Never retain prompts or rankings."""
+        if reuse and self._term_stats is not None and self._term_stats[0] is view:
+            return self._term_stats[1]
+        counters = {n['permalink']: Counter(tokens((n['title']+'\n') * 3 + n['content'])) for n in notes}
+        df = Counter(t for c in counters.values() for t in c)
+        lengths = {pid: sum(c.values()) for pid, c in counters.items()}
+        stats = counters, df, lengths, sum(lengths.values()) / max(1, len(lengths)) or 1
+        if reuse and any(view is entry[0] for entry in self._selected_cache.values()):
+            # Stay inside the selected-view budget, even for diverse Unicode.
+            available = min(512 * 1024, self.selected_cache_limit - self._selected_bytes)
+            size = 1024 + sum(map(sys.getsizeof, (counters, lengths, df))) + 32 * (len(df) + len(lengths))
+            for counter in counters.values():
+                size += sys.getsizeof(counter) + len(counter) * 32 + sum(map(sys.getsizeof, counter))
+                if size > available:
+                    break
+            if size <= available:
+                self._term_stats = view, stats
+        return stats
+
     def _recall(self, query, *, scope, after, before, include_history, mode, limit, page,
                 metadata, graph_hops, rerank_limit, allow_semantic, compact=True, prepared=None,
                 bound_scope=None, grant_id=None, bound_mode=False, as_of=None):
@@ -928,11 +970,11 @@ class MemoryRuntime:
         effective_bound_mode = bool(bound_mode or bound_scope is not None)
         with self.lock,self._catalog_read():
             revision=self.catalog.revision()
-            notes = self._selected(scope, after, before, include_history, metadata, bound_mode=effective_bound_mode,
+            view = self._selected(scope, after, before, include_history, metadata, bound_mode=effective_bound_mode,
                                    stats=select_stats, as_of=as_of)
             # Deduplicate BEFORE ranking/pagination and prefer current/newest source versions.
             by_id = {}
-            for note in sorted(notes, key=lambda n: (n['date'], n['path'])):
+            for note in sorted(view, key=lambda n: (n['date'], n['path'])):
                 by_id[note['permalink']] = note
             notes = list(by_id.values())
             boolean = bool(re.search(r'\b(AND|OR|NOT)\b|"[^\"]+"', query))
@@ -951,10 +993,9 @@ class MemoryRuntime:
             scoped_terms=bool(scope and not include_history and len(notes)<=64 and
                               sum(len(n['content']) for n in notes)<=131072)
             local_rank=boolean or scoped_terms
-            counters = {n['permalink']: Counter(tokens((n['title']+'\n') * 3 + n['content'])) for n in notes} if local_rank else {}
-            df = Counter(t for c in counters.values() for t in c)
-            lengths = {pid: sum(c.values()) for pid, c in counters.items()}
-            avg = sum(lengths.values()) / max(1, len(lengths)) or 1
+            counters = {}
+            if local_rank:
+                counters, df, lengths, avg = self._local_counts(view, notes, reuse=scoped_terms)
             terms = set(tokens(query))
             lexical = []
             overlap = {}
@@ -993,13 +1034,14 @@ class MemoryRuntime:
             if not local_rank:
                 by_path={n['path']:n for n in notes}
                 lexical=[]
+                count_matches = _overlap_counter(terms)
                 for path,score in self.catalog.lexical(terms,list(by_path),history=include_history):
                     note=by_path[path]
                     # Claims can have a narrower current projection than their raw
                     # event note; exact-token validation also guards FTS token limits.
-                    matches = terms.intersection(tokens(note['title']+'\n'+note['content']))
+                    matches = count_matches(note['title']+'\n'+note['content'])
                     if matches:
-                        overlap[note['permalink']] = len(matches)
+                        overlap[note['permalink']] = matches
                         lexical.append((score,note['permalink']))
             if anchors:
                 # Match the approved projection, including literal separators that
@@ -1179,6 +1221,9 @@ class MemoryRuntime:
     def _excerpt(note, terms, passages):
         if note['permalink'] in passages:
             start=max(0,passages[note['permalink']]-150)
+        elif len(note['content']) <= 900:
+            # The only candidate offset is zero.
+            start=0
         else:
             offsets=range(0,max(1,len(note['content'])),900)
             start=max(offsets,key=lambda i:len(set(tokens(note['content'][i:i+1200])) & terms))

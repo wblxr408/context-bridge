@@ -141,7 +141,7 @@ def select_rows(memory, scope, prompt, rows, payload, *, deadline=None):
             # understands the same approved subject vocabulary as adaptive mode.
             keyed={r["path"]:r for r in rows}
             for n in by_path.values():
-                if reviewed_subject(n,task.question,n["content"]):
+                if reviewed_subject(n,task.question,n["content"],matcher=task.matcher):
                     prior=keyed.get(n["path"]) or candidate(n)
                     keyed[n["path"]]=dict(prior,retrieval={**prior.get("retrieval",{}),"reviewed_subject":True})
             rows=list(keyed.values())
@@ -164,15 +164,7 @@ def select_rows(memory, scope, prompt, rows, payload, *, deadline=None):
         selected = [by_path[r["path"]] for r in rows
                     if r["path"] in by_path and task.allows_automatic(by_path[r["path"]])]
         originals = {r["path"]: r for r in rows}
-        restricted=set()
-        for n in selected:
-            try:
-                # Inspect the full projection, including repeated secrets outside
-                # the matched passage. A scrubbed span no longer has exact offsets.
-                if sanitize_capture(n["content"],"memory").value != n["content"]:
-                    restricted.add(n["path"])
-            except CaptureError:
-                restricted.add(n["path"])
+        restricted={}
         grouped = {}
         for note, start, body, kind, count in units(memory, selected):
             row = originals[note["path"]]
@@ -180,12 +172,20 @@ def select_rows(memory, scope, prompt, rows, payload, *, deadline=None):
                 continue
             semantic = count==1 and bool({"semantic","topic"} & row.get("retrieval",{}).keys())
             reviewed=not task.explicit and row.get("retrieval",{}).get("reviewed_subject") and (
-                reviewed_subject(note,task.question,body))
+                reviewed_subject(note,task.question,body,matcher=task.matcher))
             rank = task.relevance(note,body,count,semantic=semantic,reviewed=reviewed)
             if note["path"] in continued:rank=(1,0,1,15)
             if rank is None:
                 continue
-            structured=rule(body,task.stage,note) if count==1 and note["path"] not in restricted else None
+            # Inspect the complete projection once, after relevance filtering
+            # but before forming any candidate, including structured rules.
+            if note["path"] not in restricted:
+                try:
+                    text=note["content"]
+                    restricted[note["path"]]=sanitize_capture(text,"memory").value != text
+                except CaptureError:
+                    restricted[note["path"]]=True
+            structured=rule(body,task.stage,note) if count==1 and not restricted[note["path"]] else None
             key = identity(note, kind, body)
             if structured:key+=json.dumps(structured,ensure_ascii=False,sort_keys=True)
             signal=effects.get((note["permalink"],note["_admission"]["review_id"]),0)
@@ -211,7 +211,7 @@ def select_rows(memory, scope, prompt, rows, payload, *, deadline=None):
                 or any(t in body.casefold() for t in ("除非","例外","除外","仅限","仅适用","except ","unless ")))
             if count > 1 or len(body) <= 1200:
                 item.update(excerpt=body, excerpt_start=start)
-            if note["path"] in restricted:
+            if restricted[note["path"]]:
                 item.update(requires_whole=True, unit_complete=False)
             if structured:
                 item.update(rule=structured,requires_whole=True,unit_complete=True,excerpt=body,excerpt_start=start)

@@ -95,7 +95,9 @@ def prepare(owner, params):
             # dispatch below may attempt a task recovery or acknowledge it.
             _begin_window(owner,client,payload)
         if Path(payload['cwd']).resolve().is_relative_to(Path(route['workspace']).resolve()):
-            result = dispatch(route, owner.home, payload, fetch)
+            delivery = (dict(route, mcp_inline_units=10000)
+                        if client=='codex' and params.get('mcp') is True else route)
+            result = dispatch(delivery, owner.home, payload, fetch)
             if result is not None:
                 output, callback = result
                 if callback is None:

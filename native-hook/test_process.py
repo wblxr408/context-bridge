@@ -75,7 +75,7 @@ class Launcher(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         cls.addClassCleanup(tmp.cleanup)
         cls.exe = Path(tmp.name) / "native hook.exe"
-        subprocess.run(["go", "build", "-trimpath", "-o", str(cls.exe), "./native-hook/main.go"],
+        subprocess.run(["go", "build", "-trimpath", "-o", str(cls.exe), "./native-hook/main.go", "./native-hook/mcp.go"],
                        cwd=ROOT, check=True)
 
     def setUp(self):

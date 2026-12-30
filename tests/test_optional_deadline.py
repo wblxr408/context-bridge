@@ -43,6 +43,9 @@ def serve():
     join_worker_budget()
     home = Path(os.environ['ENGINEERING_MEMORY_HOME'])
     config = json.loads((home / 'config.json').read_text(encoding='utf-8'))
+    # A detached hook no longer needs the native MCP handshake. Model actual
+    # worker cold-start delay independently from a stalled discovery call.
+    time.sleep(config.get('cold_delay', 0))
     memory = MemoryRuntime(config['vault'], home / 'state.sqlite', model_backend=SlowModel())
     adapter = Adapter(memory, config, home)
     for line in sys.stdin.buffer:
@@ -50,7 +53,7 @@ def serve():
         if 'id' not in msg:
             continue
         if msg['method'] == 'initialize':
-            time.sleep(config.get('cold_delay', 0))
+            time.sleep(config.get('discovery_delay', 0))
             result = {'id': msg['id'], 'result': {'capabilities': {}}}
         else:
             result = adapter.request(msg)
@@ -166,6 +169,12 @@ class OptionalDeadlineTests(unittest.TestCase):
         output, elapsed = self.hook('ORBIT')
         self.assertLessEqual(elapsed, 2, 'Cold initialization was excluded from the Hook budget.')
         self.assertEqual(output, {})
+
+    def test_detached_hook_delivers_even_when_discovery_would_block(self):
+        self.broker(discovery_delay=3)
+        output, elapsed = self.hook('ORBIT')
+        self.assertLessEqual(elapsed, 2)
+        self.assertIn('one credit', str(output))
 
     def test_waiting_hook_expires_without_cancelling_earlier_read(self):
         self.broker()

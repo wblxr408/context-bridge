@@ -14,6 +14,7 @@ import sys
 import copy
 sys.path.insert(0,str(Path(__file__).parent/'app'))
 from canonical import canonical_path
+from hook_mcp import owns_event
 from memory_integration import append_hook_config
 
 EMBEDDING='sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2'
@@ -123,7 +124,13 @@ def build_native_hook(source, destination, *, previous=None):
         # Windows hosts supply redirected stdio. Avoid creating an additional
         # console host for a short-lived, noninteractive Hook invocation.
         flags=['-ldflags=-H=windowsgui -s -w'] if os.name=='nt' else []
-        subprocess.run([compiler,'build','-trimpath',*flags,'-o',str(target),str(source)],
+        sources=[source]
+        relay=source.with_name('mcp.go')
+        if relay.is_file():
+            if canonical_path(relay)!=relay:
+                raise ValueError('Redirected native Hook relay')
+            sources.append(relay)
+        subprocess.run([compiler,'build','-trimpath',*flags,'-o',str(target),*map(str,sources)],
                        cwd=source.parent,env=env,check=True,timeout=120)
         return target
     if previous and previous.is_file():
@@ -202,12 +209,14 @@ def native_hooks(config,python,service,kind):
         entries=updated.setdefault('hooks',{}).setdefault(event,[])
         matches=[hook for group in entries for hook in group.get('hooks',[])
                  if _hook_command(hook,kind) in (legacy,ordinary,resident)]
-        if event in ('UserPromptSubmit','SessionStart'):
-            joint=[h for g in entries for h in g.get('hooks',[]) if _joint_command(h,service,kind)]
-            if joint:
-                if matches or len(joint)>1:
-                    raise ValueError('Conflicting native memory '+event+' commands')
-                continue
+        joint=[h for g in entries for h in g.get('hooks',[]) if _joint_command(h,service,kind)] \
+            if event in ('UserPromptSubmit','SessionStart') else []
+        matcher={k:v for k,v in groups[0].items() if k!='hooks'}
+        mcp=owns_event(kind,event,entries,matcher)
+        if mcp or joint:
+            if matches or len(joint)+int(mcp)>1:
+                raise ValueError('Conflicting native memory '+event+' commands')
+            continue
         if len(matches)>1:
             raise ValueError('Ambiguous managed Hook in '+event)
         if not matches:

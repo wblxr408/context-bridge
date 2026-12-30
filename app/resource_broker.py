@@ -40,6 +40,8 @@ class ResourceBroker:
         self.hook_catalog=None
         self._context_reader=None
         self._alternate_reader=None
+        self._rail_reader=None
+        self._rail_settings=self._catalog_settings(config)
         self._routing_lock=threading.Lock()
         self._routes=bytearray(65536)
         self._reading=0
@@ -65,6 +67,82 @@ class ResourceBroker:
             raise
         self._alternate_reader=alternate
         self.hook_catalog=self._context_reader=primary
+
+    @staticmethod
+    def _catalog_settings(config):
+        return tuple(config.get(key) for key in ('session_scope','bind_session_pwd','vault','memory_models',
+                                                'memory_embedding_model','memory_reranker_model'))
+
+    def _rail_read(self,message,deadline):
+        """Serve only compact, internal Rail catalog reads under the business slot.
+
+        An attached owner has already reconciled this catalog. Its durable
+        notifications and the normal source revalidation still apply. Session
+        grants, model requests and unrestricted searches stay with the adapter.
+        """
+        if (self._context_reader is None or self.session_scope is not None
+                or '_engineering_session' in message or self.worker_command
+                or self.worker_env.get('ENGINEERING_MEMORY_CATALOG_EVENTS')!='1'
+                or message['method']!='engineering/runtime'):
+            return None
+        params=message.get('params')
+        if not isinstance(params,dict):return None
+        name=params.get('name')
+        args=params.get('args',[])
+        options=params.get('kwargs',{})
+        if not isinstance(args,list) or not isinstance(options,dict):return None
+        if name=='query_revision':
+            if args or options:return None
+        elif name=='recall':
+            if (len(args)!=1 or not isinstance(args[0],str) or not args[0].strip() or len(args[0])>1024
+                    or options.keys()-{'scope','mode','limit','page','include_revision','compact'}
+                    or options.get('mode')!='text' or options.get('include_revision') is not True
+                    or options.get('compact',True) is not True
+                    or not isinstance(options.get('scope'),str) or not options['scope'].strip()
+                    or len(options['scope'])>1024
+                    or type(options.get('limit',5)) is not int or not 1<=options.get('limit',5)<=20
+                    or type(options.get('page',1)) is not int or options.get('page',1)<1):
+                return None
+        else:return None
+        # A new worker reads the current deployment. A changed startup binding
+        # or vault must never be bypassed by a listener from a prior generation.
+        cfg=json.loads((self.home/'config.json').read_text(encoding='utf-8'))
+        from session_scope import resolve_startup_session_scope
+        if (self._catalog_settings(cfg)!=self._rail_settings
+                or resolve_startup_session_scope(config=cfg,env={**os.environ,**self.worker_env}) is not None):
+            return None
+        owner=self._context_reader
+        from canonical import canonical_path
+        if (not cfg.get('vault') or canonical_path(cfg['vault'])!=owner.vault
+                or owner.state!=(self.home/'state.sqlite').absolute()):
+            return None
+        if not self._rail_reader:
+            from memory_runtime import MemoryRuntime,LocalModels
+            from types import SimpleNamespace
+            # Preserve revision and model identity without loading inference
+            # dependencies. This reader cannot embed or rerank.
+            metadata=None
+            if cfg.get('memory_models',True):
+                defaults=LocalModels(self.home/'models')
+                metadata=SimpleNamespace(
+                    embedding_name=cfg.get('memory_embedding_model',defaults.embedding_name),
+                    reranker_name=cfg.get('memory_reranker_model',defaults.reranker_name))
+            reader=MemoryRuntime(owner.vault,owner.state,use_models=False,model_backend=metadata,catalog_events=True)
+            reader._catalog_ready=True
+            reader.knowledge_config=owner.knowledge_config
+            reader.catalog.cache_limit=2*1024*1024
+            reader.selected_cache_limit=1024*1024
+            self._rail_reader=reader
+        reader=self._rail_reader
+        # Separate connection: neither Hook channel nor its receipts wait on us.
+        from memory_integration import mcp_result
+        reader.db.execute('PRAGMA busy_timeout='+str(max(0,min(100,int((deadline-time.monotonic())*1000)))))
+        reader.db.set_progress_handler(lambda: int(time.monotonic()>=deadline),2000)
+        try:
+            value=reader.query_revision() if name=='query_revision' else reader.recall(*args,**options)
+            return {'jsonrpc':'2.0','id':message.get('id'),'result':mcp_result(value)}
+        finally:
+            reader.db.set_progress_handler(None,0)
 
     def _open_reader(self,owner,*,alternate=False):
         from memory_runtime import MemoryRuntime
@@ -406,6 +484,17 @@ class ResourceBroker:
             self.active_method=message['method'];self.active_started=time.monotonic()
             deadline=min(budget_end,time.monotonic()+self.request_seconds)
             if time.monotonic()>=deadline:raise TimeoutError('Memory request expired before dispatch')
+            try:
+                local_response=self._rail_read(message,deadline)
+            except (OSError,sqlite3.Error,ValueError):
+                # Retry only these idempotent reads on the original path.
+                # A failed reconciliation cannot seed another resident read.
+                if self._rail_reader:
+                    self._rail_reader.close()
+                    self._rail_reader=None
+                local_response=None
+            if time.monotonic()>=deadline:raise TimeoutError('Memory request deadline exceeded')
+            if local_response is not None:return local_response
             dispatched=True
             # The governed worker answers these operations itself. After an
             # idle reap, discovering a second MCP process can exceed the entire
@@ -602,7 +691,11 @@ class ResourceBroker:
         self.stopping.set()
         self.discovery_error='Memory listener is stopping';self.discovery_ready.set()
         if self.server:self.server.shutdown();self.server.server_close()
-        with self.execution:self._stop_worker()
+        with self.execution:
+            self._stop_worker()
+            if self._rail_reader:
+                self._rail_reader.close()
+                self._rail_reader=None
         for reader in (self._context_reader,self._alternate_reader):
             if reader is not None:
                 with reader.lock:

@@ -24,6 +24,7 @@
 !/native-hook/
 !/native-hook/*.go
 !/native-hook/test_process.py
+!/native-hook/test_relay.py
 !/native-memory/Dockerfile
 !/native-memory/worker.py
 !/THIRD_PARTY_NOTICES.md
