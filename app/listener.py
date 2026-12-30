@@ -179,6 +179,8 @@ class Store:
         self.db.executescript(stream_cursor.SCHEMA)
         from capture_batches import SCHEMA as BATCH_SCHEMA
         self.db.executescript(BATCH_SCHEMA)
+        from closure_progress import PROGRESS_INDEXES
+        self.db.executescript(PROGRESS_INDEXES)
         self.db.execute('CREATE TABLE IF NOT EXISTS memory_turn_feedback(job TEXT PRIMARY KEY, client TEXT, session TEXT, at REAL, queued REAL)')
 
     @staticmethod

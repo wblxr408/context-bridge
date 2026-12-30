@@ -70,6 +70,67 @@ class Storage(unittest.TestCase):
     def progress(self, after=0):
         return closure_progress.report(self.store, self.limits, dict(next_minimum_capacity_at=time.time()+after))
 
+    def test_recent_stream_page_and_empty_queue_skip_completed_history(self):
+        with self.db:
+            self.db.executemany('INSERT INTO cursor_generations VALUES(?,?,?,?,?,?,?)',
+                                ((str(i),'generation',i,'{}','origin','done',i) for i in range(4000)))
+            self.db.executemany("INSERT INTO jobs(id,payload,state,created) VALUES(?, '{}','saved',?)",
+                                ((str(i),i) for i in range(4000)))
+        closure_queue.sweep(self.store)
+        self.db.execute("INSERT OR REPLACE INTO meta VALUES('closure_ready_turn','3')")
+        for operation in ('streams','ready'):
+            with self.subTest(operation=operation):
+                # Simulate a foreground caller cancelling long-running scans.
+                self.db.set_progress_handler(lambda: 1, 8000)
+                try:
+                    if operation == 'streams':
+                        page = self.store.stream_status(limit=3)
+                        self.assertEqual([r['offset'] for r in page['entries']], [3999,3998,3997])
+                        self.assertEqual(page['total_generations'], 4000)
+                    else:
+                        self.assertIsNone(closure_queue.choose(self.store,False,False))
+                except sqlite3.OperationalError as error:
+                    self.fail(f'{operation} exceeded the foreground budget: {error}')
+                finally:
+                    self.db.set_progress_handler(None, 0)
+
+    def test_idle_progress_is_bounded_by_job_count_not_historical_transcript_bytes(self):
+        # Report each job once, including previously finished jobs that were
+        # never captured in a closure cycle. Reclassify edits by another writer.
+        import statistics
+        def sample():
+            times = []
+            for _ in range(4):
+                start = time.process_time()
+                result = self.progress()
+                queue = self.store.queue_status()['jobs']
+                times.append(time.process_time() - start)
+                self.assertEqual(queue['pending'], 0)
+                self.assertEqual(queue['entries'][0]['id'], '0')
+                self.assertEqual(result['capture']['completed'], 1500)
+                self.assertEqual(result['review']['completed'], 500)
+            return statistics.median(times)
+        def data(size):
+            for i in range(2000):
+                kind = 'knowledge_review' if i%4 == 0 else 'user'
+                yield str(i), json.dumps(dict(kind=kind, body=str(i)+'x'*size)), 'reviewed_reference', i
+        with self.db:
+            self.db.executemany('INSERT INTO jobs(id,payload,state,created) VALUES(?,?,?,?)', data(16))
+        small = sample()
+        with sqlite3.connect(self.root/'state.sqlite') as writer:
+            writer.executemany('UPDATE jobs SET payload=? WHERE id=?', ((p,i) for i,p,_,_ in data(16384)))
+        writer.close()
+        large = sample()
+        self.assertLess(large, max(.03125, 4*small))
+        with self.db:
+            self.db.execute("UPDATE jobs SET payload='{}',state='queued' WHERE id='0'")
+        self.assertEqual(self.progress()['capture']['pending'], 1)
+        self.assertEqual(self.progress()['review']['completed'], 499)
+        with self.db:
+            self.db.execute("UPDATE jobs SET payload=?,state='saved' WHERE id='0'",
+                            (json.dumps(dict(kind='knowledge_review')),))
+        self.assertEqual(self.progress()['capture']['completed'], 1501)
+
     def test_s07_imports_allow_revision_bound_independent_review(self):
         docs = [self.item('revision-one'), self.item('revision-two', 'git')]
         self.store.submit_deliveries(docs)

@@ -1,5 +1,6 @@
 """Capture progress and recovery evidence in the listener's existing database."""
 import json
+import sqlite3
 import time
 
 ACTIVE = {'queued', 'retry', 'processing', 'ready_to_save', 'awaiting_index'}
@@ -7,6 +8,18 @@ TERMINAL = {
     'capture': {'saved', 'skipped', 'filtered', 'reviewed_reference', 'review_rejected', 'cancelled'},
     'review': {'reviewed_admitted', 'reviewed_reference', 'review_source_changed', 'cancelled'},
 }
+
+
+# Cache only the fallback classification, never a transcript or a decision.
+# SQLite updates the index in the same transaction as any external writer.
+# A closure member's original kind still takes precedence over the current row.
+_CATEGORY = """CASE WHEN payload IS NULL THEN 'capture' WHEN json_valid(payload)
+               THEN CASE WHEN json_extract(payload,'$.kind')='knowledge_review'
+                         THEN 'review' ELSE 'capture' END END"""
+PROGRESS_INDEXES = f"""
+CREATE INDEX IF NOT EXISTS jobs_progress ON jobs(state,id,({_CATEGORY}));
+CREATE INDEX IF NOT EXISTS jobs_created ON jobs(created);
+"""
 
 
 def track(store):
@@ -19,7 +32,8 @@ def track(store):
                    'id INTEGER PRIMARY KEY,blocked_at REAL NOT NULL,available_at REAL,proof TEXT)')
         db.execute('CREATE TABLE IF NOT EXISTS memory_budget_affected('
                    'cycle INTEGER NOT NULL,job_id TEXT NOT NULL,PRIMARY KEY(cycle,job_id))')
-        rows = db.execute("""SELECT j.* FROM jobs j LEFT JOIN memory_closure_members m ON m.job_id=j.id
+        rows = db.execute("""SELECT j.* FROM jobs j INDEXED BY jobs_progress
+            LEFT JOIN memory_closure_members m ON m.job_id=j.id
             WHERE m.job_id IS NULL AND j.state NOT IN ('saved','skipped','filtered','cancelled',
                 'reviewed_admitted','reviewed_reference','review_source_changed','review_rejected')""")
         for row in rows:
@@ -96,10 +110,17 @@ def report(store, config, budget):
     groups = {'capture':{}, 'review':{}}
     with db:
         db.execute('BEGIN IMMEDIATE')
-        rows = db.execute("""SELECT coalesce(m.kind,CASE WHEN json_extract(j.payload,'$.kind')='knowledge_review'
-                       THEN 'review' ELSE 'capture' END) AS category,j.state,count(*)
-                       FROM jobs j LEFT JOIN memory_closure_members m ON j.id=m.job_id GROUP BY category,j.state""")
-        for kind, state, count in rows:groups[kind][state] = count
+        # Keep the aggregate's sorter from pulling the entire payload for a
+        # second evaluation of the grouping expression.
+        rows = db.execute(f"""WITH classified AS MATERIALIZED (
+                       SELECT coalesce(m.kind,({_CATEGORY})) AS category,j.state
+                       FROM jobs j INDEXED BY jobs_progress
+                       LEFT JOIN memory_closure_members m ON j.id=m.job_id)
+                       SELECT category,state,count(*) FROM classified GROUP BY category,state""")
+        for kind, state, count in rows:
+            if kind is None:
+                raise sqlite3.OperationalError('malformed JSON')
+            groups[kind][state] = count
         result = {kind:_totals(states, ACTIVE, TERMINAL[kind]) for kind, states in groups.items()}
         deliveries = dict(db.execute('SELECT state,count(*) FROM delivery_inbox GROUP BY state'))
         writes = {}

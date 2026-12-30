@@ -116,8 +116,8 @@ def choose(store,judge_blocked,index_blocked):
         turnrow=db.execute("SELECT value FROM meta WHERE key='closure_ready_turn'").fetchone();turn=int(turnrow[0]) if turnrow else 0
         order='created' if turn%4==3 else "CASE WHEN created>=? THEN 0 ELSE 1 END,CASE WHEN created>=? THEN -created ELSE created END"
         args=(now,) if turn%4==3 else (now,now-3600,now-3600)
-        ready=db.execute("SELECT * FROM jobs WHERE (state IN ('awaiting_index','ready_to_save') OR "
-            "state='retry' AND id IN (SELECT m.job_id FROM memory_capture_batch_members m "
+        ready=db.execute("SELECT * FROM jobs WHERE state IN ('awaiting_index','ready_to_save','retry') AND "
+            "(state!='retry' OR id IN (SELECT m.job_id FROM memory_capture_batch_members m "
             "JOIN memory_capture_batches b ON b.id=m.batch_id WHERE b.state='returned')) "
             "AND available<=? ORDER BY "+order+" LIMIT 1",args).fetchone()
         if ready and ready['state']=='ready_to_save':

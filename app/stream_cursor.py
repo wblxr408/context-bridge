@@ -7,6 +7,7 @@ from capture_sanitizer import require_safe_identity,sanitize_capture
 SCHEMA='''
 CREATE TABLE IF NOT EXISTS cursor_generations(logical_key TEXT NOT NULL,generation TEXT NOT NULL,offset INTEGER NOT NULL,
  context TEXT NOT NULL,read_path TEXT NOT NULL,state TEXT NOT NULL,updated REAL NOT NULL,PRIMARY KEY(logical_key,generation));
+CREATE INDEX IF NOT EXISTS cursor_recent ON cursor_generations(updated DESC);
 CREATE TABLE IF NOT EXISTS stream_aliases(read_path TEXT PRIMARY KEY,logical_key TEXT NOT NULL,generation TEXT NOT NULL,client TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS stream_incidents(id INTEGER PRIMARY KEY,logical_key TEXT,generation TEXT,reason TEXT,source_offset INTEGER,at REAL);
 '''
