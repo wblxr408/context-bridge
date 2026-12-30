@@ -2,7 +2,7 @@
 import json,os,time
 from pathlib import Path
 from event_identity import canonical
-from capture_sanitizer import require_safe_identity,sanitize_capture
+from capture_sanitizer import require_safe_identity,CursorSanitizer
 
 SCHEMA='''
 CREATE TABLE IF NOT EXISTS cursor_generations(logical_key TEXT NOT NULL,generation TEXT NOT NULL,offset INTEGER NOT NULL,
@@ -150,7 +150,10 @@ def ingest(store,path,kind,*,baseline=False,history=False,stats=None,line_bytes=
             meta['state'] not in ('partial_line','baselined_partial_pending'))
         if more:meta['state']='batch_budget_pending'
         elif meta['state']=='reading':meta['state']='caught_up'
-        context=sanitize_capture(context,'memory').value;raw=canonical(context)
+        scrubber=getattr(store,'_cursor_sanitizer',None)
+        if scrubber is None:
+            scrubber=store._cursor_sanitizer=CursorSanitizer()
+        raw=canonical(scrubber.process((kind,key,gen),context).value)
         if not rotated or row is not None and json.loads(row['context']).get('_file',{}).get('generation')==generation:
             db.execute('INSERT OR REPLACE INTO cursors VALUES(?,?,?)',(key,offset,raw))
         db.execute('INSERT OR REPLACE INTO cursor_generations VALUES(?,?,?,?,?,?,?)',(key,gen,offset,raw,str(path),meta['state'],time.time()))

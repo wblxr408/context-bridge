@@ -158,7 +158,37 @@ def _scrub(text, secrets):
     return text
 
 
+class CursorSanitizer:
+    """Reuse only exact, unchanged clean strings in the same active stream.
+
+    Keep one preceding cursor in this store, at most 64K characters. No
+    bypass for JSON, structure limits, key checks or cross-field echoes.
+    Never take a cleanliness assertion from serialized data.
+    """
+    def __init__(self):
+        self._source = None
+        self._clean = frozenset()
+
+    def process(self, source, value):
+        previous = self._clean if self._source == source else frozenset()
+        self._source, self._clean = None, frozenset()
+        clean = set()
+        left = 65536
+        def remember(item):
+            nonlocal left
+            if 128 <= len(item) <= left and item not in clean:
+                clean.add(item)
+                left -= len(item)
+        result = _sanitize(value, 'memory', previous, remember)
+        self._source, self._clean = source, frozenset(clean)
+        return result
+
+
 def sanitize_capture(value, role='document'):
+    return _sanitize(value, role)
+
+
+def _sanitize(value, role, previous=(), remember=None):
     if role not in ROLES:
         raise CaptureError('unsupported_capture_role')
     if isinstance(value, ProcessedCapture):
@@ -194,7 +224,13 @@ def sanitize_capture(value, role='document'):
                         if match[group] and not match[group].startswith('[REDACTED'):
                             secrets.add(match[group])
                 return item
-            return _scrub(item, secrets)
+            if not secrets and item in previous:
+                remember(item)
+                return item
+            scrubbed = _scrub(item, secrets)
+            if remember and not secrets and scrubbed == item:
+                remember(scrubbed)
+            return scrubbed
         if item is None or type(item) in (bool, int):
             return item
         if type(item) is float and math.isfinite(item):

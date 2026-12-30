@@ -86,3 +86,40 @@ class HotPath(unittest.TestCase):
                 self.assertEqual(result['history'], ['示例 演示 试验', 'echo [REDACTED]', '[REDACTED:api_key]'])
                 self.assertEqual(result['log'], 'abcdef\n日本語')
                 self.assertNotIn('sharedvalue', json.dumps(result))
+
+    def test_unchanged_question_does_not_dominate_each_append_or_hide_later_secrets(self):
+        import statistics
+        import time
+        store = listener.Store(self.home)
+        self.addCleanup(store.db.close)
+
+        def measure(n):
+            path = self.transcripts / f'{n}.jsonl'
+            message = 'Please explain the result. ' * n + 'echo SAMPLESECRET'
+            def append(row):
+                with path.open('a',encoding='utf8') as stream:
+                    stream.write(json.dumps(row)+'\n')
+                before = time.perf_counter()
+                store.ingest(path,'codex')
+                return time.perf_counter()-before
+
+            append(dict(type='session_meta',payload=dict(id=f'task-{n}',cwd=str(self.home))))
+            append(dict(type='response_item',payload=dict(type='message',role='user',content=message)))
+            times = [append(dict(type='event_msg',payload=dict(type='token_count',info=dict(total=i))))
+                     for i in range(8)]
+            def persisted():
+                return json.loads(store.db.execute('SELECT context FROM cursors WHERE path=?',(str(path),)).fetchone()[0])
+            self.assertEqual(persisted()['user'],message)
+            # Inject a sensitive value and its previously innocuous echo into
+            # the same capture. Already scrubbed unrelated event bodies cannot
+            # supply the original value to the cursor's separate scrubber.
+            append(dict(type='event_msg',payload=dict(type='token_count',task_id='password=SAMPLESECRET')))
+            context = persisted()
+            self.assertNotIn('SAMPLESECRET', json.dumps(context))
+            self.assertIn('echo [REDACTED]',context['user'])
+            self.assertEqual(context['_file']['state'],'caught_up')
+            return statistics.median(times[1:])
+
+        short = measure(3)
+        long = measure(1800)
+        self.assertLess(long, max(.020,3*short), (short,long))
