@@ -70,35 +70,46 @@ class ProcessedCapture:
                 'range_basis': 'processed_value_only'}
 
 
-def _ignorable(c):
-    n = ord(c)
-    return n in {0xAD, 0x34F, 0x61C, 0x115F, 0x1160, 0x17B4, 0x17B5, 0x3164, 0xFEFF, 0xFFA0} or any(
-        a <= n <= b for a, b in ((0x180B, 0x180F), (0x200B, 0x200F), (0x202A, 0x202E),
-        (0x2060, 0x206F), (0xFE00, 0xFE0F), (0xFFF0, 0xFFF8), (0x1BCA0, 0x1BCA3),
-        (0x1D173, 0x1D17A), (0xE0000, 0xE0FFF)))
+_IGNORABLE = re.compile(
+    r'[\xad\u034f\u061c\u115f\u1160\u17b4\u17b5\u3164\ufeff\uffa0'
+    r'\u180b-\u180f\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufe00-\ufe0f'
+    r'\ufff0-\ufff8\U0001bca0-\U0001bca3\U0001d173-\U0001d17a\U000e0000-\U000e0fff]')
+_CONTROL = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]')
 
 
 def _visible(text):
-    return ''.join(c for c in text if not _ignorable(c))
+    return text if text.isascii() else _IGNORABLE.sub('', text)
 
 
 def _controls(text):
-    text = _ESCAPES.sub('', text)
-    return ''.join(c for c in text if not (ord(c) < 32 and c not in '\t\r\n'
-        or 0x7F <= ord(c) <= 0x9F or 0x202A <= ord(c) <= 0x202E or 0x2066 <= ord(c) <= 0x2069))
+    if '\x1b' in text:
+        text = _ESCAPES.sub('', text)
+    return _CONTROL.sub('', text)
 
 
-def _replace(text, pattern, label, shadow=False):
+def _sensitive_key(key):
+    # Retain original detections, including text inside an escape, and
+    # recognize labels split by terminal formatting before learning echoes.
+    return _KEY.search(_visible(key)) or (_CONTROL.search(key) and _KEY.search(_visible(_controls(key))))
+
+
+def _positions(text):
+    return [i for i, c in enumerate(text) if not _IGNORABLE.match(c)]
+
+
+def _replace(text, pattern, label, shadow=None):
     # Character-index mapping is intentional: UTF-8 offsets are assigned only
     # when the processed artifact is encoded, never copied from raw evidence.
-    indexes = [i for i, c in enumerate(text) if not _ignorable(c)] if shadow else None
-    view = ''.join(text[i] for i in indexes) if shadow else text
+    indexes = None
+    view = shadow if shadow is not None else text
     spans = []
     for match in pattern.finditer(view):
         start, end = match.span('secret') if 'secret' in pattern.groupindex else match.span()
         if start == end:
             continue
-        if shadow:
+        if shadow is not None:
+            if indexes is None:
+                indexes = _positions(text)
             start, end = indexes[start], indexes[end - 1] + 1
         spans.append((start, end))
     for start, end in reversed(spans):
@@ -120,19 +131,29 @@ def _scrub(text, secrets):
             text = text.replace(secret, REDACTED)
         elif text == secret:
             text = REDACTED
-    has_ignorables = any(_ignorable(c) for c in text)
-    for pattern, label in _PATTERNS:
-        if has_ignorables:
-            text = _replace(text, pattern, label, True)
-        text = _replace(text, pattern, label)
-    # Also recognize assignments split by invisible formatting characters.
     visible = _visible(text)
+    for pattern, label in _PATTERNS:
+        if visible != text:
+            replaced = _replace(text, pattern, label, visible)
+            if replaced is not text:
+                text = replaced
+                visible = _visible(text)
+        prior = text
+        text = _replace(text, pattern, label)
+        if text is not prior:
+            visible = _visible(text)
+    # Also recognize assignments split by invisible formatting characters.
+    if ':' not in visible and '=' not in visible:
+        return text
     for match in _ASSIGN.finditer(visible):
         start, end = match.span()
         if _assignment(match) == match[0]:
             continue
-        indexes = [i for i, c in enumerate(text) if not _ignorable(c)]
-        a, b = indexes[start], indexes[end - 1] + 1
+        if text == visible:
+            a, b = start, end
+        else:
+            indexes = _positions(text)
+            a, b = indexes[start], indexes[end - 1] + 1
         return _scrub(text[:a] + _assignment(match) + text[b:], secrets)
     return text
 
@@ -166,6 +187,8 @@ def sanitize_capture(value, role='document'):
                     result = visit(parsed, depth + 1, collect)
                     return item if collect else json.dumps(result, ensure_ascii=False, separators=(',', ':'))
             if collect:
+                if ':' not in item and '=' not in item:
+                    return item
                 for match in _ASSIGN.finditer(_visible(_controls(item))):
                     for group in ('double', 'single', 'bare'):
                         if match[group] and not match[group].startswith('[REDACTED'):
@@ -192,14 +215,14 @@ def sanitize_capture(value, role='document'):
                         hide = False
                     else:
                         out.append(visit(child, depth + 1, collect))
-                        hide = isinstance(child, str) and child.startswith('-') and '=' not in child and bool(_KEY.search(_visible(child)))
+                        hide = isinstance(child, str) and child.startswith('-') and '=' not in child and bool(_sensitive_key(child))
                 return out
             out = {}
             for key, child in item.items():
                 if not isinstance(key, str):
                     raise CaptureError('capture_keys_must_be_text')
                 visit(key, depth + 1, collect)
-                if _KEY.search(_visible(key)):
+                if _sensitive_key(key):
                     if collect:
                         learn(child)
                     out[_scrub(key, secrets) if not collect else key] = REDACTED

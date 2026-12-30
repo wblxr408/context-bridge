@@ -59,6 +59,26 @@ class NativeInstall(DeliveryCase):
             self.before[kind] = initial
             rt.atomic_json(path, initial)
 
+    def test_upgrade_keeps_one_joint_start_and_refuses_parallel_window_owners(self):
+        rt.activate(self.home, ROOT)
+        _, selected = kd.planned({})
+        for kind in ('codex','claude'):
+            profile = selected[kind]
+            entries = profile['hooks']['SessionStart']
+            original = deepcopy(entries)
+            command = [deployment.native_binary(self.home).as_posix(), '--home', self.home.as_posix(),
+                       '--client',kind,'--binding','rail-'+'f'*32,'--',self.python.as_posix(),
+                       'entry.py','host-hook','--bridge-home',self.home.as_posix()]
+            hook = entries[0]['hooks'][0]
+            if kind == 'claude':
+                hook.update(command=command[0],args=command[1:])
+            else:
+                hook.update(command=shlex.join(command))
+            self.assertEqual(deployment.native_hooks(profile,self.python,self.home,kind), profile)
+            entries.extend(original)
+            with self.assertRaises(ValueError):
+                deployment.native_hooks(profile,self.python,self.home,kind)
+
     def invoke(self, kind, hook, sid, event_name="UserPromptSubmit", *, legacy=False, source="startup"):
         args = [hook["command"], *hook["args"]] if "args" in hook else shlex.split(hook["command"])
         if legacy:

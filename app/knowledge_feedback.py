@@ -304,7 +304,9 @@ def observe(memory,turn,payload):
 
 def reconcile_turns(memory,store,limit=16):
     db=store.db
-    rows=db.execute("""SELECT f.*,j.payload FROM memory_turn_feedback f JOIN jobs j ON j.id=f.job
+    # Drive from the FIFO even when only the historical jobs have ANALYZE
+    # statistics. A reversed join scans every job and sorts before LIMIT.
+    rows=db.execute("""SELECT f.*,j.payload FROM memory_turn_feedback f CROSS JOIN jobs j ON j.id=f.job
         ORDER BY f.rowid LIMIT ?""",(limit,)).fetchall()
     if not rows:return
     from hook_delivery import _table

@@ -102,9 +102,13 @@ def qualify(memory,n,original_id):
     proof.update(current_spans=approved,effective_metadata=effective)
     return 'accepted',scope,proof
 
+_READY = """ FROM jobs j INDEXED BY jobs_progress
+    CROSS JOIN memory_review_work w ON w.job_id=j.id
+    WHERE j.state IN ('queued','retry','processing') AND j.available<=?"""
+
 def step(memory,store,limit=8):
     db=store.db;initialize(db);completed=0
-    rows=db.execute("SELECT w.*,j.state FROM memory_review_work w JOIN jobs j ON j.id=w.job_id WHERE j.state IN ('queued','retry','processing') AND j.available<=? ORDER BY w.created LIMIT ?",(time.time(),limit)).fetchall()
+    rows=db.execute("SELECT w.*,j.state"+_READY+" ORDER BY w.created LIMIT ?",(time.time(),limit)).fetchall()
     for row in rows:
         path=memory.vault/row['path'];decision='reference';checks=[];proof={}
         with db:db.execute("UPDATE jobs SET state='processing',attempts=attempts+1 WHERE id=?",(row['job_id'],))
@@ -142,10 +146,18 @@ def step(memory,store,limit=8):
     return completed
 
 def tick(service,limit=8):
+    db=service.store.db
+    row=db.execute("SELECT value FROM meta WHERE key='review_enroll_after'").fetchone()
+    due=not row or float(row[0])<=time.time()
+    # No cached idle flag: an external writer or a retry can become ready
+    # between any two passes. Avoid opening a second catalog just to poll.
+    if not due and not db.execute("SELECT 1 FROM memory_turn_feedback LIMIT 1").fetchone():
+        initialize(db)
+        if not db.execute("SELECT 1"+_READY+" LIMIT 1",(time.time(),)).fetchone():
+            return 0
     local=MemoryRuntime(service.config['vault'],service.home/'state.sqlite',use_models=False)
     try:
-        row=service.store.db.execute("SELECT value FROM meta WHERE key='review_enroll_after'").fetchone()
-        if not row or float(row[0])<=time.time():
+        if due:
             enroll(local,service.store)
             with service.store.db:service.store.db.execute("INSERT OR REPLACE INTO meta VALUES('review_enroll_after',?)",(str(time.time()+60),))
         from knowledge_feedback import reconcile_turns

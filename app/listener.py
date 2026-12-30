@@ -1077,19 +1077,25 @@ class Service:
             next_topics=next_scan+2
             logging.info('Listener started')
             self.wake.set()
-            last_status_at=0.0
+            last_status_at=float('-inf')
+            status_due=False
             did_work=True  # Publish startup status before the first wait.
             # Finish the current operation, then hand off before admitting more
             # work. The stop marker can arrive during any wait or reconciliation.
             while not self._stop_requested():
                 now=time.monotonic()
-                if did_work or now-last_status_at>=15:
+                # A write notification is a reason to ingest immediately, not
+                # to aggregate the whole history per token. Keep the trailing
+                # update even if the next turn did no work.
+                status_due |= bool(did_work)
+                if now-last_status_at >= (1 if status_due else 15):
                     atomic_json(self.home/'status.json',self.status())
                     last_status_at=now
+                    status_due=False
                 interval=.1 if self._pending_streams else 2
                 if self._readback_due is not None:
                     interval = min(interval, max(0., self._readback_due - time.monotonic()))
-                self.wake.wait(min(interval,max(0,last_status_at+15-time.monotonic())))
+                self.wake.wait(min(interval,max(0,last_status_at+(1 if status_due else 15)-time.monotonic())))
                 self.wake.clear()
                 if self._readback_due is not None and time.monotonic() >= self._readback_due:
                     self._readback_due = None

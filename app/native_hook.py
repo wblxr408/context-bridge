@@ -30,6 +30,22 @@ def clean(event):
     return payload
 
 
+def _begin_window(owner, client, payload):
+    from native_event_stream import begin_hook_window
+    try:
+        reader=owner.hook_catalog
+        if reader and reader.lock.acquire(timeout=.65):
+            try:
+                if not owner.stopping.is_set():
+                    reader._receipt_buffer.begin_window(client,payload)
+            finally:
+                reader.lock.release()
+        else:
+            begin_hook_window(owner.home,client,payload)
+    except (OSError,sqlite3.Error):
+        pass
+
+
 def prepare(owner, params):
     client = params.get('client')
     name = params.get('binding','')
@@ -73,6 +89,11 @@ def prepare(owner, params):
             raise PermissionError('Unregistered client or workspace')
         # Only the service environment may supply code. No sys.path changes,
         # commands, registry paths or memory homes from a hook or MCP request.
+        if (payload['hook_event_name']=='SessionStart' and route.get('joint_start') is True
+                and route.get('replaces_bridge') is True and not rail_only):
+            # The user window spans workspaces. Only the original scoped
+            # dispatch below may attempt a task recovery or acknowledge it.
+            _begin_window(owner,client,payload)
         if Path(payload['cwd']).resolve().is_relative_to(Path(route['workspace']).resolve()):
             result = dispatch(route, owner.home, payload, fetch)
             if result is not None:
@@ -87,19 +108,7 @@ def prepare(owner, params):
 
     event = payload['hook_event_name']
     if event == 'SessionStart':
-        from native_event_stream import begin_hook_window
-        try:
-            reader=owner.hook_catalog
-            if reader and reader.lock.acquire(timeout=.65):
-                try:
-                    if not owner.stopping.is_set():
-                        reader._receipt_buffer.begin_window(client,payload)
-                finally:
-                    reader.lock.release()
-            else:
-                begin_hook_window(owner.home,client,payload)
-        except (OSError,sqlite3.Error):
-            pass
+        _begin_window(owner,client,payload)
         return {},None
     if event == 'PostCompact':
         return {},None

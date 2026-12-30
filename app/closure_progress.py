@@ -16,9 +16,12 @@ TERMINAL = {
 _CATEGORY = """CASE WHEN payload IS NULL THEN 'capture' WHEN json_valid(payload)
                THEN CASE WHEN json_extract(payload,'$.kind')='knowledge_review'
                          THEN 'review' ELSE 'capture' END END"""
+_UNFINISHED = """state NOT IN ('saved','skipped','filtered','cancelled',
+                  'reviewed_admitted','reviewed_reference','review_source_changed','review_rejected')"""
 PROGRESS_INDEXES = f"""
 CREATE INDEX IF NOT EXISTS jobs_progress ON jobs(state,id,({_CATEGORY}));
 CREATE INDEX IF NOT EXISTS jobs_created ON jobs(created);
+CREATE INDEX IF NOT EXISTS jobs_unfinished ON jobs(id) WHERE {_UNFINISHED};
 """
 
 
@@ -27,15 +30,15 @@ def track(store):
     with db:
         db.execute('CREATE TABLE IF NOT EXISTS memory_closure_members('
                    'job_id TEXT PRIMARY KEY,kind TEXT NOT NULL,original TEXT NOT NULL,at REAL NOT NULL)')
+        db.execute('CREATE INDEX IF NOT EXISTS closure_summary ON memory_closure_members(job_id,kind)')
         # Preserve the old singleton proof as historical evidence only. It has no affected job IDs.
         db.execute('CREATE TABLE IF NOT EXISTS memory_budget_cycles('
                    'id INTEGER PRIMARY KEY,blocked_at REAL NOT NULL,available_at REAL,proof TEXT)')
         db.execute('CREATE TABLE IF NOT EXISTS memory_budget_affected('
                    'cycle INTEGER NOT NULL,job_id TEXT NOT NULL,PRIMARY KEY(cycle,job_id))')
-        rows = db.execute("""SELECT j.* FROM jobs j INDEXED BY jobs_progress
+        rows = db.execute(f"""SELECT j.* FROM jobs j
             LEFT JOIN memory_closure_members m ON m.job_id=j.id
-            WHERE m.job_id IS NULL AND j.state NOT IN ('saved','skipped','filtered','cancelled',
-                'reviewed_admitted','reviewed_reference','review_source_changed','review_rejected')""")
+            WHERE m.job_id IS NULL AND j.{_UNFINISHED}""")
         for row in rows:
             kind = 'review' if json.loads(row['payload']).get('kind') == 'knowledge_review' else 'capture'
             db.execute('INSERT OR IGNORE INTO memory_closure_members VALUES(?,?,?,?)',
@@ -115,7 +118,7 @@ def report(store, config, budget):
         rows = db.execute(f"""WITH classified AS MATERIALIZED (
                        SELECT coalesce(m.kind,({_CATEGORY})) AS category,j.state
                        FROM jobs j INDEXED BY jobs_progress
-                       LEFT JOIN memory_closure_members m ON j.id=m.job_id)
+                       LEFT JOIN memory_closure_members m INDEXED BY closure_summary ON j.id=m.job_id)
                        SELECT category,state,count(*) FROM classified GROUP BY category,state""")
         for kind, state, count in rows:
             if kind is None:

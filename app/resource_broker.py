@@ -366,7 +366,9 @@ class ResourceBroker:
                                                  'verify_receipt','query_revision')
                           or (params.get('name')=='recall' and isinstance(params.get('kwargs'),dict)
                               and params['kwargs'].get('mode')=='text')))
-            self._start_worker(deadline,native=not local)
+            # A detached fallback also prepares its own delivery directly from
+            # the governed worker. Discovery can exhaust its two-second budget.
+            self._start_worker(deadline,native=not (local or message['method']=='engineering/prepare_hook'))
             response=self._exchange(message,deadline)
             response['id']=message.get('id')
             self.last_used=time.monotonic()

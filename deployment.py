@@ -169,8 +169,8 @@ def _hook_command(hook,kind):
         return shlex.join([hook['command'],*args])
     return None
 
-def _joint_submit(hook,service,kind):
-    """A bound Rail command already calls this service on submit."""
+def _joint_command(hook,service,kind):
+    """A bound Rail command owns the combined submit or startup event."""
     command=_hook_command(hook,kind)
     if not command:
         return False
@@ -202,11 +202,11 @@ def native_hooks(config,python,service,kind):
         entries=updated.setdefault('hooks',{}).setdefault(event,[])
         matches=[hook for group in entries for hook in group.get('hooks',[])
                  if _hook_command(hook,kind) in (legacy,ordinary,resident)]
-        if event=='UserPromptSubmit':
-            joint=[h for g in entries for h in g.get('hooks',[]) if _joint_submit(h,service,kind)]
+        if event in ('UserPromptSubmit','SessionStart'):
+            joint=[h for g in entries for h in g.get('hooks',[]) if _joint_command(h,service,kind)]
             if joint:
                 if matches or len(joint)>1:
-                    raise ValueError('Conflicting native memory submit commands')
+                    raise ValueError('Conflicting native memory '+event+' commands')
                 continue
         if len(matches)>1:
             raise ValueError('Ambiguous managed Hook in '+event)
