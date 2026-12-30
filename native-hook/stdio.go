@@ -81,9 +81,13 @@ func projectDir() string {
 	return cwd
 }
 
+// Platform-specific launch options are optional for older source builders.
+var prepareCompatibility = func(*exec.Cmd) {}
+
 func (opt options) compatibility(bridge, python string, in io.Reader) int {
 	args := []string{"-u", bridge, "--bind-project-cwd", "--codex-hook-binding", opt.binding, "--"}
 	cmd := exec.Command(python, append(args, opt.fallback...)...)
+	prepareCompatibility(cmd)
 	cmd.Env = append(os.Environ(), "ENGINEERING_MEMORY_HOME="+opt.home)
 	path, pin := "", ""
 	if catalog := opt.loadCatalog(python); catalog != nil {

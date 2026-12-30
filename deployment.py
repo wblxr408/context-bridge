@@ -125,7 +125,10 @@ def build_native_hook(source, destination, *, previous=None):
         # console host for a short-lived, noninteractive Hook invocation.
         flags=['-ldflags=-H=windowsgui -s -w'] if os.name=='nt' else []
         sources=[source]
-        for filename in ('mcp.go','stdio.go'):
+        optional = ['mcp.go', 'stdio.go']
+        if os.name == 'nt':
+            optional.append('compat_windows.go')
+        for filename in optional:
             relay=source.with_name(filename)
             if relay.is_file():
                 if canonical_path(relay)!=relay:

@@ -144,6 +144,24 @@ class ColdStdio(unittest.TestCase):
         self.assertEqual(len(self.calls),1)
         self.assertEqual(self.calls[0]['session']['scope'],self.home.as_posix().lower())
 
+    @unittest.skipUnless(os.name == 'nt', 'Windows compatibility startup')
+    def test_first_launch_with_explicit_root_during_restart(self):
+        # An unused installation path includes Windows first-execution costs.
+        self.exe = Path(shutil.copyfile(self.exe, self.home/self.exe.name))
+        self.file = self.exe.with_name('codex-tools.json')
+        from unittest.mock import patch
+        with patch.dict(os.environ, PYTHONPATH=str(ROOT/'app')):
+            t = time.monotonic()
+            self.start()
+        self.assertEqual(self.ask('initialize',protocolVersion='2025-06-18',
+                                  rootPath=str(self.home))['result'],self.init)
+        self.assertEqual(self.ask('tools/list')['result'], self.page)
+        self.assertLess(time.monotonic()-t,1.0)
+        self.owner()
+        self.assertIn('result',self.write())
+        self.assertEqual(len(self.calls),1)
+        self.assertEqual(self.calls[0]['session']['scope'],self.home.as_posix().lower())
+
     def test_existing_slow_owner_and_invalid_cursor(self):
         self.owner()
         self.mode = 'slow'
