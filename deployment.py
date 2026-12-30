@@ -155,12 +155,24 @@ def windows_commands(python,service):
     return {hook_command(python,service):prefix+' hook',
             hook_command(python,service,'codex'):prefix+' hook --kind codex'}
 
+def _hook_command(hook,kind):
+    """Compare Claude exec form with our generated command without rewriting it."""
+    if hook.get('type')!='command' or not isinstance(hook.get('command'),str):
+        return None
+    if 'args' not in hook:
+        return hook['command']
+    args=hook['args']
+    if kind=='claude' and isinstance(args,list) and all(isinstance(arg,str) for arg in args):
+        return shlex.join([hook['command'],*args])
+    return None
+
 def _joint_submit(hook,service,kind):
     """A bound Rail command already calls this service on submit."""
-    if hook.get('type')!='command' or not isinstance(hook.get('command'),str):
+    command=_hook_command(hook,kind)
+    if not command:
         return False
     try:
-        args=shlex.split(hook['command'])
+        args=shlex.split(command)
     except ValueError:
         return False
     home=Path(service).as_posix()
@@ -186,7 +198,7 @@ def native_hooks(config,python,service,kind):
     for event,groups in template.items():
         entries=updated.setdefault('hooks',{}).setdefault(event,[])
         matches=[hook for group in entries for hook in group.get('hooks',[])
-                 if hook.get('type')=='command' and hook.get('command') in (legacy,ordinary,resident)]
+                 if _hook_command(hook,kind) in (legacy,ordinary,resident)]
         if event=='UserPromptSubmit':
             joint=[h for g in entries for h in g.get('hooks',[]) if _joint_submit(h,service,kind)]
             if joint:
@@ -200,6 +212,10 @@ def native_hooks(config,python,service,kind):
             hook=groups[0]['hooks'][0]
         else:
             hook=matches[0]
+            if 'args' in hook:
+                if not native:
+                    raise ValueError('Claude exec Hook requires the installed native launcher')
+                continue
             command=hook['command']
             if 'commandWindows' in hook and (command not in windows or hook['commandWindows']!=windows[command]):
                 continue  # Preserve a user-supplied platform override as a unit.

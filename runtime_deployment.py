@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import time
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -55,6 +56,18 @@ def owned(path, root):
     if actual != parent or not actual.is_relative_to(root):
         raise ValueError('Runtime deployment path is redirected or outside the selected service')
     return path
+
+
+def _rename_app(home, source, target):
+    """Allow Windows to release recently closed app handles under the writer lock."""
+    for delay in (.02, .04, .08, .16, .32, None):
+        current, destination = owned(source, home), owned(target, home)
+        try:
+            return current.rename(destination)
+        except OSError as exc:
+            if os.name != 'nt' or getattr(exc, 'winerror', None) not in (5, 32, 33) or delay is None:
+                raise
+            time.sleep(delay)
 
 
 def copy_app(source, destination, *, previous=None):
@@ -215,8 +228,8 @@ def rollback(home, receipt, *, validate_only=False):
             staged = owned(folder / ('restore-' + uuid4().hex), home)
             shutil.copytree(chosen, staged, ignore=shutil.ignore_patterns('__pycache__', '*.pyc', '*.pyo'))
             active = owned(home / 'app', home)
-            if active.exists():active.rename(owned(folder / ('retired-' + uuid4().hex), home))
-            staged.rename(active)
+            if active.exists():_rename_app(home, active, folder / ('retired-' + uuid4().hex))
+            _rename_app(home, staged, active)
         if (adapters / 'restore.json').exists():restore(adapters)
         if fallback:
             # Each retry begins with the original adapters restored. Never
@@ -276,9 +289,9 @@ def activate(home, source, *, fallback_source=None, package=None, plugins=(), tr
                     compile(text,name,'exec')
                     record['fallback_scripts'][name]=text
         record['state'] = 'prepared';atomic_json(receipt, record)
-        active.rename(owned(folder / 'previous-app', home))
+        _rename_app(home, active, folder / 'previous-app')
         record['state'] = 'previous_retained';atomic_json(receipt, record)
-        owned(staged, home).rename(active)
+        _rename_app(home, staged, active)
         atomic_json(home / 'runtime-deployment.json', {'id': identity, 'receipt': str(receipt)})
         record['state'] = 'runtime_selected';atomic_json(receipt, record)
         allowed = ([Path(package)] if package else []) + [Path(p) for p in plugins] + ([Path(transport)] if transport else [])

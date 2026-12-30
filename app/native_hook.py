@@ -50,6 +50,11 @@ def prepare(owner, params):
         def active():
             route = owner.config.get('native_bindings',{}).get(name)
             if route is None:
+                # Managed runtime activations replace and roll back this section
+                # together with the pinned Rail release and registry.
+                settings = owner.config.get('knowledge_context') or {}
+                route = settings.get('native_bindings',{}).get(name)
+            if route is None:
                 route = installed(owner.config.get('native_user_root',Path.home()),owner.home,name,client)
             return route
         route = active()

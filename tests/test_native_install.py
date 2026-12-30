@@ -59,7 +59,7 @@ class NativeInstall(DeliveryCase):
             rt.atomic_json(path, initial)
 
     def invoke(self, kind, hook, sid, event_name="UserPromptSubmit", *, legacy=False):
-        args = shlex.split(hook["command"])
+        args = [hook["command"], *hook["args"]] if "args" in hook else shlex.split(hook["command"])
         if legacy:
             args.extend(["--home", str(self.home)])
         if kind == "codex" and os.name == "nt":
@@ -106,6 +106,80 @@ class NativeInstall(DeliveryCase):
         kd.write(after, {key: kd.undo(after[key], kd.changes(before[key], after[key])) for key in after})
         rt.rollback(self.home, receipt)
         self.assertEqual({k: kd.load(p) for k,p in kd.targets().items()}, self.before)
+
+    @skipUnless(shutil.which("go"), "Requires local Go toolchain")
+    def test_claude_exec_form_survives_redeploy_and_undo(self):
+        rt.activate(self.home, ROOT)
+        _, selected = kd.planned({})
+        config = selected["claude"]
+        for groups in config["hooks"].values():
+            for group in groups:
+                for hook in group["hooks"]:
+                    if hook != self.manual:
+                        hook["command"], *hook["args"] = shlex.split(hook["command"])
+        groups = config["hooks"]["UserPromptSubmit"]
+        managed = groups[0]["hooks"][1]
+        other = dict(managed, args=["--home", "my own listener"])
+        groups.append({"hooks": [other]})
+        self.assertEqual(self.invoke("claude", managed, "exec"), ["main/rule"])
+        for bound in (False, True):
+            with self.subTest(bound=bound):
+                if bound:
+                    args = managed["args"]
+                    home = self.home.as_posix()
+                    managed["args"] = [*args[:4], "--binding", "rail-" + "a"*32, "--",
+                                       self.python.as_posix(), "-u", "entry.py", "host-hook",
+                                       "--registry", "registry.json", "--client", "claude", "--bridge-home", home]
+                _, result = kd.planned({}, before=selected)
+                self.assertEqual(result["claude"], config)
+                delta = kd.changes(config, result["claude"], "claude")
+                self.assertEqual(kd.undo(result["claude"], delta), config)
+                duplicate = deepcopy(config)
+                duplicate["hooks"]["UserPromptSubmit"].append({"hooks": [managed]})
+                with self.assertRaises(ValueError):
+                    deployment.native_hooks(duplicate, self.python, self.home, "claude")
+
+    @skipUnless(shutil.which("go"), "Requires local Go toolchain")
+    @skipUnless(os.name == "nt", "Windows directory sharing")
+    def test_transient_busy_app_switch_and_restore_continue_delivery(self):
+        rt.activate(self.home, ROOT)
+        _, selected = kd.planned({})
+        managed = selected["claude"]["hooks"]["UserPromptSubmit"][0]["hooks"][1]
+        rename = Path.rename
+        for operation in ("activate", "restore"):
+            with self.subTest(operation=operation):
+                denied = set()
+                def busy_once(source, target):
+                    if source not in denied and (source.name == "app" or target.name == "app"):
+                        denied.add(source)
+                        raise PermissionError(13, "busy", str(source), 5 if source.name == "app" else 32)
+                    return rename(source, target)
+                original = rt.pointer(self.home)
+                receipt = None if operation == "activate" else rt.activate(self.home, ROOT)["receipt"]
+                with patch.object(Path, "rename", busy_once):
+                    try:
+                        if operation == "activate":
+                            rt.activate(self.home, ROOT)
+                            self.assertNotEqual(rt.pointer(self.home), original)
+                        else:
+                            rt.rollback(self.home, receipt)
+                            self.assertEqual(rt.pointer(self.home), original)
+                    except rt.UpgradeFailure as exc:
+                        self.fail(f"A momentary sharing conflict aborted {operation}: {exc}")
+                self.assertEqual(self.invoke("claude", managed, operation), ["main/rule"])
+
+    @skipUnless(shutil.which("go") and os.name == "nt", "Requires Windows and local Go")
+    def test_busy_restore_is_resumable_after_permanent_denial(self):
+        rt.activate(self.home, ROOT)
+        _, selected = kd.planned({})
+        managed = selected["claude"]["hooks"]["UserPromptSubmit"][0]["hooks"][1]
+        receipt = rt.activate(self.home, ROOT)["receipt"]
+        with patch.object(Path, "rename", side_effect=PermissionError(13, "busy", "app", 5)):
+            with self.assertRaises(rt.UpgradeFailure) as failed:
+                rt.rollback(self.home, receipt)
+        self.assertFalse(failed.exception.recovered)
+        rt.rollback(self.home, receipt)
+        self.assertEqual(self.invoke("claude", managed, "recovered"), ["main/rule"])
 
     @skipUnless(shutil.which("go"), "Requires local Go toolchain")
     def test_runtime_without_compiler_keeps_active_launcher_and_manual_windows_handler(self):
