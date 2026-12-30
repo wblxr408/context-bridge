@@ -357,9 +357,16 @@ class ResourceBroker:
             deadline=min(budget_end,time.monotonic()+self.request_seconds)
             if time.monotonic()>=deadline:raise TimeoutError('Memory request expired before dispatch')
             dispatched=True
-            numeric = (message['method']=='engineering/runtime' and isinstance(message.get('params'),dict)
-                       and message['params'].get('name') in ('classify_evidence','rank_task_passages','refresh_topics','verify_receipt'))
-            self._start_worker(deadline,native=not numeric)
+            # The governed worker answers these operations itself. After an
+            # idle reap, discovering a second MCP process can exceed the entire
+            # Rail query deadline. Keep the worker's normal scope/revision checks.
+            params = message.get('params')
+            local = (message['method']=='engineering/runtime' and isinstance(params,dict)
+                     and (params.get('name') in ('classify_evidence','rank_task_passages','refresh_topics',
+                                                 'verify_receipt','query_revision')
+                          or (params.get('name')=='recall' and isinstance(params.get('kwargs'),dict)
+                              and params['kwargs'].get('mode')=='text')))
+            self._start_worker(deadline,native=not local)
             response=self._exchange(message,deadline)
             response['id']=message.get('id')
             self.last_used=time.monotonic()

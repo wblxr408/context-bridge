@@ -48,6 +48,27 @@ class ListenerCatalogResource(unittest.TestCase):
             time.sleep(.04)
         self.assertEqual({r['permalink'] for r in rows}, set(expected), rows)
 
+    def test_cold_rail_text_and_revision_survive_unavailable_native_discovery(self):
+        # Cold catalog queries have a four-second caller budget. A blocked or
+        # unavailable native MCP child must not hide the already reviewed note.
+        self.config['basic_memory_server'] = str(self.home / 'offline' / 'basic-memory.exe')
+        (self.home / 'config.json').write_text(json.dumps(self.config), encoding='utf-8')
+        self.note('cold.md', 'ORBIT cold payment requires its original transaction key.')
+        self.start()
+        query = {'jsonrpc':'2.0', 'id':3, 'method':'engineering/runtime',
+                 'params':{'name':'recall','args':['ORBIT'],
+                           'kwargs':{'mode':'text','scope':'D:/catalog','limit':5,
+                                     'page':1,'include_revision':True}}}
+        try:
+            found = result_value(rpc(self.home, query, timeout=4))
+        except (RuntimeError, OSError) as error:
+            self.fail(f'No cold text result within the Rail deadline ({type(error).__name__})')
+        self.assertEqual([r['permalink'] for r in found['results']], ['main/cold'])
+        self.assertEqual(found['catalog_revision'], self.remote.query_revision()['revision'])
+        foreign = rpc(self.home, query, timeout=4, session={'session_id':'other','scope':'D:/other'})
+        self.assertTrue(foreign['result']['isError'])
+        self.assertNotIn('original transaction key', json.dumps(foreign))
+
     def test_watched_sources_reach_shared_worker_and_replacement_needs_new_review(self):
         self.start();self.recall([])
         path = self.note('refund.md', 'ORBIT refunds require a stable original business key.')
